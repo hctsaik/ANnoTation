@@ -4,8 +4,16 @@ import type { Annotation, Shape } from "./types";
 
 describe("annotation geometry and shape preservation", () => {
   it("converts rectangle corners into a normalized editable box", () => {
-    const box = rectangleToBox({ shape_type: "rectangle", label: "dent", points: [[18, 22], [4, 6]] });
-    expect(box).toEqual({ x: 4, y: 6, width: 14, height: 16, label: "dent", score: undefined });
+    const source = { shape_type: "rectangle", label: "dent", points: [[18, 22], [4, 6]] };
+    expect(rectangleToBox(source)).toEqual({ x: 4, y: 6, width: 14, height: 16, label: "dent", score: undefined, source });
+  });
+
+  it("preserves the prediction provenance and custom metadata when a box is edited", () => {
+    const shape = { shape_type: "rectangle", label: "dent", points: [[2, 4], [8, 12]], score: .8,
+      annotation_source: { provider: "python", predicted_label: "defect" }, flags: { reviewed: true }, description: "operator note" };
+    const box = rectangleToBox(shape)!;
+    const updated = boxToRectangle({ ...box, x: 3, label: "scratch" });
+    expect(updated).toMatchObject({ ...shape, points: [[3, 4], [9, 12]], label: "scratch" });
   });
 
   it("preserves non-rectangle shapes and their order when rectangles are edited", () => {

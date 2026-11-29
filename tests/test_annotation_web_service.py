@@ -101,6 +101,25 @@ def test_local_dataset_image_and_annotation_round_trip(service_and_dataset):
     assert deleted["labels"]["label_map"] == {}
 
 
+def test_empty_sidecar_stays_pending_until_confirmed_as_negative(service_and_dataset):
+    service, _source, created = service_and_dataset
+    manifest_id = created["manifest_id"]
+    item_id = service.workspace(manifest_id)["items"][0]["item_id"]
+
+    service.save_annotation(manifest_id, item_id, {"shapes": []})
+    assert service.workspace(manifest_id)["pending"] == 1
+    assert service.items(manifest_id)[0]["has_annotation"] is False
+    assert service.item_detail(manifest_id, item_id)["item"]["has_annotation"] is False
+
+    service.review(manifest_id, item_id, "approved", negative=True)
+    assert service.workspace(manifest_id)["annotated"] == 1
+    assert service.items(manifest_id)[0]["has_annotation"] is True
+    assert service.item_detail(manifest_id, item_id)["item"]["has_annotation"] is True
+
+    service.review(manifest_id, item_id, "pending")
+    assert service.workspace(manifest_id)["pending"] == 1
+
+
 def test_lv_duplicate_handoff_pair_context_is_path_free_and_survives_restart(tmp_path: Path):
     app_data = tmp_path / "app-data"
     images = tmp_path / "lv_labeling_handoff" / "duplicate_batch" / "images"

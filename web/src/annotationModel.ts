@@ -1,6 +1,6 @@
 import type { Annotation, Shape } from "./types";
 
-export type Box = { x: number; y: number; width: number; height: number; label: string; score?: number | null };
+export type Box = { x: number; y: number; width: number; height: number; label: string; score?: number | null; source?: Shape };
 
 export function rectangleToBox(shape: Shape): Box | null {
   if (shape.shape_type !== "rectangle" || !Array.isArray(shape.points) || shape.points.length < 2) return null;
@@ -12,20 +12,21 @@ export function rectangleToBox(shape: Shape): Box | null {
   const x2 = Math.max(Number(first[0]), Number(second[0]));
   const y2 = Math.max(Number(first[1]), Number(second[1]));
   if (![x, y, x2, y2].every(Number.isFinite) || x2 <= x || y2 <= y) return null;
-  return { x, y, width: x2 - x, height: y2 - y, label: shape.label, score: shape.score };
+  return { x, y, width: x2 - x, height: y2 - y, label: shape.label, score: shape.score, source: shape };
 }
 
 export function boxToRectangle(box: Box): Shape {
   return {
-    label: box.label.trim(),
-    score: box.score ?? null,
-    points: [[box.x, box.y], [box.x + box.width, box.y + box.height]],
     group_id: null,
     description: "",
     difficult: false,
     shape_type: "rectangle",
     flags: {},
     attributes: {},
+    ...box.source,
+    label: box.label.trim(),
+    score: box.score ?? null,
+    points: [[box.x, box.y], [box.x + box.width, box.y + box.height]],
   };
 }
 
@@ -46,7 +47,7 @@ export function replaceRectangles(annotation: Annotation, boxes: Box[]): Annotat
   return { ...annotation, shapes };
 }
 
-export function filterItems<T extends { name: string; has_annotation?: boolean; has_classification?: boolean; review_status?: string; classification?: string; labels?: string[]; shapes?: Shape[]; max_conf?: number }>(
+export function filterItems<T extends { name: string; relative_folder?: string; has_annotation?: boolean; has_classification?: boolean; review_status?: string; classification?: string; labels?: string[]; shapes?: Shape[]; max_conf?: number }>(
   items: T[],
   query: string,
   status: string,
@@ -54,9 +55,10 @@ export function filterItems<T extends { name: string; has_annotation?: boolean; 
   confidence = "all",
   label = "all",
 ): T[] {
-  const normalized = query.trim().toLocaleLowerCase();
+  const normalized = query.trim().replaceAll("\\", "/").toLocaleLowerCase();
   return items.filter((item) => {
-    const matchesQuery = !normalized || item.name.toLocaleLowerCase().includes(normalized);
+    const path = item.relative_folder ? `${item.relative_folder}/${item.name}` : item.name;
+    const matchesQuery = !normalized || path.replaceAll("\\", "/").toLocaleLowerCase().includes(normalized);
     const matchesStatus =
       status === "all" ||
       (status === "annotated" && Boolean(item.has_annotation)) ||

@@ -15,8 +15,10 @@ from annotation_runtime import shared_root, app_root
 """
 
 import csv
+import hashlib
 import importlib.util as _ilu
 import json
+import math
 import os
 import random
 import shutil
@@ -236,6 +238,135 @@ def _parse_shapes(shapes: list[dict]) -> list[dict]:
                     "polygon_pts": [[p[0], p[1]] for p in points if len(p) >= 2],
                 })
     return results
+
+
+def negative_sample_revision(file_path: str) -> str:
+    """Return a revision only for a readable image with no raw annotations."""
+    path = Path(file_path)
+    try:
+        if not path.is_file():
+            return ""
+        image_stat = path.stat()
+        sidecar = path.with_suffix(".json")
+        try:
+            raw = sidecar.read_bytes()
+        except FileNotFoundError:
+            sidecar_digest = "missing"
+        else:
+            annotation = json.loads(raw)
+            if not isinstance(annotation, dict) or annotation.get("shapes") != []:
+                return ""
+            sidecar_digest = hashlib.sha256(raw).hexdigest()
+    except (OSError, UnicodeError, ValueError):
+        return ""
+    return f"{image_stat.st_size}:{image_stat.st_mtime_ns}:{sidecar_digest}"
+
+
+def _read_export_review(file_path: str) -> dict:
+    path = Path(file_path)
+    try:
+        review = json.loads(path.with_name(path.name + ".review.json").read_bytes())
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return review if isinstance(review, dict) else {}
+
+
+def _exportable_shapes(raw: list[dict], parsed: list[dict], item: dict) -> bool:
+    relevant = sum(isinstance(shape, dict) and shape.get("shape_type") in ("rectangle", "polygon") for shape in raw)
+    if not parsed or relevant != len(parsed):
+        return False
+    width, height = item.get("width"), item.get("height")
+    for shape in parsed:
+        x1, y1, x2, y2 = (shape[key] for key in ("x1", "y1", "x2", "y2"))
+        if (
+            not isinstance(shape["label"], str)
+            or not shape["label"].strip()
+            or not all(math.isfinite(coord) for coord in (x1, y1, x2, y2))
+            or not 0 <= x1 < x2
+            or not 0 <= y1 < y2
+            or (width and x2 > width)
+            or (height and y2 > height)
+            or not all(isinstance(coord, (int, float)) and math.isfinite(coord)
+                       for point in shape["polygon_pts"] for coord in point)
+        ):
+            return False
+    return True
+
+
+def plan_react_export(items: list[dict], classifications: dict[str, str], formats: list[str]) -> tuple[dict, dict]:
+    """Plan and snapshot the exact rows and annotation shapes used by each selected format."""
+    includes_detection = any(fmt in {"coco_json", "yolo_txt", "pascal_voc"} for fmt in formats)
+    requires_classification = "imagefolder" in formats
+    included_ids: list[str] = []
+    shapes_map: dict[str, list[dict]] = {}
+    exclusions: dict[str, int] = {}
+    examples: list[dict] = []
+    scope_hash = hashlib.sha256(json.dumps(formats).encode("utf-8"))
+    annotated = negative = classified = 0
+    for item in items:
+        item_id = item["item_id"]
+        file_path = item.get("file_path", "")
+        review = _read_export_review(file_path) if file_path else {}
+        classification = str(classifications.get(item_id) or "").strip()
+        annotation = _load_xany_annotation(file_path)
+        raw = annotation.get("shapes", []) if isinstance(annotation, dict) else None
+        shapes: list[dict] = []
+        if isinstance(raw, list):
+            try:
+                shapes = _parse_shapes(raw)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass
+        has_shapes = isinstance(raw, list) and _exportable_shapes(raw, shapes, item)
+        verified_negative = False
+        revision = ""
+        if review.get("status") == "approved" and review.get("negative_sample_revision"):
+            revision = negative_sample_revision(file_path)
+            verified_negative = bool(revision and revision == review["negative_sample_revision"])
+        reason = ""
+        if not file_path or not Path(file_path).is_file():
+            reason = "missing_image"
+        elif review.get("status") == "rejected":
+            reason = "review_rejected"
+        elif raw and not has_shapes and (includes_detection or not classification):
+            reason = "unsupported_annotation"
+        elif requires_classification and not classification:
+            reason = "missing_classification"
+        elif includes_detection and not (has_shapes or verified_negative):
+            reason = "unfinished_detection"
+        elif not (has_shapes or verified_negative or classification):
+            reason = "unfinished"
+        scope_hash.update(json.dumps(
+            [item_id, review.get("status"), classification, reason, revision if verified_negative else "",
+             shapes if has_shapes else []],
+            ensure_ascii=False,
+        ).encode("utf-8"))
+        if reason:
+            exclusions[reason] = exclusions.get(reason, 0) + 1
+            if len(examples) < 10:
+                examples.append({"name": Path(file_path).name if file_path else item_id, "reason": reason})
+            continue
+        included_ids.append(item_id)
+        shapes_map[item_id] = shapes if has_shapes else []
+        annotated += int(has_shapes)
+        negative += int(verified_negative)
+        classified += int(bool(classification))
+
+    return {
+        "total_items": len(items),
+        "included_items": len(included_ids),
+        "annotated_items": annotated,
+        "negative_items": negative,
+        "classified_items": classified,
+        "excluded_items": len(items) - len(included_ids),
+        "excluded_by_reason": exclusions,
+        "excluded_examples": examples,
+        "revision": scope_hash.hexdigest(),
+    }, shapes_map
+
+
+def preview_react_export(manifest_id: str, formats: list[str]) -> dict:
+    items = _mdb.get_manifest_items(_cfg.get_manifest_db_path(), manifest_id)
+    return plan_react_export(items, _cfg.load_classifications(manifest_id), formats)[0]
 
 
 # ─── Split 邏輯 ────────────────────────────────────────────────────────────────
@@ -766,11 +897,27 @@ def execute_logic(params: dict) -> dict:
 
     # ── 1. 取得 manifest items ──────────────────────────────────────────────
     items = _mdb.get_manifest_items(db_path, manifest_id)
+    classifications = _cfg.load_classifications(manifest_id)
+    react_scope = params.get("react_scope")
+    scoped_shapes: dict[str, list[dict]] | None = None
+    if react_scope is not None:
+        plan, scoped_shapes = plan_react_export(items, classifications, export_formats)
+        _base["scope"] = plan
+        if react_scope.get("revision") and react_scope["revision"] != plan["revision"]:
+            return {**_base, "mode": "scope_changed",
+                    "error": "資料集內容已變更。請重新確認匯出範圍。"}
+        if not plan["included_items"]:
+            return {**_base, "mode": "scope_blocked", "error": "所選格式目前沒有可匯出的影像。"}
+        if plan["excluded_items"] and not react_scope.get("allow_partial"):
+            return {**_base, "mode": "scope_blocked",
+                    "error": "仍有影像未符合匯出條件。請先處理，或確認僅匯出符合條件的影像。"}
+        items = [item for item in items if item["item_id"] in scoped_shapes]
     total_items = len(items)
     _base["total_items"] = total_items
 
     # ── 2. 讀取分類結果 ─────────────────────────────────────────────────────
-    classifications = _cfg.load_classifications(manifest_id)
+    if scoped_shapes is not None:
+        classifications = {item["item_id"]: classifications.get(item["item_id"], "") for item in items}
     classified_items = sum(1 for it in items if classifications.get(it["item_id"]))
     _base["classified_items"] = classified_items
 
@@ -785,8 +932,11 @@ def execute_logic(params: dict) -> dict:
     label_counts: dict[str, int] = {}
     for it in items:
         iid = it["item_id"]
-        ann = _load_xany_annotation(it.get("file_path", ""))
-        shapes = _parse_shapes(ann.get("shapes", []))
+        if scoped_shapes is None:
+            ann = _load_xany_annotation(it.get("file_path", ""))
+            shapes = _parse_shapes(ann.get("shapes", []))
+        else:
+            shapes = scoped_shapes[iid]
         shapes_map[iid] = shapes
         for s in shapes:
             label_counts[s["label"]] = label_counts.get(s["label"], 0) + 1
@@ -820,6 +970,10 @@ def execute_logic(params: dict) -> dict:
 
     # ── 5. 驗證 ─────────────────────────────────────────────────────────────
     validation_issues = validate_pre_export(items, shapes_map, classifications, export_formats)
+    if scoped_shapes is not None:
+        validation_issues = [
+            issue for issue in validation_issues if issue.code not in {"no_json_file", "empty_shapes"}
+        ]
     _base["validation_issues"] = [
         {"severity": vi.severity, "code": vi.code, "item_id": vi.item_id, "message": vi.message}
         for vi in validation_issues
@@ -831,7 +985,7 @@ def execute_logic(params: dict) -> dict:
                 "error": f"發現 {sum(1 for v in validation_issues if v.severity == 'error')} 個錯誤，請修正後再匯出"}
 
     # ── 7. 匯出目錄 ─────────────────────────────────────────────────────────
-    export_base = Path(export_dir_str) if export_dir_str else _cfg.get_default_export_dir(manifest_id)
+    export_base = Path(export_dir_str).expanduser() if export_dir_str else _cfg.get_default_export_dir(manifest_id)
     # 目錄路徑本身可能不合法（例如含 Windows 不允許的字元 `|`、`:`（非磁碟機代號位置）等），
     # mkdir 會丟出 OSError。曾經：這行沒被 try/except 包住，例外會一路往上炸穿
     # execute_logic()，只被 cv_framework_runner 的外層 handler 接住、顯示在 Input 頁，
@@ -846,6 +1000,22 @@ def execute_logic(params: dict) -> dict:
     _base["export_dir"] = str(export_base)
 
     # ── 8. 各格式匯出 ───────────────────────────────────────────────────────
+    if scoped_shapes is not None:
+        reserved = []
+        try:
+            for fmt in dict.fromkeys(export_formats):
+                folder = export_base / fmt
+                folder.mkdir(exist_ok=False)
+                reserved.append(folder)
+        except OSError:
+            for folder in reserved:
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+            return {**_base, "mode": "destination_in_use",
+                    "error": "無法建立格式資料夾。請選擇一個新的空白輸出資料夾後再試。"}
+
     export_paths: dict = {}
     try:
         for fmt in export_formats:
@@ -855,7 +1025,8 @@ def execute_logic(params: dict) -> dict:
                 export_paths["coco_json"] = paths
                 _mdb.create_export_record(
                     db_path, str(uuid.uuid4()), manifest_id,
-                    "coco_json", str(export_base / "coco_json"), annotated_items,
+                    "coco_json", str(export_base / "coco_json"),
+                    total_items if scoped_shapes is not None else annotated_items,
                 )
 
             elif fmt == "yolo_txt":
@@ -864,7 +1035,8 @@ def execute_logic(params: dict) -> dict:
                 export_paths["yolo_txt"] = paths
                 _mdb.create_export_record(
                     db_path, str(uuid.uuid4()), manifest_id,
-                    "yolo_txt", str(export_base / "yolo_txt"), annotated_items,
+                    "yolo_txt", str(export_base / "yolo_txt"),
+                    total_items if scoped_shapes is not None else annotated_items,
                 )
 
             elif fmt == "pascal_voc":
@@ -873,7 +1045,8 @@ def execute_logic(params: dict) -> dict:
                 export_paths["pascal_voc"] = paths
                 _mdb.create_export_record(
                     db_path, str(uuid.uuid4()), manifest_id,
-                    "pascal_voc", str(export_base / "pascal_voc"), annotated_items,
+                    "pascal_voc", str(export_base / "pascal_voc"),
+                    total_items if scoped_shapes is not None else annotated_items,
                 )
 
             elif fmt == "imagefolder":
@@ -902,6 +1075,8 @@ def execute_logic(params: dict) -> dict:
     # 單向交棒收尾：匯出成功＝LV 交辦的**這批**已完成，標記已交付（讓 module_026 不再重複帶入）。
     # 只關這次匯出真正來源的 handoff——用本 manifest 的 item 路徑比對各 handoff 的 images_dir，
     # 不再一次關掉所有 open batch（那會誤關其他仍在標的 LV 批次）。
-    lv_closed = _retire_lv_handoffs([it.get("file_path", "") for it in items])
+    lv_closed = None
+    if scoped_shapes is None or not _base["scope"]["excluded_items"]:
+        lv_closed = _retire_lv_handoffs([it.get("file_path", "") for it in items])
     return {**_base, "mode": "done", "error": None, "export_paths": export_paths,
             "lv_handoff_closed": lv_closed}

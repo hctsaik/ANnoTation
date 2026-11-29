@@ -64,6 +64,7 @@ export type Annotation = {
 export type Item = {
   item_id: string;
   name: string;
+  relative_folder?: string;
   width?: number | null;
   height?: number | null;
   image_url: string;
@@ -76,6 +77,9 @@ export type Item = {
   labels?: string[];
   review_status?: "pending" | "approved" | "rejected";
   review_comment?: string;
+  review_negative?: boolean;
+  reviewer?: string;
+  reviewed_at?: string;
   shapes?: Shape[];
 };
 
@@ -124,6 +128,18 @@ export type LabelAnalysis = {
   export_count: number;
 };
 
+export type ExportScope = {
+  total_items: number;
+  included_items: number;
+  annotated_items: number;
+  negative_items: number;
+  classified_items: number;
+  excluded_items: number;
+  excluded_by_reason: Record<string, number>;
+  excluded_examples: Array<{ name: string; reason: string }>;
+  revision: string;
+};
+
 export type ExportResult = {
   mode: string;
   error?: string | null;
@@ -133,4 +149,5 @@ export type ExportResult = {
   validation_issues?: Array<{ severity: "error" | "warning" | "info" | string; code: string; item_id: string; message: string }>;
   exports?: Record<string, string>;
   export_count?: number;
+  scope?: ExportScope;
 };

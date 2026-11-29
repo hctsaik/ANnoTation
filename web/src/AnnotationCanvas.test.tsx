@@ -81,7 +81,7 @@ describe("AnnotationCanvas", () => {
     await waitFor(() => expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({
       shapes: expect.arrayContaining([expect.objectContaining({ shape_type: "rectangle", label: "scratch", points: [[10, 10], [50, 40]] }), polygon]),
     })));
-    fireEvent.click(screen.getByRole("button", { name: "↶ 復原" }));
+    fireEvent.click(screen.getByRole("button", { name: "復原" }));
     await waitFor(() => expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ shapes: [polygon] })));
   });
 

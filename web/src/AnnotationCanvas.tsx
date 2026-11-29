@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
 import { clampBox, rectangleToBox, replaceRectangles, type Box } from "./annotationModel";
-import type { Annotation } from "./types";
+import type { Annotation, Shape } from "./types";
 
 type Props = {
   itemKey: string;
@@ -8,6 +8,9 @@ type Props = {
   annotation: Annotation;
   labels: string[];
   readOnly?: boolean;
+  readOnlyMessage?: string;
+  suggestionShapes?: Shape[];
+  suggestionDemo?: boolean;
   onChange: (value: Annotation) => void;
 };
 
@@ -65,7 +68,8 @@ function resizeBox(
   return { ...original, x: left, y: top, width: right - left, height: bottom - top };
 }
 
-export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOnly = false, onChange }: Props) {
+export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOnly = false, readOnlyMessage, suggestionShapes, suggestionDemo = false, onChange }: Props) {
+  const hintId = useId();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
@@ -101,6 +105,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
     };
     image.src = imageUrl;
     return () => {
+      image.onload = null;
       imageRef.current = null;
     };
     // A canvas is remounted when the selected image changes.
@@ -127,7 +132,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       const frameBounds = frame.getBoundingClientRect();
       const availableWidth = Math.max(1, frameBounds.width - 24);
       const availableHeight = Math.max(1, frameBounds.height - 24);
-      const scale = Math.min(1, availableWidth / dimensions.width, availableHeight / dimensions.height);
+      const scale = Math.min(2, availableWidth / dimensions.width, availableHeight / dimensions.height);
       setFitSize({ width: dimensions.width * scale, height: dimensions.height * scale });
       if (reflowFrame) cancelAnimationFrame(reflowFrame);
       reflowFrame = requestAnimationFrame(() => {
@@ -166,7 +171,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
 
   useEffect(() => {
     paint();
-  }, [boxes, selected, dimensions, annotation]);
+  }, [boxes, selected, dimensions, annotation, suggestionShapes, suggestionDemo]);
 
   function paint() {
     const canvas = canvasRef.current;
@@ -218,6 +223,35 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
         }
       }
     });
+    if (suggestionShapes?.length) {
+      ctx.save();
+      const fontSize = Math.max(14, canvas.width / 80);
+      ctx.font = `600 ${fontSize}px Inter, sans-serif`;
+      ctx.strokeStyle = "#9265ee";
+      ctx.lineWidth = Math.max(3, canvas.width / 500);
+      ctx.setLineDash([8, 5]);
+      for (const shape of suggestionShapes) {
+        const [first, second] = shape.points;
+        if (!first || !second) continue;
+        if (shape.shape_type === "rectangle") {
+          ctx.strokeRect(first[0], first[1], second[0] - first[0], second[1] - first[1]);
+        } else {
+          ctx.beginPath();
+          shape.points.forEach(([x, y], index) => index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+          ctx.closePath();
+          ctx.stroke();
+        }
+        const caption = `${shape.label}${suggestionDemo || shape.score == null ? "" : ` ${Math.round(shape.score * 100)}%`}`;
+        const captionWidth = ctx.measureText(caption).width + 12;
+        const x = Math.max(0, Math.min(first[0], canvas.width - captionWidth));
+        const y = Math.max(0, first[1] - fontSize - 8);
+        ctx.fillStyle = "#5c388c";
+        ctx.fillRect(x, y, captionWidth, fontSize + 8);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(caption, x + 6, y + fontSize + 1);
+      }
+      ctx.restore();
+    }
   }
 
   function emit(next: Box[]) {
@@ -391,7 +425,6 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       next[gesture.index] = clampBox(next[gesture.index], dimensions.width, dimensions.height);
     }
     setBoxes(next);
-    onChange(replaceRectangles(annotation, next));
   }
 
   function pointerUp() {
@@ -400,20 +433,35 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       return;
     }
     if (readOnly) {
-      gestureRef.current = null;
+      cancelPointer();
       return;
     }
     const gesture = gestureRef.current;
     if (!gesture) return;
     gestureRef.current = null;
-    let next = [...boxes];
+    const next = [...boxes];
     if (gesture.kind === "draw") {
       const box = next[gesture.index];
-      if (!box || box.width < MIN_SIZE || box.height < MIN_SIZE) next = next.filter((_item, index) => index !== gesture.index);
+      if (!box || box.width < MIN_SIZE || box.height < MIN_SIZE) {
+        setBoxes(gesture.before);
+        setSelected(-1);
+        return;
+      }
+    } else if (gesture.original && next[gesture.index] === gesture.original) {
+      return;
     }
     commit(gesture.before);
     emit(next);
     if (selected >= next.length) setSelected(next.length - 1);
+  }
+
+  function cancelPointer() {
+    if (gestureRef.current) {
+      setBoxes(gestureRef.current.before);
+      if (gestureRef.current.kind === "draw") setSelected(-1);
+    }
+    gestureRef.current = null;
+    panRef.current = null;
   }
 
   function undo() {
@@ -438,7 +486,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
     if (event.key === " ") {
       spaceDownRef.current = true;
       event.preventDefault();
@@ -465,6 +513,11 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       return;
     }
     if (readOnly) return;
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && ["b", "v"].includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      setTool(event.key.toLowerCase() === "b" ? "draw" : "select");
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
       event.preventDefault();
       if (event.shiftKey) redo(); else undo();
@@ -506,28 +559,45 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
     emit(next);
   }
 
+  function addCenteredBox() {
+    if (readOnly || dimensions.width < MIN_SIZE || dimensions.height < MIN_SIZE) return;
+    const width = Math.max(MIN_SIZE, Math.round(dimensions.width / 4));
+    const height = Math.max(MIN_SIZE, Math.round(dimensions.height / 4));
+    const box = { x: Math.floor((dimensions.width - width) / 2), y: Math.floor((dimensions.height - height) / 2), width, height, label: activeLabel };
+    commit(boxes);
+    setSelected(boxes.length);
+    emit([...boxes, box]);
+    canvasRef.current?.focus();
+  }
+
   return (
     <section className="canvas-panel" aria-label="圖片標注編輯器">
-      <div className="canvas-toolbar">
-        <div className="tool-switch" role="group" aria-label="標注工具">
-          <button className={tool === "draw" ? "active" : ""} onClick={() => setTool("draw")} disabled={readOnly} type="button">▱ 框選</button>
-          <button className={tool === "select" ? "active" : ""} onClick={() => setTool("select")} disabled={readOnly} type="button">↖ 選取</button>
+      <div className="canvas-toolbar" aria-label="畫布工具">
+        <div className="canvas-edit-controls">
+          <div className="tool-switch" role="group" aria-label="標注工具">
+            <button className={tool === "draw" ? "active" : ""} aria-pressed={tool === "draw"} aria-keyshortcuts="B" title="框選 · B" onClick={() => setTool("draw")} disabled={readOnly} type="button"><span aria-hidden="true">▱</span> 框選</button>
+            <button className={tool === "select" ? "active" : ""} aria-pressed={tool === "select"} aria-keyshortcuts="V" title="選取 · V" onClick={() => setTool("select")} disabled={readOnly} type="button"><span aria-hidden="true">↖</span> 選取</button>
+          </div>
+          <label className="label-picker">類別
+            <select aria-label="目前類別" value={activeLabel} onChange={(event) => setActiveLabel(event.target.value)} disabled={readOnly}>
+              {(labels.length ? labels : ["object"]).map((label) => <option key={label}>{label}</option>)}
+            </select>
+          </label>
+          <button className="quiet-button centered-box-action" type="button" disabled={readOnly || !imageUrl} onClick={addCenteredBox}>新增置中框</button>
         </div>
-        <label className="label-picker">目前類別
-          <select aria-label="目前類別" value={activeLabel} onChange={(event) => setActiveLabel(event.target.value)} disabled={readOnly}>
-            {(labels.length ? labels : ["object"]).map((label) => <option key={label}>{label}</option>)}
-          </select>
-        </label>
-        <span className="toolbar-spacer" />
-        <button className="quiet-button" onClick={undo} disabled={readOnly || !undoCount} type="button">↶ 復原</button>
-        <button className="quiet-button" onClick={redo} disabled={readOnly || !redoCount} type="button">↷ 重做</button>
-        <div className="zoom-controls" role="group" aria-label="影像縮放與平移">
-          <button className="quiet-button" type="button" aria-label="縮小影像" onClick={() => zoomAround(zoom * 0.9)}>−</button>
-          <span aria-live="polite">{Math.round(zoom * 100)}%</span>
-          <button className="quiet-button" type="button" aria-label="放大影像" onClick={() => zoomAround(zoom * 1.1)}>＋</button>
-          <button className="quiet-button" type="button" onClick={fitImage}>適合</button>
-          <button className="quiet-button" type="button" onClick={zoomToSelected} disabled={selected < 0}>選取框</button>
-          <button className={`quiet-button ${panMode ? "active" : ""}`} type="button" aria-pressed={panMode} onClick={() => setPanMode((active) => !active)}>✋ 平移</button>
+        <div className="canvas-view-controls">
+          <div className="canvas-history" role="group" aria-label="編輯歷程">
+            <button className="quiet-button" aria-label="復原" title="復原 · Ctrl／⌘＋Z" onClick={undo} disabled={readOnly || !undoCount} type="button">↶</button>
+            <button className="quiet-button" aria-label="重做" title="重做 · Ctrl／⌘＋Shift＋Z" onClick={redo} disabled={readOnly || !redoCount} type="button">↷</button>
+          </div>
+          <div className="zoom-controls" role="group" aria-label="影像縮放與平移">
+            <button className="quiet-button" type="button" aria-label="縮小影像" title="縮小影像 · −" onClick={() => zoomAround(zoom * 0.9)}>−</button>
+            <span aria-live="polite">{Math.round(zoom * 100)}%</span>
+            <button className="quiet-button" type="button" aria-label="放大影像" title="放大影像 · ＋" onClick={() => zoomAround(zoom * 1.1)}>＋</button>
+            <button className="quiet-button" type="button" title="顯示全圖 · F" onClick={fitImage}>全圖</button>
+            <button className="quiet-button" type="button" title="放大目前選取框 · Z" onClick={zoomToSelected} disabled={selected < 0}>選取框</button>
+            <button className={`quiet-button ${panMode ? "active" : ""}`} type="button" title="開啟或關閉平移模式" aria-pressed={panMode} onClick={() => setPanMode((active) => !active)}>平移</button>
+          </div>
         </div>
       </div>
       <div
@@ -537,12 +607,12 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
         onKeyUp={onKeyUp}
         onBlur={() => { spaceDownRef.current = false; panRef.current = null; }}
         onWheel={wheelZoom}
-        tabIndex={0}
       >
         {dimensions.width > 0 ? (
           <canvas
             ref={canvasRef}
             aria-label="圖片與標注框"
+            aria-describedby={hintId}
             className={tool === "draw" ? "annotation-canvas draw-mode" : "annotation-canvas"}
             width={dimensions.width}
             height={dimensions.height}
@@ -555,15 +625,15 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
             onPointerDown={pointerDown}
             onPointerMove={pointerMove}
             onPointerUp={pointerUp}
-            onPointerCancel={pointerUp}
+            onPointerCancel={cancelPointer}
             tabIndex={0}
           />
         ) : <div className="image-loading">載入圖片中…</div>}
       </div>
       <div className="box-list" aria-label="標注框清單">
-        {boxes.length === 0 ? <span className="muted small">拖曳圖片即可新增框選</span> : boxes.map((box, index) => (
+        {boxes.map((box, index) => (
           <div className={`box-row ${index === selected ? "selected" : ""}`} key={`${index}-${box.x}-${box.y}`}>
-            <button className="box-select" onClick={() => setSelected(index)} type="button">{String(index + 1).padStart(2, "0")}</button>
+            <button className="box-select" aria-label={`選取第 ${index + 1} 個框選`} aria-pressed={index === selected} onClick={() => { setSelected(index); canvasRef.current?.focus(); }} type="button">{String(index + 1).padStart(2, "0")}</button>
             <select aria-label={`第 ${index + 1} 個框選類別`} value={box.label} onChange={(event) => changeLabel(index, event.target.value)} disabled={readOnly}>
               {[...new Set([box.label, ...labels])].map((label) => <option key={label}>{label}</option>)}
             </select>
@@ -576,7 +646,11 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
           </div>
         ))}
       </div>
-      <p className="canvas-hint">{readOnly ? "此外部任務已完成，標注內容為唯讀。" : "拖曳框選；拖動框內可移動，選取後用八個把手調整大小；Alt 拖把手可對稱縮放。滾輪或 +/- 縮放，F／0 適合全圖，Z 縮放至選取框；平移模式、Space＋拖曳或滑鼠中鍵可移動畫布。方向鍵微調位置、Shift 加速，Alt+方向鍵微調大小；Delete 刪除、Ctrl+Z 復原、Ctrl+Y 重做。"}</p>
+      {suggestionShapes && suggestionShapes.length > 0 && <p className="canvas-suggestions" role="status">{suggestionDemo
+        ? "操作範例：紫色虛線為示範框，不會寫入標注。"
+        : `模型預覽：${suggestionShapes.length} 個建議（紫色虛線，尚未套用）`}</p>}
+      <p className="canvas-hint" id={hintId}>{readOnly ? readOnlyMessage ?? "此外部任務已完成，標注內容為唯讀。" : "拖曳新增框選，或按「新增置中框」。選取後用方向鍵移動、Alt＋方向鍵調整大小。"}</p>
+      <details className="canvas-shortcuts"><summary>畫布快捷鍵</summary><p>B 框選，V 選取，＋／− 縮放，F 顯示全圖，Z 放大選取框。按住空白鍵拖曳可平移。Shift 加速微調，Delete 刪除，Ctrl／⌘＋Z 復原，Ctrl／⌘＋Shift＋Z 重做。Alt 拖曳把手可對稱縮放。</p></details>
     </section>
   );
 }

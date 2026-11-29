@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getApiBase, isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable, pickModelFile, supportsNativeFolderPicker } from "./host";
+import { getApiBase, isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable, pickModelFile, pickPythonInterpreter, pickPythonScript, supportsNativeFolderPicker } from "./host";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -78,5 +78,21 @@ describe("desktop host bridge", () => {
     expect(chooseFile).toHaveBeenCalledWith({ properties: ["openDirectory"] });
     expect(mocks.invoke).not.toHaveBeenCalled();
     expect(mocks.open).not.toHaveBeenCalled();
+  });
+
+  it("selects Python source or a custom environment in native hosts", async () => {
+    const chooseFile = vi.fn()
+      .mockResolvedValueOnce({ paths: ["D:\\model\\adapter.py"] })
+      .mockResolvedValueOnce({ canceled: true, paths: ["D:\\not-selected"] });
+    setNativeAppHost(chooseFile);
+    expect(await pickPythonScript()).toBe("D:\\model\\adapter.py");
+    expect(await pickPythonInterpreter()).toBeNull();
+    expect(chooseFile).toHaveBeenNthCalledWith(1, { properties: ["openFile"], filters: [{ name: "Python script", extensions: ["py"] }] });
+    expect(chooseFile).toHaveBeenNthCalledWith(2, { properties: ["openFile"] });
+    setNativeAppHost();
+    setDesktopHost(true);
+    mocks.open.mockResolvedValueOnce("/models/.venv/bin/python");
+    expect(await pickPythonInterpreter("/models")).toBe("/models/.venv/bin/python");
+    expect(mocks.open).toHaveBeenCalledWith({ multiple: false, defaultPath: "/models" });
   });
 });

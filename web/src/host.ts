@@ -59,6 +59,35 @@ export async function pickModelFile(defaultPath?: string): Promise<string | null
   return typeof value === "string" ? value : null;
 }
 
+export async function pickPythonScript(defaultPath?: string): Promise<string | null> {
+  const filters = [{ name: "Python script", extensions: ["py"] }];
+  if (isNativeAppHost()) return pickNativeAppFile(filters);
+  if (!isDesktopHost()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const value = await open({
+    multiple: false,
+    defaultPath,
+    filters,
+  });
+  return typeof value === "string" ? value : null;
+}
+
+async function pickNativeAppFile(filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null> {
+  const hostWindow = window as unknown as Window & {
+    cimHost: { chooseFile(options: { properties: string[]; filters?: typeof filters }): Promise<{ canceled?: boolean; paths?: string[]; path?: string }> };
+  };
+  const result = await hostWindow.cimHost.chooseFile({ properties: ["openFile"], ...(filters ? { filters } : {}) });
+  return result.canceled ? null : result.paths?.[0] ?? result.path ?? null;
+}
+
+export async function pickPythonInterpreter(defaultPath?: string): Promise<string | null> {
+  if (isNativeAppHost()) return pickNativeAppFile();
+  if (!isDesktopHost()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const value = await open({ multiple: false, defaultPath });
+  return typeof value === "string" ? value : null;
+}
+
 export async function pickExecutable(defaultPath?: string): Promise<string | null> {
   if (!isDesktopHost()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");

@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
+import { ItemThumbnail } from "./ItemThumbnail";
+import { ModelPanel } from "./ModelPanel";
+import { ReviewProgress, type ReviewFilter } from "./ReviewProgress";
 import { api, loadImageUrl } from "./api";
-import { isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable, pickModelFile } from "./host";
+import { isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable } from "./host";
 import { filterItems } from "./annotationModel";
-import type { Annotation, ExportResult, IwiscTask, IwiscTenant, Item, LabelAnalysis, Manifest, RemoteDataset, Stage, Workspace } from "./types";
+import type { ModelOverlay } from "./modelPreview";
+import type { Annotation, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, Manifest, RemoteDataset, Stage, Workspace } from "./types";
 
 const STAGES: Array<{ id: Stage; label: string; icon: string }> = [
   { id: "data", label: "資料集", icon: "▦" },
@@ -20,7 +24,17 @@ const FORMATS = [
   ["csv", "CSV", "通用資料"],
 ] as const;
 
-const PRELABEL_BATCH_SIZE = 500;
+const EXPORT_EXCLUSION: Record<string, string> = {
+  missing_image: "原始圖檔已移動或無法讀取",
+  review_rejected: "審核退回，待修正",
+  unsupported_annotation: "圖形或標籤不符合格式",
+  missing_classification: "缺少整張圖片分類",
+  unfinished_detection: "尚無有效框選或經審核的負樣本",
+  unfinished: "尚未完成標注",
+};
+
+const REVIEW_ADVANCE_KEY = "annotation-review-auto-advance";
+const REVIEW_STATUS_LABELS = { pending: "待審查", approved: "已核准", rejected: "已退回" };
 
 function lines(value: string) {
   return [...new Set(value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
@@ -32,6 +46,10 @@ function reviewKey(manifestId: string) {
 
 function shortError(error: unknown) {
   return error instanceof Error ? error.message : "本機服務發生錯誤";
+}
+
+function imageDisplayName(item: Pick<Item, "name" | "relative_folder">) {
+  return item.relative_folder ? `${item.relative_folder}/${item.name}` : item.name;
 }
 
 export default function App() {
@@ -70,10 +88,15 @@ export default function App() {
   const [iwiscWorkerId, setIwiscWorkerId] = useState("");
   const [selectedId, setSelectedId] = useState("");
   const [canvasRevision, setCanvasRevision] = useState(0);
+  const [thumbnailRevision, setThumbnailRevision] = useState(0);
+  const [canvasFocus, setCanvasFocus] = useState(false);
   const [detail, setDetail] = useState<{ item: Item; annotation: Annotation } | null>(null);
   const [imageUrl, setImageUrl] = useState("");
   const [dirty, setDirty] = useState(false);
+  const annotationSaveInFlight = useRef(false);
+  const lastImageByManifest = useRef(new Map<string, string>());
   const [search, setSearch] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [classificationFilter, setClassificationFilter] = useState("all");
   const [confidenceFilter, setConfidenceFilter] = useState("all");
@@ -85,61 +108,40 @@ export default function App() {
   const [toolExecutable, setToolExecutable] = useState("");
   const [classification, setClassification] = useState("");
   const [reviewComment, setReviewComment] = useState("");
+  const reviewDrafts = useRef(new Map<string, string>());
+  const [reviewAutoAdvance, setReviewAutoAdvance] = useState(() => localStorage.getItem(REVIEW_ADVANCE_KEY) === "true");
+  const [lastReview, setLastReview] = useState<{ manifestId: string; itemId: string; name: string } | null>(null);
+  const reviewWriteInFlight = useRef(false);
+  const itemSidebar = useRef<HTMLElement>(null);
   const [reviewConfirmed, setReviewConfirmed] = useState(false);
   const [labelAnalysis, setLabelAnalysis] = useState<LabelAnalysis | null>(null);
   const [renameFrom, setRenameFrom] = useState("");
   const [renameTo, setRenameTo] = useState("");
   const [mergeFrom, setMergeFrom] = useState<string[]>([]);
   const [mergeTo, setMergeTo] = useState("");
-  const [modelPath, setModelPath] = useState("");
-  const [modelDisplayName, setModelDisplayName] = useState("");
-  const modelFileInput = useRef<HTMLInputElement>(null);
-  const [confidence, setConfidence] = useState(0.25);
-  const [overwritePredictions, setOverwritePredictions] = useState(false);
+  const [modelOverlay, setModelOverlay] = useState<ModelOverlay | null>(null);
   const [exportFormats, setExportFormats] = useState<string[]>(["coco_json"]);
   const [exportDir, setExportDir] = useState("");
   const [allowPartial, setAllowPartial] = useState(false);
   const [enableSplit, setEnableSplit] = useState(false);
   const [split, setSplit] = useState({ train: 70, val: 15, test: 15, stratified: true });
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [exportScope, setExportScope] = useState<ExportScope | null>(null);
+  const checkedExportRevision = useRef("");
+  const [exportScopeError, setExportScopeError] = useState("");
+  const [exportScopeRefresh, setExportScopeRefresh] = useState(0);
   const [exportHistory, setExportHistory] = useState<Array<{ export_id: string; format: string; item_count: number; created_at: string }>>([]);
 
-  async function choosePath(kind: "dataset" | "export" | "model" | "tool") {
+  async function choosePath(kind: "dataset" | "export" | "tool") {
     try {
-      const current = kind === "dataset" ? folderPath : kind === "export" ? exportDir : kind === "model" ? modelPath : toolExecutable;
-      const selected = kind === "model"
-        ? await pickModelFile(current || undefined)
-        : kind === "tool"
-          ? await pickExecutable(current || undefined)
-          : await pickDirectory(current || undefined);
+      const current = kind === "dataset" ? folderPath : kind === "export" ? exportDir : toolExecutable;
+      const selected = kind === "tool" ? await pickExecutable(current || undefined) : await pickDirectory(current || undefined);
       if (selected === null) return;
       if (kind === "dataset") setFolderPath(selected);
       else if (kind === "export") setExportDir(selected);
-      else if (kind === "model") {
-        setModelPath(selected);
-        setModelDisplayName("");
-      }
       else setToolExecutable(selected);
     } catch (reason) {
       setError(shortError(reason));
-    }
-  }
-
-  async function importLocalModel(file: File | undefined) {
-    if (!file) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const stored = await api.uploadLocalModel(file);
-      setModelPath(stored.model_ref);
-      setModelDisplayName(stored.name);
-      setNotice(`本機模型 ${stored.name} 已保存至 ANnoTation App data（${(stored.size_bytes / 1024 / 1024).toFixed(1)} MiB）`);
-    } catch (reason) {
-      setError(shortError(reason));
-    } finally {
-      setBusy(false);
-      if (modelFileInput.current) modelFileInput.current.value = "";
     }
   }
 
@@ -156,6 +158,36 @@ export default function App() {
       setLoading(false);
     });
     return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      if (!dirty && !reviewDrafts.current.size) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
+  }, [dirty]);
+
+  useEffect(() => {
+    let pendingFocus = 0;
+    function focusSearch(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.isComposing ||
+        event.key.toLowerCase() !== "k" || !searchInput.current) return;
+      event.preventDefault();
+      setCanvasFocus(false);
+      cancelAnimationFrame(pendingFocus);
+      pendingFocus = requestAnimationFrame(() => {
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      });
+    }
+    window.addEventListener("keydown", focusSearch);
+    return () => {
+      cancelAnimationFrame(pendingFocus);
+      window.removeEventListener("keydown", focusSearch);
+    };
   }, []);
 
   useEffect(() => {
@@ -187,7 +219,8 @@ export default function App() {
       setLabelsText(value.labels.join("\n"));
       setClassificationLabelsText(value.classification_labels.join("\n"));
       setTool(value.annotation_tool);
-      setSelectedId((current) => value.items.some((item) => item.item_id === current) ? current : value.items[0]?.item_id ?? "");
+      const previousItem = lastImageByManifest.current.get(manifestId);
+      setSelectedId(value.items.find((item) => item.item_id === previousItem)?.item_id ?? value.items[0]?.item_id ?? "");
       setBusy(false);
     }).catch((reason: unknown) => {
       if (!active) return;
@@ -208,13 +241,12 @@ export default function App() {
     let objectUrl = "";
     setDetail(null);
     setImageUrl("");
-    setDirty(false);
     setReviewComment("");
     api.detail(manifestId, selectedId).then(async (value) => {
       if (!active) return;
       setDetail(value);
       setClassification(value.item.classification ?? "");
-      setReviewComment(value.item.review_comment ?? "");
+      setReviewComment(reviewDrafts.current.get(`${manifestId}:${selectedId}`) ?? value.item.review_comment ?? "");
       objectUrl = await loadImageUrl(manifestId, selectedId);
       if (active) setImageUrl(objectUrl);
       else URL.revokeObjectURL(objectUrl);
@@ -229,10 +261,35 @@ export default function App() {
 
   useEffect(() => {
     if (!manifestId) return;
+    let active = true;
     setReviewConfirmed(localStorage.getItem(reviewKey(manifestId)) === "true");
     setExportResult(null);
-    api.exports(manifestId).then(({ exports }) => setExportHistory(exports)).catch(() => setExportHistory([]));
+    setAllowPartial(false);
+    checkedExportRevision.current = "";
+    setExportHistory([]);
+    api.exports(manifestId).then(({ exports }) => {
+      if (active) setExportHistory(exports);
+    }).catch(() => {});
+    return () => { active = false; };
   }, [manifestId]);
+
+  useEffect(() => {
+    setExportScope(null);
+    setExportScopeError("");
+    if (stage !== "export" || !manifestId || !exportFormats.length) return;
+    let active = true;
+    api.exportPreview(manifestId, exportFormats).then((scope) => {
+      if (!active) return;
+      if (checkedExportRevision.current && checkedExportRevision.current !== scope.revision) {
+        setAllowPartial(false);
+        checkedExportRevision.current = "";
+      }
+      setExportScope(scope);
+    }).catch((reason: unknown) => {
+      if (active) setExportScopeError(shortError(reason));
+    });
+    return () => { active = false; };
+  }, [stage, manifestId, exportFormats, exportScopeRefresh]);
 
   useEffect(() => {
     if (stage !== "data" || panel !== "labels" || !manifestId) return;
@@ -246,7 +303,8 @@ export default function App() {
   );
   const pageSize = 20;
   const pageCount = Math.max(1, Math.ceil(filteredItems.length / pageSize));
-  const visibleItems = filteredItems.slice(page * pageSize, (page + 1) * pageSize);
+  const listPage = Math.min(page, pageCount - 1);
+  const visibleItems = filteredItems.slice(listPage * pageSize, (listPage + 1) * pageSize);
   const mergeSources = mergeFrom.filter((label) => label !== mergeTo);
   const mergeSourceFiles = mergeSources.reduce((total, label) => total + (labelAnalysis?.label_map[label] ?? 0), 0);
   const mergeSourceShapes = mergeSources.reduce((total, label) => total + (labelAnalysis?.label_counts[label] ?? 0), 0);
@@ -258,16 +316,56 @@ export default function App() {
   const currentManifest = manifests.find((item) => item.manifest_id === manifestId);
   const linkedIwiscTask = workspace?.iwisc_task ?? null;
   const linkedTaskCompleted = linkedIwiscTask?.ant_active === 2;
-  const currentItem = detail?.item ?? allItems.find((item) => item.item_id === selectedId) ?? null;
+  const currentItem = allItems.find((item) => item.item_id === selectedId) ?? null;
   const selectedDetailReady = detail?.item.item_id === selectedId;
   const imageCount = workspace?.total ?? currentManifest?.item_count ?? 0;
   const approvedCount = allItems.filter((item) => item.review_status === "approved").length;
   const rejectedCount = allItems.filter((item) => item.review_status === "rejected").length;
   const pendingReviewCount = Math.max(0, allItems.length - approvedCount - rejectedCount);
+  const reviewReady = selectedDetailReady && Boolean(imageUrl) && !linkedTaskCompleted && !dirty;
+  const reviewDraftKey = `${manifestId}:${selectedId}`;
+  const selectedQueueIndex = filteredItems.findIndex((item) => item.item_id === selectedId);
   const selectedItemIndex = allItems.findIndex((item) => item.item_id === selectedId);
+  const queueIds = new Set(filteredItems.map((item) => item.item_id));
+  const previousItem = selectedQueueIndex >= 0
+    ? filteredItems[selectedQueueIndex - 1]
+    : allItems.slice(0, Math.max(0, selectedItemIndex)).reverse().find((item) => queueIds.has(item.item_id));
+  const nextItem = selectedQueueIndex >= 0
+    ? filteredItems[selectedQueueIndex + 1]
+    : allItems.slice(selectedItemIndex + 1).find((item) => queueIds.has(item.item_id));
   const duplicateHandoff = workspace?.handoff_context?.kind === "duplicate_pair_review"
     ? workspace.handoff_context
     : null;
+  const currentModelOverlay = modelOverlay?.manifestId === manifestId && modelOverlay.itemId === selectedId ? modelOverlay : undefined;
+
+  useEffect(() => {
+    if (stage !== "review") return;
+    const list = itemSidebar.current?.querySelector<HTMLElement>(".item-list");
+    const selected = list?.querySelector<HTMLElement>('.item-row[aria-current="true"]');
+    if (!list || !selected) return;
+    const viewport = list.getBoundingClientRect();
+    const row = selected.getBoundingClientRect();
+    if (row.top < viewport.top) list.scrollTop -= viewport.top - row.top;
+    if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
+  }, [stage, selectedId, listPage]);
+
+  useEffect(() => {
+    if (stage !== "review") return;
+    const reviewShortcut = (event: KeyboardEvent) => {
+      if (!reviewReady || busy || event.defaultPrevented || event.isComposing || event.repeat
+        || event.ctrlKey || event.metaKey || event.altKey || !event.shiftKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (
+        target.isContentEditable || target.closest("input, textarea, select, [role='textbox'], dialog[open]")
+      )) return;
+      const key = event.key.toLowerCase();
+      if (key !== "a" && key !== "r") return;
+      event.preventDefault();
+      void updateReview(key === "a" ? "approved" : "rejected");
+    };
+    window.addEventListener("keydown", reviewShortcut);
+    return () => window.removeEventListener("keydown", reviewShortcut);
+  });
 
   async function refreshWorkspace(id = manifestId, resetCanvas = true) {
     if (!id) return;
@@ -290,17 +388,58 @@ export default function App() {
     }
   }
 
-  async function saveCurrentAnnotation() {
-    if (!manifestId || !selectedId || !detail || !dirty || linkedTaskCompleted) return;
+  async function persistCurrentAnnotation() {
+    if (!dirty) return;
+    if (!manifestId || !detail || detail.item.item_id !== selectedId || linkedTaskCompleted) {
+      throw new Error("目前影像無法保存");
+    }
+    const { annotation } = detail;
+    const saved = await api.saveAnnotation(manifestId, selectedId, annotation);
+    if (!saved.saved) throw new Error("本機服務未確認保存成功");
+
+    // Keep the filtered queue in sync without rescanning every image on each save.
+    const itemUpdate = {
+      has_annotation: saved.shape_count > 0 || Boolean(saved.review_negative),
+      has_bbox: annotation.shapes.some((shape) => shape.shape_type === "rectangle"),
+      shape_count: saved.shape_count,
+      shapes: annotation.shapes,
+      labels: [...new Set(annotation.shapes.map((shape) => shape.label).filter(Boolean))],
+      max_conf: annotation.shapes.reduce((max, shape) => Math.max(max, Number(shape.score) || 0), 0),
+      ...(saved.review_status && {
+        review_status: saved.review_status,
+        review_negative: Boolean(saved.review_negative),
+        review_comment: saved.review_comment,
+        reviewer: saved.reviewer,
+        reviewed_at: saved.reviewed_at,
+      }),
+    };
+    setWorkspace((current) => {
+      if (!current) return current;
+      const items = current.items.map((item) => item.item_id === selectedId ? { ...item, ...itemUpdate } : item);
+      const annotated = items.filter((item) => item.has_annotation).length;
+      return { ...current, items, annotated, pending: Math.max(0, current.total - annotated) };
+    });
+    markReviewConfirmed(false);
+    setDirty(false);
+    setNotice("標注已保存");
+  }
+
+  async function afterSavingAnnotation(action: () => void, failure: string) {
+    if (busy || annotationSaveInFlight.current) return;
+    setError("");
+    if (!dirty) {
+      action();
+      return;
+    }
+    annotationSaveInFlight.current = true;
     setBusy(true);
     try {
-      await api.saveAnnotation(manifestId, selectedId, detail.annotation);
-      setDirty(false);
-      setNotice("標注已保存");
-      await refreshWorkspace(manifestId, false);
+      await persistCurrentAnnotation();
+      action();
     } catch (reason) {
-      setError(shortError(reason));
+      setError(`${failure}：${shortError(reason)}`);
     } finally {
+      annotationSaveInFlight.current = false;
       setBusy(false);
     }
   }
@@ -311,10 +450,7 @@ export default function App() {
     setBusy(true);
     setError("");
     try {
-      if (dirty && selectedId && detail) {
-        await api.saveAnnotation(manifestId, selectedId, detail.annotation);
-        setDirty(false);
-      }
+      await persistCurrentAnnotation();
       const result = await api.completeIwiscTask(manifestId, iwiscWorkerId);
       const refreshed = await api.workspace(manifestId, {});
       setWorkspace(refreshed);
@@ -332,23 +468,43 @@ export default function App() {
     }
   }
 
-  async function chooseItem(itemId: string) {
-    if (itemId === selectedId) return;
-    if (dirty && detail && manifestId) {
-      try {
-        await api.saveAnnotation(manifestId, selectedId, detail.annotation);
-        setNotice("標注已保存");
-      } catch (reason) {
-        setError(`切換圖片前無法保存：${shortError(reason)}`);
-        return;
-      }
-    }
+  function selectItem(itemId: string, queueIndex: number) {
+    lastImageByManifest.current.set(manifestId, itemId);
+    setDetail(null);
+    setImageUrl("");
     setSelectedId(itemId);
-    setDirty(false);
+    if (queueIndex >= 0) setPage(Math.floor(queueIndex / pageSize));
+  }
+
+  function chooseItem(itemId: string) {
+    if (!itemId || itemId === selectedId) return;
+    void afterSavingAnnotation(() => {
+      selectItem(itemId, filteredItems.findIndex((item) => item.item_id === itemId));
+    }, "切換圖片前無法保存");
+  }
+
+  function activateManifest(nextId: string) {
+    if (nextId === manifestId) return;
+    if (selectedId) lastImageByManifest.current.set(manifestId, selectedId);
+    setManifestId(nextId);
+    setSelectedId("");
+    setWorkspace(null);
+    setDetail(null);
+    setImageUrl("");
+    clearFilters();
+  }
+
+  function chooseManifest(nextId: string, openWorkbench = false) {
+    if (nextId === manifestId && !openWorkbench) return;
+    void afterSavingAnnotation(() => {
+      activateManifest(nextId);
+      if (openWorkbench) setStage("workspace");
+    }, "切換資料集前無法保存");
   }
 
   async function createDataset(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || dirty) return;
     setBusy(true);
     setError("");
     try {
@@ -372,7 +528,7 @@ export default function App() {
       const created = await api.createDataset(params);
       const result = await api.manifests();
       setManifests(result.manifests);
-      setManifestId(created.manifest_id);
+      activateManifest(created.manifest_id);
       setStage("workspace");
       setNotice(sourceMode === "iwisc"
         ? `任務 ${created.iwisc_ant_id || selectedIwiscAntId} 已載入，共 ${created.item_count} 張圖片`
@@ -487,24 +643,84 @@ export default function App() {
         ...current,
         items: current.items.map((item) => item.item_id === selectedId ? { ...item, classification: label, has_classification: Boolean(label) } : item),
       } : current);
+      markReviewConfirmed(false);
     } catch (reason) {
       setError(shortError(reason));
     }
   }
 
-  async function updateReview(status: "approved" | "rejected" | "pending") {
-    if (!manifestId || !selectedId || !selectedDetailReady || linkedTaskCompleted) return;
+  function changeReviewNote(value: string) {
+    setReviewComment(value);
+    if (value === (detail?.item.review_comment ?? "")) reviewDrafts.current.delete(reviewDraftKey);
+    else reviewDrafts.current.set(reviewDraftKey, value);
+  }
+
+  function changeReviewAdvance(enabled: boolean) {
+    setReviewAutoAdvance(enabled);
+    localStorage.setItem(REVIEW_ADVANCE_KEY, String(enabled));
+  }
+
+  function selectReviewScope(filter: ReviewFilter) {
+    const nextFilter = filter === statusFilter ? "all" : filter;
+    const queue = filterItems(allItems, search, nextFilter, classificationFilter, confidenceFilter, labelFilter);
+    const position = queue.findIndex((item) => item.item_id === selectedId);
+    void afterSavingAnnotation(() => {
+      setStatusFilter(nextFilter);
+      if (position < 0 && queue[0]) selectItem(queue[0].item_id, 0);
+      else setPage(Math.floor(Math.max(0, position) / pageSize));
+    }, "切換審核清單前無法保存");
+  }
+
+  async function updateReview(status: "approved" | "rejected" | "pending", negative = false) {
+    if (!manifestId || !selectedId || !currentItem || !reviewReady || busy || reviewWriteInFlight.current) return;
+    reviewWriteInFlight.current = true;
     setBusy(true);
+    setError("");
     try {
-      await api.review(manifestId, selectedId, status, reviewComment);
-      setWorkspace((current) => current ? {
-        ...current,
-        items: current.items.map((item) => item.item_id === selectedId ? { ...item, review_status: status, review_comment: reviewComment } : item),
-      } : current);
-      setNotice(status === "approved" ? "已核准這張圖片" : status === "rejected" ? "已退回這張圖片" : "已重設為待審");
+      const result = negative
+        ? await api.review(manifestId, selectedId, status, reviewComment, true)
+        : await api.review(manifestId, selectedId, status, reviewComment);
+      const review = {
+        review_status: status,
+        review_comment: result.comment ?? reviewComment,
+        review_negative: Boolean(result.review_negative),
+        reviewer: result.reviewer,
+        reviewed_at: result.timestamp,
+        has_annotation: (currentItem.shape_count ?? detail?.annotation.shapes.length ?? 0) > 0 || Boolean(result.review_negative),
+      };
+      const applyReview = (item: Item) => item.item_id === selectedId ? { ...item, ...review } : item;
+      reviewDrafts.current.delete(reviewDraftKey);
+      setReviewComment(review.review_comment);
+      setDetail((current) => current?.item.item_id === selectedId ? { ...current, item: { ...current.item, ...review } } : current);
+      setWorkspace((current) => {
+        if (!current || current.manifest_id !== manifestId) return current;
+        const items = current.items.map(applyReview);
+        const annotated = items.filter((item) => item.has_annotation).length;
+        return { ...current, items, annotated, pending: Math.max(0, current.total - annotated) };
+      });
+      markReviewConfirmed(false);
+      const message = negative ? "已確認為負樣本" : status === "approved" ? "已核准這張圖片" : status === "rejected" ? "已退回這張圖片" : "已重設為待審";
+      if (status !== "pending") setLastReview({ manifestId, itemId: selectedId, name: imageDisplayName(currentItem) });
+      if (reviewAutoAdvance && status !== "pending") {
+        const queue = filterItems(allItems.map(applyReview), search, statusFilter, classificationFilter, confidenceFilter, labelFilter);
+        const pendingOnly = statusFilter === "all" || statusFilter === "review-pending";
+        const candidates = queue.filter((item) => item.item_id !== selectedId &&
+          (!pendingOnly || !item.review_status || item.review_status === "pending"));
+        const laterIds = new Set(allItems.slice(selectedItemIndex + 1).map((item) => item.item_id));
+        const target = candidates.find((item) => laterIds.has(item.item_id)) ?? (pendingOnly ? candidates[0] : undefined);
+        if (target) {
+          selectItem(target.item_id, queue.findIndex((item) => item.item_id === target.item_id));
+          setNotice(`${message}，已開啟 ${imageDisplayName(target)}`);
+        } else {
+          setNotice(`${message}，目前沒有下一張符合條件的影像`);
+        }
+      } else {
+        setNotice(message);
+      }
     } catch (reason) {
-      setError(shortError(reason));
+      setError(`審核未保存：${shortError(reason)}`);
     } finally {
+      reviewWriteInFlight.current = false;
       setBusy(false);
     }
   }
@@ -539,67 +755,12 @@ export default function App() {
     });
   }
 
-  async function runPrelabel(itemIds?: string[]) {
-    if (!manifestId) return;
-    if (dirty) {
-      setError("請先保存目前標注，再執行 AI 預標注。");
-      return;
-    }
-    const targetIds = [...new Set(itemIds ?? allItems.map((item) => item.item_id))];
-    if (!targetIds.length) {
-      setNotice("這個資料集沒有可執行預標注的影像。");
-      return;
-    }
-    const batchCount = Math.ceil(targetIds.length / PRELABEL_BATCH_SIZE);
-    const totals = { ok: 0, skipped: 0, errors: 0, detected: 0 };
-    let completedBatches = 0;
+  async function launchTool() {
+    if (!manifestId || !selectedId || busy) return;
     setBusy(true);
     setError("");
     try {
-      for (let batch = 0; batch < batchCount; batch += 1) {
-        const start = batch * PRELABEL_BATCH_SIZE;
-        const batchIds = targetIds.slice(start, start + PRELABEL_BATCH_SIZE);
-        setNotice(`AI 預標注處理中：第 ${batch + 1} / ${batchCount} 批（${batchIds.length} 張）`);
-        const result = await api.prelabel(manifestId, {
-          model_path: modelPath,
-          confidence,
-          overwrite: overwritePredictions,
-          item_ids: batchIds,
-        }) as { ok: number; skipped: number; errors: number; detected: number };
-        totals.ok += Number(result.ok) || 0;
-        totals.skipped += Number(result.skipped) || 0;
-        totals.errors += Number(result.errors) || 0;
-        totals.detected += Number(result.detected) || 0;
-        completedBatches += 1;
-      }
-      setNotice(`AI 預標注完成：${totals.ok} 張、${totals.detected} 個框；略過 ${totals.skipped} 張，錯誤 ${totals.errors} 張（${batchCount} 批）`);
-      await refreshWorkspace();
-    } catch (reason) {
-      if (completedBatches > 0) {
-        const failure = shortError(reason);
-        await refreshWorkspace();
-        setError(`AI 預標注於第 ${completedBatches + 1} / ${batchCount} 批停止；前 ${completedBatches} 批已完成（${totals.ok} 張、${totals.detected} 個框）。${failure}`);
-      } else {
-        setError(shortError(reason));
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function launchTool() {
-    if (!manifestId || !selectedId) return;
-    if (dirty && detail) {
-      try {
-        await api.saveAnnotation(manifestId, selectedId, detail.annotation);
-        setDirty(false);
-      } catch (reason) {
-        setError(`啟動外部工具前無法保存：${shortError(reason)}`);
-        return;
-      }
-    }
-    setBusy(true);
-    try {
+      await persistCurrentAnnotation();
       await api.launchTool(manifestId, selectedId, tool, toolExecutable);
       setNotice("已要求本機標注工具開啟目前圖片");
     } catch (reason) {
@@ -614,9 +775,9 @@ export default function App() {
   }
 
   async function exportDataset() {
-    if (!manifestId) return;
-    if (workspace && workspace.pending > 0 && !allowPartial) {
-      setError("還有未標注圖片。請完成標注，或明確勾選允許部分匯出。");
+    if (!manifestId || !exportScope) return;
+    if (exportScope.excluded_items > 0 && !allowPartial) {
+      setError("請先處理未符條件的影像，或勾選允許部分匯出。");
       return;
     }
     if (!reviewConfirmed) {
@@ -629,10 +790,13 @@ export default function App() {
     }
     setBusy(true);
     setError("");
+    setExportResult(null);
     try {
       const result = await api.export(manifestId, {
         export_formats: exportFormats,
         export_dir: exportDir,
+        allow_partial: allowPartial,
+        scope_revision: exportScope.revision,
         enable_split: enableSplit,
         split_train: split.train,
         split_val: split.val,
@@ -640,6 +804,12 @@ export default function App() {
         stratified: split.stratified,
       });
       setExportResult(result);
+      if (result.mode === "scope_changed" && result.scope) {
+        setExportScope(result.scope);
+        setAllowPartial(false);
+        checkedExportRevision.current = "";
+        markReviewConfirmed(false);
+      }
       if (result.mode === "done") {
         setNotice("匯出完成");
         const history = await api.exports(manifestId);
@@ -652,15 +822,22 @@ export default function App() {
     }
   }
 
-  function changeStage(next: Stage) {
-    if (dirty && next !== stage) void saveCurrentAnnotation();
-    setStage(next);
-    setError("");
+  function clearFilters() {
+    setSearch("");
     setPage(0);
     setStatusFilter("all");
     setClassificationFilter("all");
     setConfidenceFilter("all");
     setLabelFilter("all");
+  }
+
+  function changeStage(next: Stage, nextPanel?: "source" | "labels") {
+    if (next === stage && !nextPanel) return;
+    void afterSavingAnnotation(() => {
+      setStage(next);
+      if (nextPanel) setPanel(nextPanel);
+      clearFilters();
+    }, "切換工作階段前無法保存");
   }
 
   function markReviewConfirmed(checked: boolean) {
@@ -676,35 +853,40 @@ export default function App() {
   if (loading) return <main className="boot-screen"><div className="brand-mark">A</div><p>正在連線到本機工作區…</p></main>;
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" onKeyDown={(event) => {
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.altKey || event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s" ||
+        (stage !== "workspace" && stage !== "review") || !dirty) return;
+      event.preventDefault();
+      if (!busy && !linkedTaskCompleted) void afterSavingAnnotation(() => {}, "保存標注失敗");
+    }}>
       <header className="topbar">
-        <div className="brand-lockup"><div className="brand-mark">A</div><div><strong>ANnoTation</strong><span>LOCAL VISION WORKSPACE</span></div></div>
+        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">A</div><strong>ANnoTation</strong></div>
         <div className="topbar-center">
           {currentManifest ? <><span className="status-dot" /><span className="top-dataset">{currentManifest.name}</span><span className="top-count">{imageCount.toLocaleString()} 張圖片</span></> : <span className="muted">尚未選擇資料集</span>}
         </div>
-        <div className="topbar-right"><span className="local-badge"><i />本機資料</span><button className="avatar-button" title="本機工作階段">{(navigator.language.startsWith("zh") ? "本" : "L")}</button></div>
+        <div className="topbar-right"><span className="local-badge"><i aria-hidden="true" />本機工作區</span></div>
       </header>
 
       <nav className="stage-nav" aria-label="工作流程">
-        {STAGES.map((item, index) => <button key={item.id} type="button" className={`stage-tab ${stage === item.id ? "active" : ""} ${STAGES.findIndex((row) => row.id === stage) > index ? "complete" : ""}`} onClick={() => changeStage(item.id)}>
-          <span className="stage-icon">{item.icon}</span><span>{item.label}</span>
+        {STAGES.map((item) => <button key={item.id} type="button" className={`stage-tab ${stage === item.id ? "active" : ""}`} aria-current={stage === item.id ? "step" : undefined} disabled={busy} onClick={() => changeStage(item.id)}>
+          <span className="stage-icon" aria-hidden="true">{item.icon}</span><span>{item.label}</span>
         </button>)}
-        <div className="stage-progress"><span style={{ width: `${((STAGES.findIndex((item) => item.id === stage) + 1) / STAGES.length) * 100}%` }} /></div>
       </nav>
 
       <main className="main-content">
-        {(error || notice) && <div className={`notice ${error ? "error" : "success"}`} role="status"><span>{error || notice}</span><button onClick={() => { setError(""); setNotice(""); }} aria-label="關閉訊息" type="button">×</button></div>}
+        {(error || notice) && <div className={`notice ${error ? "error" : "success"}`} role={error ? "alert" : "status"}><span>{error || notice}</span><button onClick={() => { setError(""); setNotice(""); }} aria-label="關閉訊息" type="button">×</button></div>}
         {busy && <div className="busy-line" aria-label="處理中"><span /></div>}
 
         {stage === "data" && <section className="page-section">
-          <div className="page-heading"><div><p className="eyebrow">DATASET MANAGEMENT</p><h1>資料集與標籤</h1><p className="page-description">建立本機影像資料集，設定標注類別並檢視既有資料。</p></div><div className="heading-illustration">▦</div></div>
+          <div className="page-heading"><div><h1>資料集與標籤</h1><p className="page-description">建立本機影像資料集，設定標注類別。</p></div></div>
           <div className="subnav"><button className={panel === "source" ? "selected" : ""} onClick={() => setPanel("source")} type="button">資料來源</button><button className={panel === "labels" ? "selected" : ""} onClick={() => setPanel("labels")} type="button">標籤管理</button></div>
           {panel === "source" ? <div className="data-layout">
             <section className="card source-card"><div className="card-title"><span className="card-icon mint">＋</span><div><h2>{sourceMode === "local" ? "新增本機資料集" : sourceMode === "remote" ? "從遠端 Service 載入資料集" : "載入 iWISC 標註任務"}</h2><p>{sourceMode === "local" ? "選擇含有圖片的資料夾作為工作來源" : sourceMode === "remote" ? "先連線取得資料集清單，再下載選取的資料集" : "選擇外部系統與任務，認領後將影像載入本機工作區"}</p></div></div>
               <form onSubmit={createDataset} className="form-stack">
                 <label>來源類型<select aria-label="來源類型" value={sourceMode} onChange={(event) => { const value = event.target.value as "local" | "remote" | "iwisc"; setSourceMode(value); setRemoteDatasets([]); setRemoteDatasetId(""); setIwiscTasks([]); setIwiscTasksLoaded(false); setSelectedIwiscAntId(""); }}><option value="local">本機資料夾</option><option value="remote">遠端 Service</option><option value="iwisc">iWISC 任務</option></select></label>
                 {sourceMode === "local" ? <>
-                  <label>資料夾路徑<input value={folderPath} onChange={(event) => setFolderPath(event.target.value)} placeholder="例如：D:\\datasets\\inspection" required /></label>
+                  <label>資料夾路徑<input value={folderPath} onChange={(event) => setFolderPath(event.target.value)} placeholder="貼上本機影像資料夾路徑" required /></label>
                   {folderPickerHost && <button className="secondary-button" type="button" onClick={() => void choosePath("dataset")}>選擇影像資料夾…</button>}
                   <p className="field-help">圖片路徑只在本機服務中使用，不會傳送到外部伺服器。</p>
                   <label>資料集名稱<input value={datasetName} onChange={(event) => setDatasetName(event.target.value)} placeholder="留空時使用資料夾名稱" /></label>
@@ -751,7 +933,7 @@ export default function App() {
               <div className="source-note"><span>i</span><p>{sourceMode === "local" ? "圖片路徑只在本機服務中使用，不會傳送到外部伺服器。" : sourceMode === "remote" ? "遠端資料會下載至本機工作區，再由本機服務建立資料集。" : "iWISC 只在後端連接外部系統；任務影像下載至本機工作區後再由 React 開啟。"}</p></div>
             </section>
             <section className="card manifest-card"><div className="section-title"><div><h2>最近使用</h2><p>選擇資料集以繼續工作</p></div><span className="count-pill">{manifests.length} 個資料集</span></div>
-              {manifests.length === 0 ? <div className="empty-card"><span>▦</span><h3>還沒有資料集</h3><p>輸入本機資料夾路徑後建立第一個工作區。</p></div> : <div className="manifest-list">{manifests.map((item) => <button key={item.manifest_id} className={`manifest-row ${manifestId === item.manifest_id ? "current" : ""}`} onClick={() => { setManifestId(item.manifest_id); setStage("workspace"); }} type="button">
+              {manifests.length === 0 ? <div className="empty-card"><span>▦</span><h3>還沒有資料集</h3><p>輸入本機資料夾路徑後建立第一個工作區。</p></div> : <div className="manifest-list">{manifests.map((item) => <button key={item.manifest_id} className={`manifest-row ${manifestId === item.manifest_id ? "current" : ""}`} onClick={() => chooseManifest(item.manifest_id, true)} disabled={busy} type="button">
                 <span className="dataset-file-icon">▧</span><span className="manifest-name"><strong>{item.name}</strong><small>{item.source_type === "folder" ? "本機資料夾" : item.source_type}</small></span><span className="manifest-count">{item.item_count.toLocaleString()} <small>張</small></span><span className="row-arrow">›</span>
               </button>)}</div>}
             </section>
@@ -775,9 +957,12 @@ export default function App() {
         </section>}
 
         {(stage === "workspace" || stage === "review") && <section className="workbench-page">
-          <div className="workbench-heading"><div><p className="eyebrow">{stage === "workspace" ? "ANNOTATION WORKSPACE" : "QUALITY REVIEW"}</p><h1>{stage === "workspace" ? "標注工作台" : "審核佇列"}</h1><p className="page-description">{currentManifest?.name ?? "選擇一個資料集以開始"}</p></div><div className="workbench-actions">
-            <select aria-label="目前資料集" value={manifestId} onChange={(event) => setManifestId(event.target.value)}>{manifests.map((item) => <option key={item.manifest_id} value={item.manifest_id}>{item.name} · {item.item_count} 張</option>)}</select>
-            <button className="quiet-button" onClick={() => void refreshWorkspace()} disabled={!manifestId || busy || dirty} type="button">↻ 重新掃描</button>
+          <div className="workbench-heading"><div><h1>{stage === "workspace" ? "標注工作台" : "審核佇列"}</h1><p className="page-description">{currentManifest?.name ?? "選擇一個資料集以開始"}</p></div><div className="workbench-actions">
+            <select aria-label="目前資料集" value={manifestId} disabled={busy} onChange={(event) => chooseManifest(event.target.value)}>{manifests.map((item) => <option key={item.manifest_id} value={item.manifest_id}>{item.name} · {item.item_count} 張</option>)}</select>
+            <button className="quiet-button" onClick={() => {
+              void refreshWorkspace().then(() => setThumbnailRevision((current) => current + 1));
+            }} disabled={!manifestId || busy || dirty} type="button">↻ 重新掃描</button>
+            {stage === "workspace" && manifestId && <button className="quiet-button canvas-focus-toggle" aria-pressed={canvasFocus} aria-controls="annotation-workbench" onClick={() => setCanvasFocus((value) => !value)} disabled={busy} type="button">{canvasFocus ? "還原工作台" : "專注畫布"}</button>}
           </div></div>
           {duplicateHandoff && <section className="card handoff-review-context" data-testid="handoff-review-context" aria-label="重複影像成對覆核資訊">
             <div className="handoff-review-heading"><div><p className="eyebrow">LV DUPLICATE REVIEW</p><h2>重複影像成對覆核</h2><p>這批有 {duplicateHandoff.pairs.length} 對候選，距離來自 {duplicateHandoff.method === "phash" ? "dHash" : "embedding"}{duplicateHandoff.cross_split_only ? "，只包含跨 split 配對" : ""}。</p></div><strong>人工判斷 · 不會自動刪除影像</strong></div>
@@ -796,29 +981,37 @@ export default function App() {
               <button className="primary-button" type="submit" disabled={busy || !iwiscWorkerId.trim()}>保存並完成任務 <span>→</span></button>
             </form>}
           </section>}
-          {!manifestId ? <div className="empty-state"><span>▦</span><h2>先建立或選擇資料集</h2><p>到「資料集」加入本機影像資料夾。</p><button className="primary-button" onClick={() => setStage("data")} type="button">前往資料集 <span>→</span></button></div> : <>
-            <div className="stats-strip"><div><span className="metric-icon blue">▧</span><div><small>總圖片</small><strong>{imageCount.toLocaleString()}</strong></div></div><div><span className="metric-icon mint">✓</span><div><small>已標注</small><strong>{(imageCount - (workspace?.pending ?? imageCount)).toLocaleString()}</strong></div></div><div><span className="metric-icon amber">◷</span><div><small>待標注</small><strong>{(workspace?.pending ?? imageCount).toLocaleString()}</strong></div></div><div><span className="metric-icon violet">◇</span><div><small>{stage === "review" ? "待審核" : "已分類"}</small><strong>{stage === "review" ? pendingReviewCount.toLocaleString() : allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong></div></div><div className="completion-card"><span>完成進度</span><strong>{imageCount ? Math.round(((imageCount - (workspace?.pending ?? imageCount)) / imageCount) * 100) : 0}%</strong><div className="progress-track"><i style={{ width: `${imageCount ? ((imageCount - (workspace?.pending ?? imageCount)) / imageCount) * 100 : 0}%` }} /></div></div></div>
+          {!manifestId ? <div className="empty-state"><span>▦</span><h2>先建立或選擇資料集</h2><p>到「資料集」加入本機影像資料夾。</p><button className="primary-button" onClick={() => changeStage("data")} type="button">前往資料集 <span>→</span></button></div> : <>
+            {stage === "review" ? <ReviewProgress total={imageCount} pending={pendingReviewCount} approved={approvedCount} rejected={rejectedCount} filter={statusFilter} busy={busy} onFilter={selectReviewScope} /> : <div className="stats-strip"><div><span className="metric-icon blue">▧</span><div><small>總圖片</small><strong>{imageCount.toLocaleString()}</strong></div></div><div><span className="metric-icon mint">✓</span><div><small>已標注</small><strong>{(imageCount - (workspace?.pending ?? imageCount)).toLocaleString()}</strong></div></div><div><span className="metric-icon amber">◷</span><div><small>待標注</small><strong>{(workspace?.pending ?? imageCount).toLocaleString()}</strong></div></div><div><span className="metric-icon violet">◇</span><div><small>已分類</small><strong>{allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong></div></div><div className="completion-card"><span>完成進度</span><strong>{imageCount ? Math.round(((imageCount - (workspace?.pending ?? imageCount)) / imageCount) * 100) : 0}%</strong><div className="progress-track"><i style={{ width: `${imageCount ? ((imageCount - (workspace?.pending ?? imageCount)) / imageCount) * 100 : 0}%` }} /></div></div></div>}
 
-            <div className="workbench-grid">
-              <aside className="item-sidebar card">
-                <div className="item-sidebar-header"><div><h2>{stage === "review" ? "待審項目" : "影像清單"}</h2><span>{filteredItems.length} 張符合條件</span></div><button className="icon-button" onClick={() => setSearch("")} aria-label="清除搜尋" type="button">⌕</button></div>
-                <label className="search-box"><span>⌕</span><input value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} placeholder="搜尋影像名稱…" /><kbd>⌘ K</kbd></label>
+            <div id="annotation-workbench" className={`workbench-grid${stage === "review" ? " review-workbench" : canvasFocus ? " canvas-focus" : ""}`}>
+              <aside className="item-sidebar card" ref={itemSidebar}>
+                <div className="item-sidebar-header"><div><h2>{stage === "review" ? "審核清單" : "影像清單"}</h2><span aria-live="polite">{filteredItems.length} 張符合條件</span></div><button className="icon-button" onClick={() => { setSearch(""); setPage(0); }} aria-label="清除搜尋" type="button">×</button></div>
+                <label className="search-box"><span aria-hidden="true">⌕</span><input ref={searchInput} value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} placeholder="搜尋檔名或資料夾…" aria-label="搜尋影像名稱或資料夾" aria-keyshortcuts="Control+K Meta+K" /><kbd aria-hidden="true">Ctrl/⌘ K</kbd></label>
                 <div className="filter-row"><select aria-label="影像篩選" value={statusFilter} onChange={(event) => changeStatusFilter(event.target.value)}>
                   <option value="all">全部狀態</option>
                   {stage === "workspace" ? <><option value="pending">待標注</option><option value="annotated">已標注</option><option value="unclassified">未分類</option><option value="classified">已分類</option></> : <><option value="review-pending">待審查</option><option value="approved">已核准</option><option value="rejected">已退回</option></>}
-                </select><button className="filter-clear" disabled={statusFilter === "all" && classificationFilter === "all" && confidenceFilter === "all" && labelFilter === "all" && !search} onClick={() => { setStatusFilter("all"); setClassificationFilter("all"); setConfidenceFilter("all"); setLabelFilter("all"); setSearch(""); setPage(0); }} type="button">清除</button></div>
+                </select><button className="filter-clear" disabled={statusFilter === "all" && classificationFilter === "all" && confidenceFilter === "all" && labelFilter === "all" && !search} onClick={clearFilters} type="button">清除</button></div>
                 {stage === "workspace" ? <div className="secondary-filters"><select aria-label="分類篩選" value={classificationFilter} onChange={(event) => { setClassificationFilter(event.target.value); setPage(0); }}><option value="all">全部分類</option><option value="unclassified">未分類</option>{workspace?.classification_labels.map((label) => <option key={label}>{label}</option>)}</select><select aria-label="AI 信心度" value={confidenceFilter} onChange={(event) => { setConfidenceFilter(event.target.value); setPage(0); }}><option value="all">全部信心度</option><option value="low">低信心度 (&lt; 0.50)</option></select></div> : <div className="secondary-filters"><select aria-label="標籤篩選" value={labelFilter} onChange={(event) => { setLabelFilter(event.target.value); setPage(0); }}><option value="all">全部標籤</option>{workspace?.labels.map((label) => <option key={label}>{label}</option>)}</select></div>}
-                <div className="item-list" aria-label="影像清單">{visibleItems.map((item) => <button key={item.item_id} className={`item-row ${item.item_id === selectedId ? "selected" : ""}`} onClick={() => void chooseItem(item.item_id)} type="button">
-                  <span className="item-thumb"><span className="thumb-placeholder">▧</span>{item.has_annotation && <i />}</span><span className="item-meta"><strong title={item.name}>{item.name}</strong><small>{item.shape_count ?? 0} 個框選{item.classification ? ` · ${item.classification}` : ""}</small></span><span className={`review-chip ${item.review_status ?? "pending"}`}>{item.review_status === "approved" ? "已核准" : item.review_status === "rejected" ? "已退回" : item.has_annotation ? "已標注" : "待標注"}</span>
-                </button>)}{visibleItems.length === 0 && <div className="list-empty"><span>⌕</span><p>沒有符合條件的影像</p><button className="text-action" onClick={() => { setSearch(""); setStatusFilter("all"); }} type="button">清除全部篩選</button></div>}</div>
-                <div className="pagination"><button disabled={page === 0} onClick={() => setPage((current) => Math.max(0, current - 1))} aria-label="上一頁" type="button">‹</button><span>{page + 1} / {pageCount}</span><button disabled={page >= pageCount - 1} onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))} aria-label="下一頁" type="button">›</button></div>
+                <div className="item-list" aria-label="影像清單">{visibleItems.map((item) => <button key={item.item_id} className={`item-row ${item.item_id === selectedId ? "selected" : ""}`} aria-current={item.item_id === selectedId ? "true" : undefined} onClick={() => chooseItem(item.item_id)} disabled={busy} type="button">
+                  <ItemThumbnail key={`${manifestId}:${item.item_id}:${thumbnailRevision}`} manifestId={manifestId} itemId={item.item_id} annotated={item.has_annotation} />
+                  <span className="item-meta"><strong title={item.name}>{item.name}</strong>{item.relative_folder && <small className="item-relative-folder" title={item.relative_folder}>{item.relative_folder}/</small>}<small>{item.shape_count ?? 0} 個圖形{item.classification ? ` · ${item.classification}` : ""}</small></span><span className={`review-chip ${item.review_status ?? "pending"}`}>{item.review_negative ? "負樣本" : stage === "review" ? REVIEW_STATUS_LABELS[item.review_status ?? "pending"] : item.review_status === "approved" ? "已核准" : item.review_status === "rejected" ? "已退回" : item.has_annotation ? "已標注" : "待標注"}</span>
+                </button>)}{visibleItems.length === 0 && <div className="list-empty"><span>⌕</span><p>沒有符合條件的影像</p><button className="text-action" onClick={clearFilters} type="button">清除全部篩選</button></div>}</div>
+                <div className="pagination"><button disabled={listPage === 0} onClick={() => setPage(listPage - 1)} aria-label="上一頁" type="button">‹</button><span>{listPage + 1} / {pageCount}</span><button disabled={listPage >= pageCount - 1} onClick={() => setPage(listPage + 1)} aria-label="下一頁" type="button">›</button></div>
               </aside>
 
               <section className="editor-column">
-                {currentItem && detail ? <>
-                  <div className="image-header"><div><div className="crumbs"><span>影像</span><i>/</i><strong>{currentItem.name}</strong></div><div className="image-meta"><span>{currentItem.width ?? "—"} × {currentItem.height ?? "—"} px</span><span>·</span><span>{detail.annotation.shapes.length} 個圖形</span><span>·</span><span className={`save-state ${dirty ? "unsaved" : ""}`}>{dirty ? "尚未儲存" : "已同步"}</span></div></div><div className="image-header-actions"><button className="quiet-button" onClick={() => void launchTool()} disabled={busy || linkedTaskCompleted} type="button">↗ 外部工具</button><button className="primary-button compact-button" onClick={() => void saveCurrentAnnotation()} disabled={!dirty || busy || linkedTaskCompleted} type="button">保存標注 <span>↵</span></button></div></div>
-                  <AnnotationCanvas key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} annotation={detail.annotation} labels={workspace?.labels ?? []} readOnly={linkedTaskCompleted} onChange={(annotation) => { setDetail((current) => current ? { ...current, annotation } : current); setDirty(true); }} />
-                  <div className="image-footer"><button className="quiet-button" disabled={selectedItemIndex <= 0} onClick={() => void chooseItem(allItems[selectedItemIndex - 1]?.item_id ?? "")} type="button">← 上一張</button><span>{Math.max(0, selectedItemIndex + 1)} / {allItems.length}</span><button className="quiet-button" disabled={selectedItemIndex >= allItems.length - 1} onClick={() => void chooseItem(allItems[selectedItemIndex + 1]?.item_id ?? "")} type="button">下一張 →</button></div>
+                {currentItem && detail && selectedDetailReady ? <>
+                  <div className="image-header">
+                    <div className="image-heading-info"><div className="crumbs" title={imageDisplayName(currentItem)}>{currentItem.relative_folder && <span className="image-folder">{currentItem.relative_folder}/</span>}<strong>{currentItem.name}</strong></div><div className="image-meta"><span>{currentItem.width ?? "—"} × {currentItem.height ?? "—"} px</span><span>{detail.annotation.shapes.length} 個圖形</span><span className={`save-state ${dirty ? "unsaved" : ""}`} aria-live="polite">{annotationSaveInFlight.current ? "保存中…" : dirty ? "尚未儲存" : "已同步"}</span></div></div>
+                    <div className="image-header-actions"><button className="quiet-button" onClick={() => void launchTool()} disabled={busy || linkedTaskCompleted} type="button">↗ 外部工具</button><button className="primary-button compact-button" aria-keyshortcuts="Control+S Meta+S" title="保存標注 · Ctrl／⌘＋S" onClick={() => void afterSavingAnnotation(() => {}, "保存標注失敗")} disabled={!dirty || busy || linkedTaskCompleted} type="button">保存標注</button></div>
+                  </div>
+                  <AnnotationCanvas key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} annotation={detail.annotation} labels={workspace?.labels ?? []} suggestionShapes={currentModelOverlay?.shapes} suggestionDemo={currentModelOverlay?.demo} readOnly={linkedTaskCompleted || busy} readOnlyMessage={busy && !linkedTaskCompleted ? "正在處理，請稍候。" : undefined} onChange={(annotation) => { setDetail((current) => current ? { ...current, annotation } : current); setDirty(true); }} />
+                  <div className="image-footer">
+                    <button className="quiet-button" disabled={busy || !previousItem} onClick={() => chooseItem(previousItem?.item_id ?? "")} type="button">← 上一張</button>
+                    <span aria-live="polite">{selectedQueueIndex < 0 ? "目前圖片不在篩選結果中" : `${selectedQueueIndex + 1} / ${filteredItems.length}`}</span>
+                    <button className="quiet-button" disabled={busy || !nextItem} onClick={() => chooseItem(nextItem?.item_id ?? "")} type="button">下一張 →</button>
+                  </div>
                 </> : <div className="empty-canvas"><span>▧</span><p>{allItems.length ? "選擇一張影像以開始" : "這個資料集目前沒有可用圖片"}</p></div>}
               </section>
 
@@ -828,23 +1021,29 @@ export default function App() {
                     <label className="field-label">分類結果<select value={classification} onChange={(event) => void saveClassification(event.target.value)} disabled={!selectedDetailReady || busy || linkedTaskCompleted}><option value="">尚未分類</option>{(workspace?.classification_labels ?? []).map((label) => <option key={label}>{label}</option>)}{classification && !workspace?.classification_labels.includes(classification) && <option>{classification}</option>}</select></label>
                     <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 6).map((label) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}</button>)}</div>
                   </section>
-                  <section className="card inspector-card"><div className="inspector-title"><span className="inspector-icon violet">✦</span><div><h2>AI 預標注</h2><p>使用本機 YOLO 模型建議框選</p></div></div>
-                    <label className="field-label">本機 YOLO 模型<input aria-label="模型檔案路徑" value={modelDisplayName || modelPath} onChange={(event) => { setModelPath(event.target.value); setModelDisplayName(""); }} placeholder="選擇或輸入本機 .pt 模型" /></label>
-                    {desktopHost && <button className="secondary-button" type="button" onClick={() => void choosePath("model")}>選擇模型檔案…</button>}
-                    <button className="secondary-button" type="button" onClick={() => modelFileInput.current?.click()} disabled={busy}>匯入本機模型檔…</button>
-                    <input ref={modelFileInput} aria-label="匯入本機 YOLO 模型" type="file" accept=".pt,.onnx,.engine" onChange={(event) => void importLocalModel(event.currentTarget.files?.[0])} style={{ display: "none" }} />
-                    <span className="field-help">匯入檔會保存於本機 App data，最大 256 MiB；選取後由本機 Python worker 載入。</span>
-                    <label className="field-label range-label">信心度 <strong>{confidence.toFixed(2)}</strong><input type="range" min="0" max="1" step="0.01" value={confidence} onChange={(event) => setConfidence(Number(event.target.value))} /></label>
-                    <label className="checkbox-row small-check"><input type="checkbox" checked={overwritePredictions} onChange={(event) => setOverwritePredictions(event.target.checked)} /><span>覆寫現有標注</span></label>
-                    <div className="prelabel-actions"><button className="secondary-button" onClick={() => void runPrelabel(selectedId ? [selectedId] : [])} disabled={!modelPath.trim() || !currentItem || busy} type="button">✦ 對此圖執行</button><button className="secondary-button" onClick={() => void runPrelabel()} disabled={!modelPath.trim() || busy} type="button">對資料集執行</button></div><span className="field-help">每批最多 500 張圖片。可調整信心度及覆寫現有標注。</span>
-                  </section>
-                  <section className="card inspector-card settings-mini"><div className="inspector-title"><span className="inspector-icon mint">⚙</span><div><h2>標注設定</h2><p>{workspace?.labels.length ?? 0} 個框選類別</p></div></div><label className="field-label">外部標注工具<select value={tool} onChange={(event) => setTool(event.target.value)}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label><label className="field-label">工具執行檔（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="工具未加入 PATH 時指定" /></label>{desktopHost && <button className="secondary-button" type="button" onClick={() => void choosePath("tool")}>選擇工具執行檔…</button>}<button className="text-action" onClick={() => { setStage("data"); setPanel("labels"); }} type="button">管理標籤與分類 →</button></section>
+                  <ModelPanel key={manifestId} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} labels={workspace?.labels ?? []} busy={busy} dirty={dirty} readOnly={linkedTaskCompleted} setBusy={setBusy} onApplied={async () => { markReviewConfirmed(false); await refreshWorkspace(); }} onSelectItem={(itemId) => void chooseItem(itemId)} onOverlayChange={setModelOverlay} />
+                  <section className="card inspector-card settings-mini"><div className="inspector-title"><span className="inspector-icon mint">⚙</span><div><h2>標注設定</h2><p>{workspace?.labels.length ?? 0} 個框選類別</p></div></div><label className="field-label">外部標注工具<select value={tool} onChange={(event) => setTool(event.target.value)}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label><label className="field-label">工具執行檔（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="工具未加入 PATH 時指定" /></label>{desktopHost && <button className="secondary-button" type="button" onClick={() => void choosePath("tool")}>選擇工具執行檔…</button>}<button className="text-action" onClick={() => changeStage("data", "labels")} disabled={busy} type="button">管理標籤與分類 →</button></section>
                 </> : <section className="card inspector-card review-card"><div className="inspector-title"><span className="inspector-icon amber">✓</span><div><h2>審核決策</h2><p>檢視框選與分類後記錄結果</p></div></div>
-                    <div className="review-stats"><div><small>待審查</small><strong>{pendingReviewCount}</strong></div><div><small>已核准</small><strong>{approvedCount}</strong></div><div><small>已退回</small><strong>{rejectedCount}</strong></div></div>
-                    <label className="field-label">審核備註<textarea rows={4} value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="輸入需要修正的內容或審核說明…" disabled={!selectedDetailReady || busy || linkedTaskCompleted} /></label>
-                    <div className="review-actions"><button className="reject-button" onClick={() => void updateReview("rejected")} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">退回修正</button><button className="approve-button" onClick={() => void updateReview("approved")} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">✓ 核准標注</button></div>
-                    {currentItem?.review_status !== "pending" && <button className="text-action" onClick={() => void updateReview("pending")} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">重設為待審</button>}
-                    <div className="review-attestation"><label className="checkbox-row"><input type="checkbox" checked={reviewConfirmed} onChange={(event) => markReviewConfirmed(event.target.checked)} /><span>我已完成必要抽查與異常處理</span></label><p>此確認會保存在本機，並作為匯出前檢查的一部分。</p></div>
+                    <div className="review-panel-options">
+                      <label className="checkbox-row"><input type="checkbox" checked={reviewAutoAdvance} onChange={(event) => changeReviewAdvance(event.target.checked)} disabled={busy || linkedTaskCompleted} /><span>保存後自動開啟下一張</span></label>
+                      <details className="review-shortcuts"><summary>審核快捷鍵</summary><p><kbd>Shift</kbd> + <kbd>A</kbd> 核准，<kbd>Shift</kbd> + <kbd>R</kbd> 退回。連續審核時，「全部狀態」會跳過已審影像。</p></details>
+                    </div>
+                    {currentItem && <p className="review-current">目前狀態 <strong>{REVIEW_STATUS_LABELS[currentItem.review_status ?? "pending"]}</strong></p>}
+                    {dirty && <p className="review-note-draft">請先保存標注，再提交審核決定。</p>}
+                    <label className="field-label">審核備註<textarea rows={3} maxLength={4000} value={reviewComment} onChange={(event) => changeReviewNote(event.target.value)} placeholder="輸入需要修正的內容或審核說明…" disabled={!selectedDetailReady || busy || linkedTaskCompleted} /></label>
+                    {selectedDetailReady && reviewDrafts.current.has(reviewDraftKey) && <div className="review-draft-actions"><span>備註尚未提交</span><button className="text-action" type="button" disabled={busy} onClick={() => changeReviewNote(detail?.item.review_comment ?? "")}>放棄草稿</button></div>}
+                    <div className="review-actions">
+                      <button className="reject-button" onClick={() => void updateReview("rejected")} disabled={!reviewReady || busy} aria-keyshortcuts="Shift+R" type="button">退回修正</button>
+                      <button className="approve-button" onClick={() => void updateReview("approved")} disabled={!reviewReady || busy} aria-keyshortcuts="Shift+A" type="button"><span aria-hidden="true">✓ </span>核准標注</button>
+                    </div>
+                    {selectedDetailReady && currentItem?.review_status && currentItem.review_status !== "pending" && <button className="text-action" onClick={() => void updateReview("pending")} disabled={!reviewReady || busy} type="button">重設為待審</button>}
+                    {lastReview?.manifestId === manifestId && lastReview.itemId !== selectedId && <div className="review-return"><button className="text-action" type="button" disabled={busy} onClick={() => chooseItem(lastReview.itemId)}>回到上次審核</button><span>{lastReview.name}</span></div>}
+                    {currentItem?.reviewer && <p className="review-attribution">審核者 {currentItem.reviewer}{currentItem.reviewed_at ? ` · ${new Date(currentItem.reviewed_at).toLocaleString("zh-TW")}` : ""}</p>}
+                    {selectedDetailReady && detail?.annotation.shapes.length === 0 && <div className="negative-review">
+                      {currentItem?.review_negative ? <strong>已審核為負樣本</strong> : <button className="secondary-button" onClick={() => void updateReview("approved", true)} disabled={!reviewReady || busy} type="button">確認為負樣本</button>}
+                      <p>確認圖中沒有目標後使用。匯出偵測資料時會保留這張圖片的空標注。</p>
+                    </div>}
+                    <div className="review-attestation"><label className="checkbox-row"><input type="checkbox" checked={reviewConfirmed} onChange={(event) => markReviewConfirmed(event.target.checked)} /><span>我已完成必要抽查與異常處理</span></label><p>審核決策變更後需重新確認。</p></div>
                   </section>}
               </aside>
             </div>
@@ -852,26 +1051,54 @@ export default function App() {
         </section>}
 
         {stage === "export" && <section className="page-section export-page">
-          <div className="page-heading"><div><p className="eyebrow">EXPORT & DELIVERY</p><h1>匯出資料</h1><p className="page-description">檢查資料完整性並建立訓練格式資料集。</p></div><div className="heading-illustration export-illustration">↗</div></div>
-          {!manifestId ? <div className="empty-state"><h2>請先建立資料集</h2><button className="primary-button" onClick={() => setStage("data")} type="button">前往資料集 <span>→</span></button></div> : <div className="export-layout">
+          <div className="page-heading"><div><h1>匯出資料</h1><p className="page-description">確認資料範圍，選擇訓練格式與儲存位置。</p></div></div>
+          {!manifestId ? <div className="empty-state"><h2>請先建立資料集</h2><button className="primary-button" onClick={() => changeStage("data")} type="button">前往資料集 <span>→</span></button></div> : <div className="export-layout">
             <div className="export-main">
-              <section className="card preflight-card"><div className="section-title"><div><h2>匯出前檢查</h2><p>目前資料集：{currentManifest?.name}</p></div><span className={`preflight-status ${workspace?.pending === 0 && reviewConfirmed ? "ready" : "needs-attention"}`}>{workspace?.pending === 0 && reviewConfirmed ? "準備就緒" : "需處理"}</span></div>
-                <div className="preflight-grid"><div className="preflight-metric"><span className="metric-icon blue">▧</span><div><small>總圖片</small><strong>{imageCount}</strong></div></div><div className="preflight-metric"><span className="metric-icon mint">✓</span><div><small>有框選</small><strong>{imageCount - (workspace?.pending ?? imageCount)}</strong></div></div><div className="preflight-metric"><span className="metric-icon amber">◷</span><div><small>待標注</small><strong>{workspace?.pending ?? imageCount}</strong></div></div><div className="preflight-metric"><span className="metric-icon violet">✦</span><div><small>審核確認</small><strong>{reviewConfirmed ? "已確認" : "未確認"}</strong></div></div></div>
-                {workspace && workspace.pending > 0 && <label className="partial-warning"><span>!</span><span><strong>仍有 {workspace.pending} 張圖片未標注</strong><small>預設阻擋匯出。如需輸出部分資料，請明確勾選確認。</small></span><input type="checkbox" aria-label="允許部分匯出" checked={allowPartial} onChange={(event) => setAllowPartial(event.target.checked)} />允許部分匯出</label>}
-                {!reviewConfirmed && <div className="inline-warning"><span>!</span><p>尚未確認審核完成。<button className="text-action" onClick={() => setStage("review")} type="button">前往審核</button></p></div>}
+              <section className="card preflight-card" aria-label="匯出前檢查">
+                <div className="section-title"><div><h2>匯出前檢查</h2><p>目前資料集：{currentManifest?.name}</p></div>
+                  <button className="quiet-button" type="button" disabled={busy || !exportFormats.length} onClick={() => setExportScopeRefresh((value) => value + 1)}>重新檢查</button>
+                </div>
+                {!exportFormats.length ? <p role="status">請先選擇至少一種匯出格式。</p> : exportScopeError
+                  ? <p className="inline-warning" role="alert">{exportScopeError} 請重新檢查。</p>
+                  : !exportScope ? <p role="status">正在檢查匯出範圍…</p>
+                  : <>
+                    <div className="preflight-grid" role="status">
+                      <div className="preflight-metric"><span className="metric-icon blue" aria-hidden="true">▧</span><div><small>總圖片</small><strong>{exportScope.total_items}</strong></div></div>
+                      <div className="preflight-metric"><span className="metric-icon mint" aria-hidden="true">✓</span><div><small>符合所選格式</small><strong>{exportScope.included_items}</strong></div></div>
+                      <div className="preflight-metric"><span className="metric-icon amber" aria-hidden="true">◷</span><div><small>未納入</small><strong>{exportScope.excluded_items}</strong></div></div>
+                      <div className="preflight-metric"><span className="metric-icon violet" aria-hidden="true">◇</span><div><small>已審核負樣本</small><strong>{exportScope.negative_items}</strong></div></div>
+                    </div>
+                    {!exportScope.included_items && <p className="inline-warning">所選格式目前沒有可匯出的影像。完成標注、分類或審核後，請重新檢查。</p>}
+                    {exportScope.excluded_items > 0 && <>
+                      <details className="export-exclusions">
+                        <summary>查看排除原因</summary>
+                        <ul>{Object.entries(exportScope.excluded_by_reason).map(([reason, count]) => <li key={reason}>{count} 張 · {EXPORT_EXCLUSION[reason] ?? reason}</li>)}</ul>
+                        {exportScope.excluded_examples.length > 0 && <p>例如 {exportScope.excluded_examples.map((item) => item.name).join("、")}</p>}
+                      </details>
+                      {exportScope.included_items > 0 && <label className="partial-warning">
+                        <input type="checkbox" aria-label="允許部分匯出" checked={allowPartial} onChange={(event) => {
+                          const checked = event.target.checked;
+                          setAllowPartial(checked);
+                          checkedExportRevision.current = checked ? exportScope.revision : "";
+                        }} />
+                        <span><strong>只匯出符合條件的 {exportScope.included_items} 張</strong><small>其餘 {exportScope.excluded_items} 張會從所有所選格式排除。</small></span>
+                      </label>}
+                    </>}
+                  </>}
+                {!reviewConfirmed && <div className="inline-warning"><span aria-hidden="true">!</span><p>尚未確認審核完成。 <button className="text-action" onClick={() => changeStage("review")} type="button">前往審核</button></p></div>}
               </section>
               <section className="card format-card"><div className="section-title"><div><h2>輸出格式</h2><p>可同時選擇多種格式</p></div></div><div className="format-grid">{FORMATS.map(([id, title, description]) => <label className={`format-option ${exportFormats.includes(id) ? "selected" : ""}`} key={id}><input type="checkbox" checked={exportFormats.includes(id)} onChange={() => toggleFormat(id)} /><span className="format-check">✓</span><span className="format-copy"><strong>{title}</strong><small>{description}</small></span><span className="format-symbol">{id === "csv" ? "▤" : id === "imagefolder" ? "▧" : "{ }"}</span></label>)}</div>
                 <div className="split-settings"><label className="checkbox-row"><input type="checkbox" checked={enableSplit} onChange={(event) => setEnableSplit(event.target.checked)} /><span>啟用 Train / Val / Test 分割</span></label>{enableSplit && <div className="split-fields">{(["train", "val", "test"] as const).map((key) => <label key={key}>{key.toUpperCase()} (%)<input type="number" min="0" max="100" value={split[key]} onChange={(event) => setSplit((current) => ({ ...current, [key]: Number(event.target.value) }))} /></label>)}<label className="checkbox-row"><input type="checkbox" checked={split.stratified} onChange={(event) => setSplit((current) => ({ ...current, stratified: event.target.checked }))} /><span>依分類分層</span></label><small>目前合計：{split.train + split.val + split.test}%（匯出時會正規化）</small></div>}</div>
               </section>
-              <section className="card destination-card"><div className="section-title"><div><h2>輸出位置</h2><p>選擇本機資料夾，匯出檔案不會離開此裝置</p></div></div><label className="field-label">資料夾路徑<input value={exportDir} onChange={(event) => setExportDir(event.target.value)} placeholder="例如：D:\\exports\\inspection-v1" /></label>{folderPickerHost && <button className="secondary-button" type="button" onClick={() => void choosePath("export")}>選擇匯出資料夾…</button>}<button className="primary-button export-button" onClick={() => void exportDataset()} disabled={busy || !manifestId}>檢查並開始匯出 <span>→</span></button></section>
-              {exportResult && <section className={`card export-result ${exportResult.mode === "done" ? "done" : "blocked"}`}><div className="section-title"><div><h2>{exportResult.mode === "done" ? "匯出完成" : "匯出檢查結果"}</h2><p>{exportResult.error ?? `${exportResult.annotated_items ?? 0} / ${exportResult.total_items ?? 0} 張圖片已處理`}</p></div><span>{exportResult.mode === "done" ? "✓" : "!"}</span></div>{exportResult.validation_issues?.length ? <div className="validation-list">{exportResult.validation_issues.slice(0, 30).map((issue, index) => <p className={`validation-issue ${issue.severity}`} key={`${issue.code}-${issue.item_id}-${index}`}><span>{issue.severity === "error" ? "×" : issue.severity === "warning" ? "!" : "i"}</span>{issue.message}</p>)}</div> : null}</section>}
+              <section className="card destination-card"><div className="section-title"><div><h2>輸出位置</h2><p>請選擇新的本機資料夾，避免混入前次的匯出檔案。</p></div></div><label className="field-label">資料夾路徑<input value={exportDir} onChange={(event) => setExportDir(event.target.value)} placeholder="例如：~/exports/inspection-v1" /></label>{folderPickerHost && <button className="secondary-button" type="button" onClick={() => void choosePath("export")}>選擇匯出資料夾…</button>}<button className="primary-button export-button" type="button" onClick={() => void exportDataset()} disabled={busy || !exportScope?.included_items}>檢查並開始匯出 <span>→</span></button></section>
+              {exportResult && <section className={`card export-result ${exportResult.mode === "done" ? "done" : "blocked"}`} aria-live="polite"><div className="section-title"><div><h2>{exportResult.mode === "done" ? "匯出完成" : "匯出檢查結果"}</h2><p>{exportResult.error ?? `已匯出 ${exportResult.total_items ?? 0} 張，排除 ${exportResult.scope?.excluded_items ?? 0} 張。`}</p></div><span aria-hidden="true">{exportResult.mode === "done" ? "✓" : "!"}</span></div>{exportResult.validation_issues?.length ? <div className="validation-list">{exportResult.validation_issues.slice(0, 30).map((issue, index) => <p className={`validation-issue ${issue.severity}`} key={`${issue.code}-${issue.item_id}-${index}`}><span>{issue.severity === "error" ? "×" : issue.severity === "warning" ? "!" : "i"}</span>{issue.message}</p>)}</div> : null}</section>}
             </div>
             <aside className="card export-aside"><span className="export-aside-icon">◈</span><p className="eyebrow">DATASET SUMMARY</p><h2>{currentManifest?.name}</h2><div className="summary-row"><span>影像總數</span><strong>{imageCount}</strong></div><div className="summary-row"><span>已標注影像</span><strong>{imageCount - (workspace?.pending ?? imageCount)}</strong></div><div className="summary-row"><span>已審核</span><strong>{approvedCount}</strong></div><div className="summary-row"><span>分類影像</span><strong>{allItems.filter((item) => item.has_classification).length}</strong></div><div className="aside-divider" /><h3>最近匯出</h3>{exportHistory.length ? exportHistory.slice(0, 5).map((item) => <div className="history-row" key={item.export_id}><span>▤</span><div><strong>{item.format}</strong><small>{item.item_count} 筆 · {item.created_at}</small></div></div>) : <p className="muted small">尚無匯出記錄</p>}</aside>
           </div>}
         </section>}
       </main>
 
-      <footer className="app-footer"><span>ANnoTation Local Workspace</span><span><i />本機執行 · 資料儲存在此裝置</span><button className="text-action" onClick={() => setStage("data")} type="button">工作區設定</button></footer>
+      <footer className="app-footer"><span>ANnoTation Local Workspace</span><span><i />本機執行 · 資料儲存在此裝置</span><button className="text-action" onClick={() => changeStage("data")} disabled={busy} type="button">工作區設定</button></footer>
     </div>
   );
 }

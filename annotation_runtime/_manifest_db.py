@@ -78,6 +78,24 @@ def get_manifest(path, manifest_id):
     return next((m for m in list_manifests(path) if m["manifest_id"] == manifest_id), None)
 
 
+def get_manifest_item(path, manifest_id, item_id):
+    """Look up one item and its dataset grant through their indexed IDs."""
+    with _connect(path) as db:
+        row = db.execute(
+            """SELECT m.*, i.payload AS item_payload
+               FROM manifests m LEFT JOIN items i
+               ON i.item_id = ? AND i.manifest_id = m.manifest_id
+               WHERE m.manifest_id = ?""",
+            (item_id, manifest_id),
+        ).fetchone()
+    if row is None:
+        return None, None
+    manifest = dict(row)
+    payload = manifest.pop("item_payload")
+    manifest["source_config"] = json.loads(manifest["source_config"])
+    return manifest, json.loads(payload) if payload is not None else None
+
+
 def get_manifest_items(path, manifest_id, limit=None):
     if limit is not None and (not isinstance(limit, int) or limit < 0):
         raise ValueError("limit must be a nonnegative integer")

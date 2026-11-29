@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .service import AnnotationService, MAX_LOCAL_MODEL_BYTES, ServiceError
+from .service import AnnotationService, MAX_LOCAL_MODEL_BYTES, MAX_LOCAL_SCRIPT_BYTES, ServiceError
 
 
 _MAX_BODY = 10 * 1024 * 1024
@@ -215,6 +215,9 @@ def make_handler(
                         image, content_type = service.image(manifest_id, parts[4])
                         self._send(200, image, content_type)
                         return
+                    if parts[3] == "items" and len(parts) == 6 and parts[5] == "thumbnail":
+                        self._send(200, service.thumbnail(manifest_id, parts[4]), "image/jpeg")
+                        return
                     if parts[3] == "workspace" and len(parts) == 4:
                         self._json(200, service.workspace(manifest_id))
                         return
@@ -223,6 +226,10 @@ def make_handler(
                         return
                     if parts[3] == "exports" and len(parts) == 4:
                         self._json(200, {"exports": service.exports(manifest_id)})
+                        return
+                    if parts[3:] == ["exports", "preview"]:
+                        formats = query.get("formats", ["coco_json"])[0].split(",")
+                        self._json(200, service.export_preview(manifest_id, formats))
                         return
                 self._json(404, {"error": "Not found"})
             except ServiceError as exc:
@@ -235,8 +242,9 @@ def make_handler(
                 return
             parts, query = self._segments()
             try:
-                if parts == ["api", "models", "local"]:
+                if parts in (["api", "models", "local"], ["api", "models", "python"]):
                     self.close_connection = True
+                    is_script = parts[-1] == "python"
                     if self.headers.get_content_type() != "application/octet-stream":
                         raise ServiceError(415, "Model uploads must use application/octet-stream")
                     raw_length = self.headers.get("Content-Length")
@@ -248,16 +256,17 @@ def make_handler(
                         raise ServiceError(400, "Invalid model upload length") from exc
                     if content_length < 0:
                         raise ServiceError(400, "Invalid model upload length")
-                    if content_length > MAX_LOCAL_MODEL_BYTES:
-                        raise ServiceError(413, "The selected model file exceeds the 256 MiB limit")
-                    self._json(
-                        201,
-                        service.store_yolo_model(
-                            query.get("filename", [""])[0], self.rfile.read, content_length
-                        ),
-                    )
+                    limit = MAX_LOCAL_SCRIPT_BYTES if is_script else MAX_LOCAL_MODEL_BYTES
+                    if content_length > limit:
+                        message = "Python 腳本超過 256 KiB。" if is_script else "The selected model file exceeds the 256 MiB limit"
+                        raise ServiceError(413, message)
+                    store = service.store_python_script if is_script else service.store_yolo_model
+                    self._json(201, store(query.get("filename", [""])[0], self.rfile.read, content_length))
                     return
                 body = self._read_json()
+                if parts == ["api", "models", "check"]:
+                    self._json(200, service.check_model_setup(body))
+                    return
                 if parts == ["api", "manifests"]:
                     self._json(201, service.create_dataset(body))
                     return
@@ -276,6 +285,16 @@ def make_handler(
                 if len(parts) == 4 and parts[1] == "manifests" and parts[3] == "prelabel":
                     self._json(200, service.run_yolo(parts[2], body))
                     return
+                if len(parts) == 5 and parts[:2] == ["api", "manifests"] and parts[3] == "prelabel":
+                    if parts[4] == "demo":
+                        self._json(200, service.demo_model_preview(parts[2], str(body.get("item_id") or "")))
+                        return
+                    if parts[4] == "preview":
+                        self._json(200, service.preview_model(parts[2], body))
+                        return
+                    if parts[4] == "apply":
+                        self._json(200, service.apply_model(parts[2], body))
+                        return
                 if len(parts) == 5 and parts[1] == "manifests" and parts[3:] == ["iwisc", "complete"]:
                     self._json(200, service.complete_iwisc_task(parts[2], str(body.get("annotated_by") or "")))
                     return
@@ -318,6 +337,7 @@ def make_handler(
                                 item_id,
                                 str(body.get("status") or ""),
                                 str(body.get("comment") or ""),
+                                negative=body.get("negative") is True,
                             ),
                         )
                         return

@@ -63,6 +63,8 @@ def _run_local(params: dict) -> dict:
     recursive  = bool(params.get("recursive", True))
     extensions = params.get("extensions", [".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"])
     items      = _p010.scan_folder(folder_path, recursive, extensions)
+    if params.get("require_images") and not items:
+        return _error("資料夾沒有支援的影像。請選擇另一個資料夾，或勾選包含子資料夾。")
     name       = params.get("manifest_name") or Path(folder_path).name or f"local_{datetime.now():%Y%m%d_%H%M%S}"
 
     # A YOLO subset handed over from LV (Export / Send-to-Labeling) carries boxes

@@ -1,5 +1,6 @@
-import type { Annotation, ExportResult, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, Manifest, RemoteDataset, Workspace } from "./types";
+import type { Annotation, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, Manifest, RemoteDataset, Workspace } from "./types";
 import { getApiBase } from "./host";
+import type { ModelApplyRequest, ModelApplyResult, ModelPreview, ModelPreviewRequest, ModelSetup } from "./modelPreview";
 
 let tokenPromise: Promise<string> | undefined;
 
@@ -34,16 +35,22 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   return (await response.json()) as T;
 }
 
-export async function loadImageUrl(manifestId: string, itemId: string): Promise<string> {
+async function loadItemImageUrl(manifestId: string, itemId: string, kind: "image" | "thumbnail", signal?: AbortSignal): Promise<string> {
   const token = await sessionToken();
   const base = await getApiBase();
   const response = await fetch(
-    `${base}/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/image`,
-    { headers: { "X-Annotation-Token": token } },
+    `${base}/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/${kind}`,
+    { headers: { "X-Annotation-Token": token }, signal },
   );
   if (!response.ok) throw new Error("無法讀取圖片");
   return URL.createObjectURL(await response.blob());
 }
+
+export const loadImageUrl = (manifestId: string, itemId: string) =>
+  loadItemImageUrl(manifestId, itemId, "image");
+
+export const loadThumbnailUrl = (manifestId: string, itemId: string, signal: AbortSignal) =>
+  loadItemImageUrl(manifestId, itemId, "thumbnail", signal);
 
 export const api = {
   manifests: () => request<{ manifests: Manifest[] }>("/api/manifests"),
@@ -81,7 +88,7 @@ export const api = {
       `/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}`,
     ),
   saveAnnotation: (manifestId: string, itemId: string, annotation: Annotation) =>
-    request<{ saved: boolean; shape_count: number }>(
+    request<{ saved: boolean; shape_count: number } & Partial<Pick<Item, "review_status" | "review_negative" | "review_comment" | "reviewer" | "reviewed_at">>>(
       `/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/annotation`,
       { method: "PUT", body: JSON.stringify(annotation) },
     ),
@@ -90,10 +97,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ label }),
     }),
-  review: (manifestId: string, itemId: string, status: string, comment = "") =>
-    request(`/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/review`, {
+  review: (manifestId: string, itemId: string, status: string, comment = "", negative = false) =>
+    request<{ status: Item["review_status"]; comment: string; review_negative?: boolean; reviewer?: string; timestamp?: string }>(
+      `/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/review`, {
       method: "PUT",
-      body: JSON.stringify({ status, comment }),
+      body: JSON.stringify({ status, comment, negative }),
     }),
   labels: (manifestId: string) =>
     request<LabelAnalysis>(`/api/manifests/${encodeURIComponent(manifestId)}/labels`),
@@ -102,6 +110,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  exportPreview: (manifestId: string, formats: string[]) =>
+    request<ExportScope>(`/api/manifests/${encodeURIComponent(manifestId)}/exports/preview?${new URLSearchParams({ formats: formats.join(",") })}`),
   export: (manifestId: string, body: Record<string, unknown>) =>
     request<ExportResult>(`/api/manifests/${encodeURIComponent(manifestId)}/exports`, {
       method: "POST",
@@ -121,6 +131,30 @@ export const api = {
       `/api/models/local?${new URLSearchParams({ filename: file.name })}`,
       { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file },
     ),
+  uploadPythonScript: (file: File) =>
+    request<{ script_ref: string; name: string; size_bytes: number }>(
+      `/api/models/python?${new URLSearchParams({ filename: file.name })}`,
+      { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file },
+    ),
+  checkModelSetup: (body: ModelSetup) => request<{ message: string }>("/api/models/check", {
+    method: "POST",
+    body: JSON.stringify(body),
+  }),
+  demoModelPreview: (manifestId: string, itemId: string) =>
+    request<ModelPreview>(`/api/manifests/${encodeURIComponent(manifestId)}/prelabel/demo`, {
+      method: "POST",
+      body: JSON.stringify({ item_id: itemId }),
+    }),
+  previewModel: (manifestId: string, body: ModelPreviewRequest) =>
+    request<ModelPreview>(`/api/manifests/${encodeURIComponent(manifestId)}/prelabel/preview`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applyModel: (manifestId: string, body: ModelApplyRequest) =>
+    request<ModelApplyResult>(`/api/manifests/${encodeURIComponent(manifestId)}/prelabel/apply`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   launchTool: (manifestId: string, itemId: string, tool: string, executableOverride = "") =>
     request(`/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/launch`, {
       method: "POST",

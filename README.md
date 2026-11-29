@@ -157,16 +157,77 @@ temporary directory; force-terminating the installed host also caused that
 service process to exit. Screen interaction, native picker use, native ARM64,
 and the optional model runtime remain unverified.
 
+## Annotation and review
+
+Search the image list by filename or relative folder. Thumbnails load as their
+rows become visible, and the selected image keeps its relative path in the
+editor. **專注畫布** expands the editor. **Ctrl/⌘+K** restores the list and focuses
+search. On the canvas, **B** switches to box drawing, **V** switches to select,
+and **Ctrl/⌘+S** saves the current draft.
+
+In **審核**, select the count for pending, approved, or returned images to open
+that queue. Use **Shift+A** to approve and **Shift+R** to return an image. With
+**保存後自動開啟下一張** enabled, a successful decision moves to the next image.
+The all-status queue skips items with a saved decision. **回到上次審核** opens the
+last saved decision for correction. Unsubmitted notes survive navigation during
+the current session.
+
 ## Local model support
 
-The React workbench can import a `.pt`, `.onnx`, or `.engine` YOLO model up to
-256 MiB through the authenticated loopback API. The Python service stores it in
-the app-owned data directory and returns a content-addressed reference without
-exposing its filesystem path to React. Tauri can still use its native model
-picker and an existing local path. Install `requirements-web-ai.txt` in a Python
-environment that has compatible PyTorch wheels before running YOLO inference.
-Real model/runtime compatibility has not yet been validated on every target
-architecture.
+In **標注工作台 → AI 預標注**, select either **Ultralytics YOLO** or **自訂 Python**.
+**試看一張範例** shows how suggestions appear on the current image without a
+checkpoint or any saved annotations. **檢查模型設定** checks the selected files
+and Python environment without loading the model or running the script.
+Start with the current image. Check the suggestions on the canvas, map the model's
+classes to the project's labels, and select **套用** to write them. For more images,
+set a workbench filter and choose **篩選清單**. The panel previews a batch of up to
+100 images, lets you exclude individual images, and reports which images need a
+retry. Previews expire after 15 minutes.
+
+Existing annotations are skipped by default. You can opt in to append suggestions
+to existing labels. Approved images and confirmed negative samples are skipped,
+and an image changed after preview must be previewed again. A result with no
+predictions stays unlabelled; use the review stage to confirm negative samples.
+
+**YOLO** accepts compatible `.pt`, `.onnx`, and `.engine` exports, with a 256 MiB
+upload limit. Install `requirements-web-ai.txt` in the Python environment running
+the service. ONNX and TensorRT exports depend on compatible runtimes, and TensorRT
+engines require compatible NVIDIA hardware. Ultralytics detection boxes and
+segmentation polygons can use the same preview.
+
+**Custom Python** accepts a local `.py` script. In the browser, use **匯入 Python 檔案**
+to copy a stand-alone script into local application data. Use its original path if
+it loads models or modules beside the script. **下載 Python 範例** provides a runnable
+adapter using Pillow, which is included in the service environment. Select the
+Python executable in your model's virtual environment if it needs extra packages.
+The **最近使用的模型** menu restores settings from successful trials in this browser.
+Python execution permission is confirmed again after restoring a preset. The service runs
+the script from its own folder with `--image` pointing to a temporary copy of the
+image. The script runs with the current user's OS permissions. Confirm trust only
+for scripts you intend to execute locally. Return a UTF-8 JSON object on stdout.
+Send diagnostic logs to stderr and use a nonzero exit code on failure. For example,
+the following script can test the integration with a compatible sample image:
+
+```python
+import argparse
+import json
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--image", required=True)
+args = parser.parse_args()
+
+# Replace this example with inference on args.image. Coordinates use original pixels.
+print(json.dumps({"predictions": [
+    {"label": "scratch", "score": 0.9, "points": [[10, 20], [30, 40]]}
+]}))
+```
+
+Each prediction has a label, a score from 0 to 1, and points in original image
+pixels. `shape_type` defaults to `rectangle` with top-left and bottom-right points.
+Use `shape_type: "polygon"` with 3–256 vertices for segmentation. Return
+`{"predictions": []}` when nothing is detected. Each script invocation has a
+60-second timeout. An adapter can run a model or call your own inference service,
+provided it returns the same JSON.
 
 ## Verification
 
@@ -178,7 +239,7 @@ npm run build
 npx playwright install chromium
 npm run e2e
 Set-Location ..
-py -m pytest tests/test_annotation_web_service.py tests/annotation/test_configurable_rest_delivery.py -q
+py -m pytest tests/test_annotation_web_service.py tests/test_annotation_model_preview.py tests/test_annotation_thumbnails.py tests/test_react_export_scope.py tests/test_lv_handoff_closeout.py tests/annotation/test_configurable_rest_delivery.py -q
 ```
 
 The browser E2E suite includes a real local-folder → React → Python service
@@ -187,9 +248,10 @@ preserves existing polygon sidecars during a React rectangle edit, applies and
 clears image classification across image navigation, saves review
 data including approval and rejection with comments, saves and restores the
 configured external tool, and checks COCO, YOLO, Pascal VOC, ImageFolder, and CSV
-exports with a 100/0/0 split. COCO exports also check 50/50/0, validation-only
-0/100/0, and test-only 0/0/100; each split output assigns every source image
-exactly once. After restarting the service, it reads the annotation, cleared classification,
+exports with a 100/0/0 split. The test checks that partial export excludes unfinished
+images, and that an explicitly reviewed negative can be included. COCO exports also
+check 50/50/0, validation-only 0/100/0, and test-only 0/0/100; each included image
+is assigned to exactly one split. After restarting the service, it reads the annotation, cleared classification,
 external tool, review decisions and comments back, and verifies that the recent
 export history contains all five formats. It also confirms an invalid Windows
 output path is reported as a failed attempt without replacing the previous
@@ -204,10 +266,14 @@ unconfigured unsupported state.
 Build `web/dist` before running the
 suite. On Windows the tests start the
 service with `py -3.14`; set `ANNOTATION_PYTHON` to another executable when needed.
+Set `ANNOTATION_E2E_CHROME` to use an installed Chrome. Set
+`ANNOTATION_E2E_YOLO_MODEL` and `ANNOTATION_E2E_YOLO_IMAGE` to opt in to the real
+CPU YOLO browser test with a trusted detection checkpoint and a sample image.
 
 ## Architecture and project context
 
 - [Workspace architecture](docs/annotation-workspace-architecture.md)
+- [React workflow scorecard](docs/react-workflow-scorecard.md)
 - [Streamlit-to-React acceptance cases](docs/react-migration-test-cases.md)
 - [Historical Streamlit E2E scorecard](docs/annotation-app-e2e-scorecard.md)
 - [External tool packaging](external-tools/README.md)

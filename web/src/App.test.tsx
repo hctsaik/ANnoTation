@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
     workspace: vi.fn(),
     detail: vi.fn(),
     exports: vi.fn(),
+    exportPreview: vi.fn(),
     remoteDatasets: vi.fn(),
     iwiscTenants: vi.fn(),
     iwiscTasks: vi.fn(),
@@ -18,7 +19,8 @@ const mocks = vi.hoisted(() => ({
     createDataset: vi.fn(),
     review: vi.fn(),
     saveClassification: vi.fn(),
-    prelabel: vi.fn(),
+    previewModel: vi.fn(),
+    applyModel: vi.fn(),
     uploadLocalModel: vi.fn(),
     launchTool: vi.fn(),
     export: vi.fn(),
@@ -26,14 +28,16 @@ const mocks = vi.hoisted(() => ({
     labelAction: vi.fn(),
   },
   loadImageUrl: vi.fn(),
+  loadThumbnailUrl: vi.fn(),
   desktopHost: false,
   nativeAppHost: false,
   pickDirectory: vi.fn(),
   pickExecutable: vi.fn(),
   pickModelFile: vi.fn(),
+  pickPythonScript: vi.fn(),
 }));
 
-vi.mock("./api", () => ({ api: mocks.api, loadImageUrl: mocks.loadImageUrl }));
+vi.mock("./api", () => ({ api: mocks.api, loadImageUrl: mocks.loadImageUrl, loadThumbnailUrl: mocks.loadThumbnailUrl }));
 vi.mock("./host", () => ({
   isDesktopHost: () => mocks.desktopHost,
   isNativeAppHost: () => mocks.nativeAppHost,
@@ -41,6 +45,7 @@ vi.mock("./host", () => ({
   pickDirectory: mocks.pickDirectory,
   pickExecutable: mocks.pickExecutable,
   pickModelFile: mocks.pickModelFile,
+  pickPythonScript: mocks.pickPythonScript,
 }));
 
 const manifest = { manifest_id: "demo", name: "Inspection set", source_type: "folder", created_at: "2026-01-01", item_count: 2 };
@@ -60,6 +65,11 @@ describe("ANnoTation workflow shell", () => {
     mocks.api.workspace.mockResolvedValue(workspace);
     mocks.api.detail.mockResolvedValue({ item: itemA, annotation: { version: "2.4.0", shapes: [] } });
     mocks.api.exports.mockResolvedValue({ exports: [] });
+    mocks.api.exportPreview.mockResolvedValue({
+      total_items: 2, included_items: 1, annotated_items: 1, negative_items: 0,
+      classified_items: 1, excluded_items: 1, excluded_by_reason: { unfinished_detection: 1 },
+      excluded_examples: [{ name: "panel-b.png", reason: "unfinished_detection" }], revision: "a".repeat(64),
+    });
     mocks.api.remoteDatasets.mockResolvedValue({ datasets: [{ dataset_id: "remote-1", name: "Remote inspection", item_count: 12 }] });
     mocks.api.iwiscTenants.mockResolvedValue({ tenants: [{ tenant_id: "tenant-1", system_name: "AOI Line 1", server_host_name: "http://aoi.internal", target_format: "coco", has_api_token: true }] });
     mocks.api.iwiscTasks.mockResolvedValue({ tasks: [{ ant_id: "ant-01", ant_active: 0, ant_period: "2026-11", external_context: { lot: "L01" } }] });
@@ -67,7 +77,8 @@ describe("ANnoTation workflow shell", () => {
     mocks.api.completeIwiscTask.mockResolvedValue({ task: { task_id: "task-1", ant_id: "ant-01", ant_active: 2, annotated_by: "worker-9", delivery_status: "unsupported" }, delivery: { status: "unsupported", error: false } });
     mocks.api.review.mockResolvedValue({ status: "approved" });
     mocks.api.saveClassification.mockResolvedValue({ classification: "OK" });
-    mocks.api.prelabel.mockResolvedValue({ ok: 1, skipped: 0, errors: 0, detected: 2 });
+    mocks.api.previewModel.mockResolvedValue({ preview_id: "preview-a", model_name: "my model", labels: [], items: [] });
+    mocks.api.applyModel.mockResolvedValue({ applied: 1, skipped: 0, errors: 0, detected: 1, items: [] });
     mocks.api.uploadLocalModel.mockResolvedValue({ model_ref: `local-model:${"a".repeat(64)}.pt`, name: "yolo-local.pt", size_bytes: 4 });
     mocks.api.launchTool.mockResolvedValue({ launched: true, tool: "labelme", item_id: "img-a" });
     mocks.api.export.mockResolvedValue({ mode: "done", total_items: 2, annotated_items: 1 });
@@ -153,68 +164,61 @@ describe("ANnoTation workflow shell", () => {
       target: { files: [new File(["model"], "yolo-local.pt", { type: "application/octet-stream" })] },
     });
     await waitFor(() => expect(screen.getByRole("textbox", { name: "模型檔案路徑" })).toHaveValue("yolo-local.pt"));
-    fireEvent.click(screen.getByRole("button", { name: "對資料集執行" }));
-    await waitFor(() => expect(mocks.api.prelabel).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "試跑並預覽此圖" }));
+    await waitFor(() => expect(mocks.api.previewModel).toHaveBeenCalled());
     expect(mocks.api.uploadLocalModel).toHaveBeenCalledWith(expect.objectContaining({ name: "yolo-local.pt" }));
-    expect(mocks.api.prelabel.mock.calls[0][1]).toMatchObject({ model_path: `local-model:${"a".repeat(64)}.pt` });
+    expect(mocks.api.previewModel.mock.calls[0][1]).toMatchObject({ provider: "yolo", model_path: `local-model:${"a".repeat(64)}.pt`, model_name: "yolo-local.pt" });
     expect(screen.queryByRole("button", { name: "選擇模型檔案…" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "選擇工具執行檔…" })).not.toBeInTheDocument();
   }, 15_000);
 
-  it("runs dataset pre-labeling in 500-image batches and aggregates the results", async () => {
+  it("previews only the selected batch from the filtered scope", async () => {
     const items = [
       itemA,
-      ...Array.from({ length: 500 }, (_, index) => ({
+      ...Array.from({ length: 101 }, (_, index) => ({
         ...itemB,
         item_id: `img-${index}`,
         name: `panel-${index}.png`,
       })),
     ];
     mocks.api.workspace.mockResolvedValue({ ...workspace, total: items.length, items });
-    mocks.api.prelabel
-      .mockResolvedValueOnce({ ok: 500, skipped: 0, errors: 0, detected: 42 })
-      .mockResolvedValueOnce({ ok: 1, skipped: 0, errors: 0, detected: 3 });
     render(<App />);
     await screen.findByRole("heading", { name: "標注工作台" });
     fireEvent.change(screen.getByPlaceholderText("選擇或輸入本機 .pt 模型"), {
       target: { value: "D:\\models\\yolo.pt" },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "對資料集執行" }));
+    fireEvent.change(screen.getByLabelText("影像篩選"), { target: { value: "pending" } });
+    fireEvent.change(screen.getByLabelText("推論範圍"), { target: { value: "filtered" } });
+    fireEvent.change(screen.getByLabelText("選擇批次"), { target: { value: "1" } });
+    fireEvent.click(screen.getByRole("button", { name: "預覽這批 1 張" }));
 
-    await waitFor(() => expect(mocks.api.prelabel).toHaveBeenCalledTimes(2));
-    const first = mocks.api.prelabel.mock.calls[0][1] as { item_ids: string[] };
-    const second = mocks.api.prelabel.mock.calls[1][1] as { item_ids: string[] };
-    expect(first.item_ids).toHaveLength(500);
-    expect(second.item_ids).toHaveLength(1);
-    expect([...first.item_ids, ...second.item_ids]).toEqual(items.map((item) => item.item_id));
-    expect(await screen.findByText(/AI 預標注完成：501 張、45 個框/)).toBeInTheDocument();
+    await waitFor(() => expect(mocks.api.previewModel).toHaveBeenCalledWith("demo", expect.objectContaining({ item_ids: ["img-100"], existing: "skip" })));
+    expect(await screen.findByRole("heading", { name: "推論預覽" })).toBeInTheDocument();
+    expect(mocks.api.applyModel).not.toHaveBeenCalled();
   });
 
-  it("reports completed batches and refreshes saved work if a later pre-label batch fails", async () => {
-    const items = [
-      itemA,
-      ...Array.from({ length: 500 }, (_, index) => ({
-        ...itemB,
-        item_id: `img-${index}`,
-        name: `panel-${index}.png`,
-      })),
-    ];
-    mocks.api.workspace.mockResolvedValue({ ...workspace, total: items.length, items });
-    mocks.api.prelabel
-      .mockResolvedValueOnce({ ok: 500, skipped: 0, errors: 0, detected: 42 })
-      .mockRejectedValueOnce(new Error("模型服務中斷"));
+  it("requires trust for a custom script and a label mapping before applying its preview", async () => {
+    mocks.api.previewModel.mockResolvedValue({ preview_id: "python-preview", model_name: "predict.py", labels: ["model-scratch"], items: [
+      { item_id: "img-a", name: "panel-a.png", status: "ready", predictions: [{ label: "model-scratch", score: .9, shape_type: "rectangle", points: [[2, 3], [12, 15]] }] },
+    ] });
     render(<App />);
-    await screen.findByRole("heading", { name: "標注工作台" });
-    fireEvent.change(screen.getByPlaceholderText("選擇或輸入本機 .pt 模型"), {
-      target: { value: "D:\\models\\yolo.pt" },
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "對資料集執行" }));
-
-    expect(await screen.findByText(/前 1 批已完成（500 張、42 個框）/)).toBeInTheDocument();
-    expect(screen.getByText(/模型服務中斷/)).toBeInTheDocument();
-    expect(mocks.api.workspace).toHaveBeenCalledTimes(2);
+    fireEvent.change(await screen.findByLabelText("模型來源"), { target: { value: "python" } });
+    fireEvent.change(screen.getByLabelText("Python 腳本路徑"), { target: { value: "/model/predict.py" } });
+    const preview = screen.getByRole("button", { name: "試跑並預覽此圖" });
+    expect(preview).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("我信任這個本機腳本並允許執行"));
+    await waitFor(() => expect(preview).toBeEnabled());
+    fireEvent.click(preview);
+    const mapping = await screen.findByLabelText(/model-scratch → 專案標籤/);
+    expect(screen.getByRole("button", { name: "套用到 0 張影像" })).toBeDisabled();
+    fireEvent.change(mapping, { target: { value: "label:scratch" } });
+    expect(mocks.api.applyModel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "套用到 1 張影像" }));
+    await waitFor(() => expect(mocks.api.applyModel).toHaveBeenCalledWith("demo", {
+      preview_id: "python-preview", label_map: { "model-scratch": "scratch" }, item_ids: ["img-a"],
+    }));
+    expect(await screen.findByText(/已套用 1 張/)).toBeInTheDocument();
   });
 
   it("launches the selected external annotation tool for the current image", async () => {
@@ -412,7 +416,7 @@ describe("ANnoTation workflow shell", () => {
     expect(screen.getByRole("button", { name: "下一頁" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "上一頁" })).toBeEnabled();
 
-    fireEvent.change(screen.getByPlaceholderText("搜尋影像名稱…"), { target: { value: "panel-20" } });
+    fireEvent.change(screen.getByPlaceholderText("搜尋檔名或資料夾…"), { target: { value: "panel-20" } });
     fireEvent.change(screen.getByRole("combobox", { name: "影像篩選" }), { target: { value: "annotated" } });
     fireEvent.change(screen.getByRole("combobox", { name: "分類篩選" }), { target: { value: "NG" } });
     fireEvent.change(screen.getByRole("combobox", { name: "AI 信心度" }), { target: { value: "low" } });
@@ -545,7 +549,7 @@ describe("ANnoTation workflow shell", () => {
     fireEvent.click(stages.getByRole("button", { name: /匯出/ }));
     await screen.findByRole("heading", { name: "匯出資料" });
     fireEvent.change(screen.getByLabelText("資料夾路徑"), { target: { value: "C:\\exports" } });
-    fireEvent.click(screen.getByLabelText("允許部分匯出"));
+    fireEvent.click(await screen.findByLabelText("允許部分匯出"));
     fireEvent.click(screen.getByRole("button", { name: /檢查並開始匯出/ }));
     expect(mocks.api.export).not.toHaveBeenCalled();
     expect(screen.getByText(/尚未確認審核完成/)).toBeInTheDocument();
@@ -553,7 +557,10 @@ describe("ANnoTation workflow shell", () => {
     fireEvent.click(stages.getByRole("button", { name: /審核/ }));
     fireEvent.click(await screen.findByLabelText("我已完成必要抽查與異常處理"));
     fireEvent.click(stages.getByRole("button", { name: /匯出/ }));
+    await screen.findByText("只匯出符合條件的 1 張");
     fireEvent.click(await screen.findByRole("button", { name: /檢查並開始匯出/ }));
-    await waitFor(() => expect(mocks.api.export).toHaveBeenCalledWith("demo", expect.objectContaining({ export_dir: "C:\\exports" })));
+    await waitFor(() => expect(mocks.api.export).toHaveBeenCalledWith("demo", expect.objectContaining({
+      export_dir: "C:\\exports", allow_partial: true, scope_revision: "a".repeat(64),
+    })));
   });
 });
