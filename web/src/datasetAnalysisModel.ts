@@ -4,12 +4,15 @@ export const CONFIDENCE_BUCKETS = ["low", "mid", "good", "high", "unscored"] as 
 export type ConfidenceBucket = (typeof CONFIDENCE_BUCKETS)[number];
 type ReviewStatus = NonNullable<Item["review_status"]>;
 type AnnotationStatus = "annotated" | "classification_only" | "negative" | "unannotated";
+type Triage = "pending-low" | "rejected" | "unannotated";
 
 export type AnalysisFilters = {
   label: string | null;
   confidence: ConfidenceBucket | "all";
   review: ReviewStatus | "all";
   folder: string | null;
+  query: string;
+  triage: Triage | "all";
 };
 
 export const EMPTY_ANALYSIS_FILTERS: AnalysisFilters = {
@@ -17,6 +20,8 @@ export const EMPTY_ANALYSIS_FILTERS: AnalysisFilters = {
   confidence: "all",
   review: "all",
   folder: null,
+  query: "",
+  triage: "all",
 };
 
 export type AnalysisSample = {
@@ -85,6 +90,9 @@ export function analyzeDataset(
   const classCounts = new Map<string, ClassCount>();
   const folderCounts = new Map<string, number>();
   const histogram: Record<ConfidenceBucket, number> = { low: 0, mid: 0, good: 0, high: 0, unscored: 0 };
+  const triageCounts: Record<Triage, number> = { "pending-low": 0, rejected: 0, unannotated: 0 };
+  const normalize = (value: string) => value.trim().normalize("NFC").replaceAll("\\", "/").toLocaleLowerCase();
+  const query = normalize(filters.query);
   const summary = {
     total: 0, withObjects: 0, unannotated: 0, negative: 0, classified: 0,
     pending: 0, approved: 0, rejected: 0,
@@ -97,10 +105,24 @@ export function analyzeDataset(
     const matchesConfidence = filters.confidence === "all" || sample.confidenceBucket === filters.confidence;
     const matchesReview = filters.review === "all" || sample.reviewStatus === filters.review;
     const matchesFolder = filters.folder === null || folder === filters.folder;
+    const matchesQuery = !query || [sample.relativePath, item.item_id, item.classification ?? "", ...sample.labels]
+      .some((value) => normalize(value).includes(query));
+    const pendingLow = sample.reviewStatus === "pending" && sample.confidenceBucket === "low";
+    const rejected = sample.reviewStatus === "rejected";
+    const unannotated = sample.annotationStatus === "unannotated";
+    const triageFlags = { "pending-low": pendingLow, rejected, unannotated };
+    const matchesTriage = filters.triage === "all" || triageFlags[filters.triage];
+    const matchesTextAndTriage = matchesQuery && matchesTriage;
+
+    if (matchesQuery && matchesLabel && matchesConfidence && matchesReview && matchesFolder) {
+      triageCounts["pending-low"] += Number(pendingLow);
+      triageCounts.rejected += Number(rejected);
+      triageCounts.unannotated += Number(unannotated);
+    }
 
     // Leave each facet's own filter out so a chart click shows the samples counted in that category.
-    if (matchesLabel && matchesReview && matchesFolder) histogram[sample.confidenceBucket]++;
-    const showsInClassDistribution = matchesConfidence && matchesReview && matchesFolder;
+    if (matchesTextAndTriage && matchesLabel && matchesReview && matchesFolder) histogram[sample.confidenceBucket]++;
+    const showsInClassDistribution = matchesTextAndTriage && matchesConfidence && matchesReview && matchesFolder;
     for (const label of sample.labels) {
       const count = classCounts.get(label) ?? { label, imageCount: 0, objectCount: 0 };
       if (showsInClassDistribution) count.imageCount++;
@@ -113,11 +135,11 @@ export function analyzeDataset(
       }
     }
     const folderCount = folderCounts.get(folder) ?? 0;
-    folderCounts.set(folder, folderCount + Number(matchesLabel && matchesConfidence && matchesReview));
+    folderCounts.set(folder, folderCount + Number(matchesTextAndTriage && matchesLabel && matchesConfidence && matchesReview));
 
     const included = pinnedIds
       ? pinnedIds.has(item.item_id)
-      : matchesLabel && matchesConfidence && matchesReview && matchesFolder;
+      : matchesTextAndTriage && matchesLabel && matchesConfidence && matchesReview && matchesFolder;
     if (!included) continue;
 
     samples.push(sample);
@@ -135,5 +157,5 @@ export function analyzeDataset(
   const folders = [...folderCounts.entries()]
     .map(([folder, count]) => ({ folder, count }))
     .sort((left, right) => left.folder.localeCompare(right.folder));
-  return { samples, classDistribution, histogram, folders, summary };
+  return { samples, classDistribution, histogram, folders, summary, triageCounts };
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -7,6 +7,17 @@ import { analyzeDataset, EMPTY_ANALYSIS_FILTERS } from "./datasetAnalysisModel";
 import type { Item } from "./types";
 
 vi.mock("./ItemThumbnail", () => ({ ItemThumbnail: () => <span aria-hidden="true" /> }));
+vi.mock("./AnalysisImagePreview", () => ({
+  AnalysisImagePreview: ({ items, selectedId, onClose, onSelect }: ComponentProps<typeof import("./AnalysisImagePreview").AnalysisImagePreview>) => {
+    const index = items.findIndex(({ item }) => item.item_id === selectedId);
+    const next = items[index + 1];
+    return <dialog open aria-label="影像預覽">
+      {items[index]?.relativePath}
+      {next && <button type="button" onClick={() => onSelect(next.item.item_id)}>下一張影像</button>}
+      <button type="button" onClick={onClose}>關閉預覽</button>
+    </dialog>;
+  },
+}));
 
 const score = (value: number) => ({ label: "all", shape_type: "rectangle", points: [[0, 0], [10, 10]], score: value });
 const items: Item[] = [
@@ -24,10 +35,11 @@ describe("dataset analysis view", () => {
 
     function Fixture() {
       const [filters, setFilters] = useState(EMPTY_ANALYSIS_FILTERS);
+      const [selectedId, setSelectedId] = useState("high");
       const result = analyzeDataset(items, filters);
       return <DatasetAnalysis manifestId="set" result={result} filters={filters} onFiltersChange={setFilters}
-        selectedId="high" onInspect={onInspect} onReview={onReview} onExport={() => onExport(result.samples.map(({ item }) => item.item_id))}
-        onReleaseSlice={() => {}} />;
+        selectedId={selectedId} onSelectPreview={setSelectedId} onInspect={onInspect} onReview={onReview}
+        onExport={() => onExport(result.samples.map(({ item }) => item.item_id))} onReleaseSlice={() => {}} />;
     }
 
     render(<Fixture />);
@@ -36,8 +48,13 @@ describe("dataset analysis view", () => {
     expect(screen.getByRole("button", { name: "all 3 個物件" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /0–<50% 1 張影像/ }));
     expect(screen.getByRole("status")).toHaveTextContent("1 張影像");
-    expect(screen.queryByRole("button", { name: "檢視影像 high.png" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "檢視影像 all/mixed.png" }));
+    expect(screen.queryByRole("button", { name: "預覽影像 high.png" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "預覽影像 all/mixed.png" }));
+    const preview = screen.getByRole("dialog", { name: "影像預覽" });
+    expect(preview).toHaveTextContent("all/mixed.png");
+    expect(onInspect).not.toHaveBeenCalled();
+    await user.click(within(preview).getByRole("button", { name: "關閉預覽" }));
+    await user.click(screen.getByRole("button", { name: "標注所選影像" }));
     await user.click(screen.getByRole("button", { name: "審核這批影像" }));
     await user.click(screen.getByRole("button", { name: "匯出分析 CSV" }));
     expect(onInspect).toHaveBeenCalledWith("mixed");
@@ -46,19 +63,19 @@ describe("dataset analysis view", () => {
 
     await user.click(screen.getByRole("button", { name: "移除信心區間篩選：0–<50%" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "來源資料夾" }), "value:");
-    expect(screen.queryByRole("button", { name: "檢視影像 all/mixed.png" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "預覽影像 all/mixed.png" })).not.toBeInTheDocument();
     await user.selectOptions(screen.getByRole("combobox", { name: "標籤" }), "value:all");
-    expect(screen.getByRole("button", { name: "檢視影像 high.png" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "檢視影像 negative.png" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "預覽影像 high.png" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "預覽影像 negative.png" })).not.toBeInTheDocument();
   });
 
   it("shows the current item in the sorted table and keeps unscored items below measured confidence", async () => {
     const user = userEvent.setup();
     render(<DatasetAnalysis manifestId="set" result={analyzeDataset(items, EMPTY_ANALYSIS_FILTERS)} filters={EMPTY_ANALYSIS_FILTERS}
-      onFiltersChange={() => {}} selectedId="mixed" onInspect={() => {}} onReview={() => {}} onExport={() => {}} onReleaseSlice={() => {}} />);
+      onFiltersChange={() => {}} selectedId="mixed" onSelectPreview={() => {}} onInspect={() => {}} onReview={() => {}} onExport={() => {}} onReleaseSlice={() => {}} />);
 
     const table = screen.getByRole("table", { name: "影像樣本" });
-    expect(within(table).getByRole("button", { current: true, name: "檢視影像 all/mixed.png" })).toBeInTheDocument();
+    expect(within(table).getByRole("button", { current: true, name: "預覽影像 all/mixed.png" })).toBeInTheDocument();
     await user.click(within(table).getByRole("button", { name: "依最低信心排序" }));
     expect(within(table).getByRole("columnheader", { name: "最低信心" })).toHaveAttribute("aria-sort", "ascending");
     expect(within(table).getAllByRole("row").slice(1).map((row) => row.textContent)).toEqual([
@@ -68,5 +85,66 @@ describe("dataset analysis view", () => {
     expect(within(table).getAllByRole("row").slice(1).map((row) => row.textContent)).toEqual([
       expect.stringContaining("97%"), expect.stringContaining("33%"), expect.stringContaining("未計分"),
     ]);
+  });
+
+  it("uses filename search with quick triage while keeping the search keyboard accessible", async () => {
+    const user = userEvent.setup();
+
+    function Fixture() {
+      const [filters, setFilters] = useState(EMPTY_ANALYSIS_FILTERS);
+      return <DatasetAnalysis manifestId="set" result={analyzeDataset(items, filters)} filters={filters}
+        onFiltersChange={setFilters} selectedId="high" onSelectPreview={() => {}} onInspect={() => {}} onReview={() => {}} onExport={() => {}} onReleaseSlice={() => {}}
+        savedSlices={<dialog open aria-label="儲存分析切片"><input aria-label="切片名稱" /></dialog>} />;
+    }
+
+    render(<Fixture />);
+    await user.keyboard("/");
+    expect(screen.getByRole("searchbox", { name: "搜尋影像" })).toHaveFocus();
+    await user.keyboard("ALL/");
+    expect(screen.getByRole("status")).toHaveTextContent("1 張影像");
+    expect(screen.getByRole("button", { name: "已退回 0 張影像" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "待審低信心 1 張影像" }));
+    const triage = screen.getByRole("button", { name: "待審低信心 1 張影像", pressed: true });
+    expect(triage).toBeInTheDocument();
+    await user.keyboard("{Control>}k{/Control}");
+    expect(screen.getByRole("searchbox", { name: "搜尋影像" })).toHaveFocus();
+    await user.keyboard("HIGH");
+    expect(screen.getByRole("status")).toHaveTextContent("0 張影像");
+    expect(screen.getByRole("button", { name: "待審低信心 0 張影像", pressed: true })).toBeEnabled();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("searchbox", { name: "搜尋影像" })).toHaveValue("");
+    expect(screen.getByRole("status")).toHaveTextContent("1 張影像");
+    expect(screen.getByRole("button", { name: "預覽影像 all/mixed.png" })).toBeInTheDocument();
+    await user.click(screen.getByRole("textbox", { name: "切片名稱" }));
+    await user.keyboard("{Control>}k{/Control}/");
+    expect(screen.getByRole("textbox", { name: "切片名稱" })).toHaveFocus();
+  });
+
+  it("preserves the opening page after navigating across pages in preview", async () => {
+    const user = userEvent.setup();
+    const onInspect = vi.fn();
+    const manyItems: Item[] = Array.from({ length: 17 }, (_, index) => ({
+      item_id: `item-${index + 1}`, name: `sample-${index + 1}.png`, image_url: "/image.png",
+    }));
+    const result = analyzeDataset(manyItems, EMPTY_ANALYSIS_FILTERS);
+
+    function Fixture() {
+      const [selectedId, setSelectedId] = useState("item-1");
+      return <DatasetAnalysis manifestId="set" result={result} filters={EMPTY_ANALYSIS_FILTERS}
+        onFiltersChange={() => {}} selectedId={selectedId} onSelectPreview={setSelectedId} onInspect={onInspect}
+        onReview={() => {}} onExport={() => {}} onReleaseSlice={() => {}} />;
+    }
+
+    render(<Fixture />);
+    const opener = screen.getByRole("button", { name: "預覽影像 sample-16.png" });
+    await user.click(opener);
+    const preview = screen.getByRole("dialog", { name: "影像預覽" });
+    await user.click(within(preview).getByRole("button", { name: "下一張影像" }));
+    expect(preview).toHaveTextContent("sample-17.png");
+    await user.click(within(preview).getByRole("button", { name: "關閉預覽" }));
+    expect(opener).toBeInTheDocument();
+    expect(screen.getByText("第 1–16 筆，共 17 筆")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "標注所選影像" }));
+    expect(onInspect).toHaveBeenCalledWith("item-17");
   });
 });

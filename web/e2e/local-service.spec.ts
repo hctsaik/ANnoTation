@@ -1810,7 +1810,7 @@ test("rapid review follows a large filtered queue and protects notes when a deci
   await expect(progress.getByRole("status")).toHaveText("已審 4 / 25 張");
 });
 
-test("keeps an analysis slice through annotation, review, and exact CSV export", async ({ page }) => {
+test("keeps an analysis slice through preview, review, restart, and exact CSV export", async ({ page }) => {
   test.setTimeout(60_000);
   await stopLocalService();
   temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-analysis-e2e-"));
@@ -1887,13 +1887,60 @@ test("keeps an analysis slice through annotation, review, and exact CSV export",
   const reviewStatus = analysis.getByRole("combobox", { name: /審核狀態/ });
   await analysis.getByRole("combobox", { name: /來源資料夾/ }).selectOption({ label: "line A" });
   await reviewStatus.selectOption({ label: "待審核" });
+  const triage = analysis.getByRole("region", { name: "快速篩選" }).getByRole("button", { name: /待審低信心/ });
+  await expect(triage).toHaveAccessibleName("待審低信心 2 張影像");
+  await triage.click();
+  await page.getByRole("heading", { name: "資料分析" }).click();
+  await page.keyboard.press("/");
+  const search = analysis.getByRole("searchbox", { name: "搜尋影像" });
+  await expect(search).toBeFocused();
+  await search.fill("line B");
+  await expect(samples.getByText("沒有符合篩選條件的影像。")).toBeVisible();
+  await search.fill("LINE A/");
+
   const mixedRow = samples.getByRole("row", { name: /a-mixed\.png/ });
   await expect(samples.getByRole("row")).toHaveCount(3);
   await expect(mixedRow).toContainText("13%");
   await expect(samples.getByRole("row", { name: /b-low\.png/ })).toBeVisible();
 
-  const mixedButton = mixedRow.getByRole("button", { name: "檢視影像 line A/a-mixed.png" });
+  const mixedButton = mixedRow.getByRole("button", { name: "預覽影像 line A/a-mixed.png" });
+  const preview = page.getByRole("dialog", { name: /a-mixed\.png|b-low\.png/ });
   await mixedButton.click();
+  await expect(preview.getByRole("heading", { name: "a-mixed.png" })).toBeVisible();
+  await expect(preview.getByLabel("圖片與標注框")).toBeVisible();
+  await expect(preview.getByRole("list", { name: "物件及信心度" })).toContainText("13%");
+  const overlay = preview.getByRole("checkbox", { name: "顯示標注" });
+  await expect(overlay).toBeChecked();
+  await overlay.uncheck();
+  await expect(preview.getByLabel("原始影像")).toBeVisible();
+  await page.keyboard.press("ArrowRight");
+  await expect(preview.getByRole("heading", { name: "b-low.png" })).toBeVisible();
+  await expect(overlay).not.toBeChecked();
+  await expect(preview.getByLabel("原始影像")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await expect(search).toHaveValue("LINE A/");
+  await expect(triage).toHaveAttribute("aria-pressed", "true");
+  await expect(samples.getByRole("row")).toHaveCount(3);
+
+  await mixedButton.click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(preview.getByRole("button", { name: "開啟標注工作台" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await preview.getByRole("button", { name: "關閉預覽" }).click();
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const sliceName = "夜班低信心";
+  const sliceLibrary = page.getByRole("dialog", { name: "分析切片" });
+  const openSlices = analysis.getByRole("button", { name: "儲存與載入切片" });
+  const loadSlice = sliceLibrary.getByRole("button", { name: `載入切片 ${sliceName}` });
+  await openSlices.click();
+  await sliceLibrary.getByLabel("切片名稱").fill(sliceName);
+  await sliceLibrary.getByRole("button", { name: "儲存目前 2 張" }).click();
+  await expect(sliceLibrary.getByRole("status")).toContainText(`已儲存「${sliceName}」`);
+  await sliceLibrary.getByRole("button", { name: "關閉", exact: true }).click();
+
+  await analysis.getByRole("button", { name: "標注所選影像" }).click();
   const scope = page.getByLabel("目前分析切片");
   await expect(scope).toContainText("2 張");
   await expect(queue.getByRole("button")).toHaveCount(2);
@@ -1914,10 +1961,41 @@ test("keeps an analysis slice through annotation, review, and exact CSV export",
   await expect(mixedRow).toContainText("已核准");
   await expect(reviewStatus).toHaveValue("pending");
 
+  await dataset.selectOption({ label: "Other · 1 張" });
+  await expect(samples.getByRole("row", { name: /unrelated\.png/ })).toBeVisible();
+  await expect(samples.getByRole("row")).toHaveCount(2);
+  await expect(reviewStatus).toHaveValue("all");
+  await expect(search).toHaveValue("");
+  await expect(analysis.getByText(/已保留原批次/)).toHaveCount(0);
+  await openSlices.click();
+  await expect(sliceLibrary.getByText("目前沒有已儲存的切片。")).toBeVisible();
+  await sliceLibrary.getByRole("button", { name: "關閉", exact: true }).click();
+  await dataset.selectOption({ label: "Analysis test · 7 張" });
+  await expect(samples.getByRole("row")).toHaveCount(8);
+
+  const originalPort = servicePort;
+  await stopLocalService();
+  do {
+    servicePort = await freeLoopbackPort();
+  } while (originalPort === servicePort);
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await workflow.getByRole("button", { name: "分析", exact: true }).click();
+  await expect(samples.getByRole("row")).toHaveCount(8);
+  await openSlices.click();
+  await loadSlice.click();
+  await expect(sliceLibrary).not.toBeVisible();
+  await expect(samples.getByRole("row")).toHaveCount(3);
+  await expect(mixedButton).toHaveAttribute("aria-current", "true");
+  await expect(mixedRow).toContainText("已核准");
+  await expect(reviewStatus).toHaveValue("pending");
+  await expect(search).toHaveValue("LINE A/");
+  await expect(triage).toHaveAttribute("aria-pressed", "true");
+
   const downloadPromise = page.waitForEvent("download");
   await analysis.getByRole("button", { name: "匯出分析 CSV" }).click();
   const download = await downloadPromise;
-  expect(download.suggestedFilename()).toBe("Analysis test-analysis.csv");
+  expect(download.suggestedFilename()).toBe(`${sliceName}-analysis.csv`);
   const csv = await readFile(await download.path(), "utf8");
   const [header, ...rows] = csv.trimEnd().split("\r\n");
   expect(header).toContain("image_id,relative_path,labels");
@@ -1929,14 +2007,13 @@ test("keeps an analysis slice through annotation, review, and exact CSV export",
   expect(rows).toEqual(expect.arrayContaining([expect.stringMatching(/,2,0\.13,scored,annotated,approved,false$/)]));
   expect(csv).not.toContain(sourceDir);
 
-  await dataset.selectOption({ label: "Other · 1 張" });
-  await expect(samples.getByRole("row", { name: /unrelated\.png/ })).toBeVisible();
-  await expect(samples.getByRole("row")).toHaveCount(2);
-  await expect(reviewStatus).toHaveValue("all");
-  await expect(analysis.getByRole("combobox", { name: /信心區間/ })).toHaveValue("all");
-  await expect(analysis.getByText(/已保留原批次/)).toHaveCount(0);
-  await dataset.selectOption({ label: "Analysis test · 7 張" });
-  await expect(samples.getByRole("row")).toHaveCount(8);
+  await openSlices.click();
+  await sliceLibrary.getByRole("button", { name: `刪除切片 ${sliceName}` }).click();
+  await sliceLibrary.getByRole("button", { name: "確認刪除" }).click();
+  await expect(sliceLibrary.getByRole("status")).toContainText(`已刪除「${sliceName}」`);
+  await sliceLibrary.getByRole("button", { name: "關閉", exact: true }).click();
+  await openSlices.click();
+  await expect(sliceLibrary.getByText("目前沒有已儲存的切片。")).toBeVisible();
 });
 
 test.afterAll(async () => {

@@ -1,0 +1,31 @@
+.analysis-slice-library {
+  width: min(520px, calc(100vw - 24px));
+  max-height: min(680px, calc(100dvh - 24px));
+  overflow: auto;
+  padding: 20px;
+  border: 1px solid var(--studio-line);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--studio-ink);
+  box-shadow: 0 20px 60px #17233e33;
+}
+
+.analysis-slice-library::backdrop { background: #17233e66; }
+.analysis-slice-library header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.analysis-slice-library header h2 { margin: 0; font-size: 20px; }
+.slice-library-form { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 9px; margin: 18px 0; }
+.slice-library-form label { display: grid; gap: 5px; flex: 1 1 190px; min-width: 0; color: var(--studio-subtle); font-size: 13px; font-weight: 650; }
+.slice-library-form input { width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--studio-line); border-radius: 6px; color: var(--studio-ink); }
+.slice-library-saved { border-top: 1px solid var(--studio-line); padding-top: 13px; }
+.slice-library-saved h3 { margin: 0 0 6px; font-size: 14px; }
+.slice-library-saved p { margin: 0; color: var(--studio-subtle); font-size: 13px; }
+.slice-library-saved ul { margin: 0; padding: 0; list-style: none; }
+.slice-library-saved li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 0; }
+.slice-library-saved li + li { border-top: 1px solid var(--studio-line); }
+.slice-library-item { display: grid; min-width: 0; flex: 1 1 140px; gap: 3px; overflow-wrap: anywhere; font-size: 14px; }
+.slice-library-item small { color: var(--studio-subtle); font-size: 12px; }
+.slice-library-actions { display: flex; gap: 6px; }
+.analysis-slice-library .slice-library-delete { color: #9b3129; }
+.slice-library-notice, .slice-library-warning { padding: 8px 10px; border-radius: 5px; font-size: 13px; }
+.slice-library-notice { color: #175d41; background: #eaf6ef; }
+.slice-library-warning { color: #8d2c23; background: #fff0ee; }

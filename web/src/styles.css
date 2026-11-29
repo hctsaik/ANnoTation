@@ -150,6 +150,7 @@ input:focus, select:focus, textarea:focus { border-color: #9eb3e5; box-shadow: 0
 .workbench-totals strong { color: var(--ink); }
 .analysis-scope { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 14px; padding: 8px 11px 8px 13px; border: 1px solid #cbd8f5; border-radius: 8px; background: var(--studio-accent-light); color: #24468f; font-size: 12px; }
 .analysis-scope-info, .analysis-scope-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-width: 0; }
+.analysis-scope-info > strong { max-width: min(360px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .analysis-scope-actions { gap: 12px; }
 .analysis-scope-actions button { min-height: 32px; }
 .analysis-scope-chip { max-width: min(260px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 7px; border-radius: 4px; background: #fff; color: var(--control-text); border: 1px solid #d7e1f7; }

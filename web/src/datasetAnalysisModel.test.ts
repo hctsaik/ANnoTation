@@ -59,6 +59,7 @@ describe("dataset analysis", () => {
 
   it("keeps chart counts and table results consistent when combining filters", () => {
     const result = analyzeDataset(images, {
+      ...EMPTY_ANALYSIS_FILTERS,
       label: "dent", confidence: "low", folder: "line A/07", review: "pending",
     });
 
@@ -87,5 +88,14 @@ describe("dataset analysis", () => {
       .toEqual([["mixed", "approved"], ["unannotated", "pending"]]);
     expect(result.summary).toMatchObject({ total: 2, pending: 1, approved: 1 });
     expect(result.histogram.low).toBe(0);
+  });
+
+  it("combines path, label, and classification searching with triage and existing facets", () => {
+    const result = analyzeDataset(images, { ...EMPTY_ANALYSIS_FILTERS, query: "LINE A\\07", triage: "pending-low" });
+    expect(result.samples.map(({ item }) => item.item_id)).toEqual(["mixed"]);
+    expect(result.triageCounts).toEqual({ "pending-low": 1, rejected: 0, unannotated: 0 });
+    expect(analyzeDataset(images, { ...EMPTY_ANALYSIS_FILTERS, query: "scratch" }).samples).toHaveLength(2);
+    expect(analyzeDataset(images, { ...EMPTY_ANALYSIS_FILTERS, query: "ready" }).samples.map(({ item }) => item.item_id)).toEqual(["classification"]);
+    expect(analyzeDataset(images, { ...EMPTY_ANALYSIS_FILTERS, triage: "unannotated" }).samples.map(({ item }) => item.item_id)).toEqual(["unannotated"]);
   });
 });

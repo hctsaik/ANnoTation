@@ -105,6 +105,11 @@ def get_manifest_items(path, manifest_id, limit=None):
     return [json.loads(row[0]) for row in rows]
 
 
+def get_manifest_item_ids(path, manifest_id):
+    with _connect(path) as db:
+        return {row[0] for row in db.execute("SELECT item_id FROM items WHERE manifest_id=?", (manifest_id,))}
+
+
 def create_export_record(path, export_id, manifest_id, format, output_path, item_count):
     with _connect(path) as db:
         db.execute("INSERT INTO exports VALUES(?,?,?,?,?,?)",

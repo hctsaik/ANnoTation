@@ -26,7 +26,8 @@
   outline-offset: 2px;
 }
 
-.dataset-analysis select:focus {
+.dataset-analysis select:focus,
+.dataset-analysis input:focus {
   border-color: var(--analysis-accent) !important;
   box-shadow: none;
 }
@@ -74,7 +75,8 @@
 }
 
 .analysis-button,
-.analysis-filters select {
+.analysis-filters select,
+.analysis-search input {
   color: var(--analysis-ink);
   background: var(--analysis-paper);
   border: 1px solid var(--analysis-line);
@@ -148,6 +150,71 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -.045em;
   overflow-wrap: anywhere;
+}
+
+.analysis-triage,
+.analysis-triage-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.analysis-triage {
+  gap: 6px 12px;
+  margin: 0 0 14px;
+}
+
+.dataset-analysis .analysis-triage h2 {
+  font-size: 12px;
+  color: var(--analysis-subtle);
+}
+
+.analysis-triage-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 10px;
+  min-height: 31px;
+  white-space: nowrap;
+}
+
+.analysis-triage-option:disabled {
+  opacity: 1;
+  color: var(--analysis-subtle);
+  background: transparent;
+}
+
+.analysis-triage-option[aria-pressed="true"] {
+  background: var(--analysis-wash);
+  border-color: #c6d4f6;
+  color: var(--analysis-accent);
+}
+
+.analysis-triage-count {
+  min-width: 22px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--analysis-soft);
+  color: var(--analysis-subtle);
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.analysis-triage-option[data-triage="pending-low"]:not(:disabled)[aria-pressed="false"] .analysis-triage-count {
+  color: #784c0c;
+  background: #fff3da;
+}
+
+.analysis-triage-option[data-triage="rejected"]:not(:disabled)[aria-pressed="false"] .analysis-triage-count {
+  color: #982d42;
+  background: #fcebf0;
+}
+
+.analysis-triage-option[aria-pressed="true"] .analysis-triage-count {
+  color: var(--analysis-accent);
+  background: var(--analysis-paper);
 }
 
 .analysis-chart-grid {
@@ -351,9 +418,14 @@
   gap: 6px;
 }
 
+.analysis-annotate-button {
+  border-color: #c6d4f6;
+  color: var(--analysis-accent);
+}
+
 .analysis-filters {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: minmax(190px, 1.45fr) repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 8px;
 }
@@ -373,6 +445,64 @@
   padding-right: 24px;
   font-weight: 500;
   text-overflow: ellipsis;
+}
+
+.analysis-search {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.analysis-search-control {
+  position: relative;
+  min-width: 0;
+}
+
+.analysis-search input {
+  width: 100%;
+  min-width: 0;
+  padding-inline-end: 40px;
+  font-weight: 500;
+}
+
+.analysis-search input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.analysis-search input::placeholder {
+  color: var(--analysis-subtle);
+}
+
+.analysis-search-control kbd,
+.analysis-search-clear {
+  position: absolute;
+  inset-inline-end: 6px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  color: var(--analysis-subtle);
+  background: var(--analysis-soft);
+  border: 1px solid var(--analysis-line);
+  border-radius: 4px;
+  text-align: center;
+}
+
+.analysis-search-control kbd {
+  min-width: 20px;
+  font: 12px / 19px ui-monospace, monospace;
+  pointer-events: none;
+}
+
+.analysis-search-clear {
+  min-width: 25px;
+  min-height: 25px;
+  padding: 0;
+  font-size: 17px;
+  line-height: 1;
+}
+
+.analysis-search-clear:hover {
+  color: var(--analysis-accent);
+  background: var(--analysis-wash);
 }
 
 .analysis-chips {
@@ -565,6 +695,7 @@
 @media (max-width: 740px) {
   .analysis-chart-grid { grid-template-columns: minmax(0, 1fr); }
   .analysis-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .analysis-search { grid-column: 1 / -1; }
 }
 
 @media (max-width: 490px) {
@@ -574,7 +705,9 @@
 }
 
 @media (pointer: coarse) {
-  .dataset-analysis button, .dataset-analysis select { min-height: 44px; }
+  .dataset-analysis button, .dataset-analysis select, .analysis-search input { min-height: 44px; }
   .analysis-bars { max-height: 187px; }
-  .analysis-filters select { font-size: 16px; }
+  .analysis-filters select, .analysis-search input { font-size: 16px; }
+  .analysis-search-control kbd { display: none; }
+  .dataset-analysis .analysis-search-clear { min-width: 34px; min-height: 34px; }
 }

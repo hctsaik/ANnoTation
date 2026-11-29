@@ -37,6 +37,7 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
 EXPORT_FORMATS = {"coco_json", "yolo_txt", "pascal_voc", "imagefolder", "csv"}
 TOOLS = {"x-anylabeling", "labelme", "isat"}
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SAVED_SLICE_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 _EXTERNAL_TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _LOCAL_YOLO_MODEL_REF = re.compile(r"^local-model:([0-9a-f]{64})(\.(?:pt|onnx|engine))$")
 _LOCAL_PYTHON_SCRIPT_REF = re.compile(r"^local-script:([0-9a-f]{64})\.py$")
@@ -79,6 +80,64 @@ def _atomic_text(path: Path, value: str) -> None:
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def _slice_text(value: Any, maximum: int) -> bool:
+    if not isinstance(value, str) or len(value) > maximum:
+        return False
+    try:
+        value.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _analysis_slice_draft(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ServiceError(400, "切片內容無效。")
+    name = value.get("name")
+    name = name.strip() if isinstance(name, str) else ""
+    if not name or not _slice_text(name, 100) or re.search(r"[\x00-\x1f\x7f]", name):
+        raise ServiceError(400, "請輸入 1 到 100 個字元的切片名稱。")
+
+    filters = value.get("filters")
+    if not isinstance(filters, dict):
+        raise ServiceError(400, "切片篩選條件無效。")
+    label = filters.get("label")
+    folder = filters.get("folder")
+    query = filters.get("query")
+    confidence = filters.get("confidence")
+    review = filters.get("review")
+    triage = filters.get("triage")
+    if (
+        (label is not None and not _slice_text(label, 4096))
+        or (folder is not None and not _slice_text(folder, 4096))
+        or not _slice_text(query, 4096)
+        or confidence not in ("all", "low", "mid", "good", "high", "unscored")
+        or review not in ("all", "pending", "approved", "rejected")
+        or triage not in ("all", "pending-low", "rejected", "unannotated")
+    ):
+        raise ServiceError(400, "切片篩選條件無效。")
+
+    item_ids = value.get("itemIds")
+    if not isinstance(item_ids, list) or not item_ids or not all(
+        isinstance(item_id, str) and _ID_PATTERN.fullmatch(item_id) for item_id in item_ids
+    ):
+        raise ServiceError(400, "切片至少需要一張有效的影像。")
+    if len(set(item_ids)) != len(item_ids):
+        raise ServiceError(400, "切片含有重複的影像。請重新建立切片。")
+    selected_id = value.get("selectedId")
+    if selected_id is not None and selected_id not in item_ids:
+        raise ServiceError(400, "目前選取的影像不在切片內。")
+    return {
+        "name": name,
+        "filters": {
+            "label": label, "folder": folder, "query": query,
+            "confidence": confidence, "review": review, "triage": triage,
+        },
+        "itemIds": item_ids,
+        "selectedId": selected_id,
+    }
 
 
 def _load_module(name: str, path: Path) -> ModuleType:
@@ -124,6 +183,73 @@ class AnnotationService:
         if manifest is None:
             raise ServiceError(404, "Dataset not found")
         return manifest
+
+    def _analysis_slice_dir(self, manifest_id: str) -> Path:
+        self._manifest(manifest_id)
+        root = self.data_dir / "analysis-slices-v1"
+        directory = root / manifest_id
+        if root.is_symlink() or directory.is_symlink():
+            raise ServiceError(409, "無法安全讀取這個資料集的切片儲存位置。")
+        return directory
+
+    def list_analysis_slices(self, manifest_id: str) -> dict[str, Any]:
+        directory = self._analysis_slice_dir(manifest_id)
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            paths = []
+        except OSError as exc:
+            raise ServiceError(500, "無法讀取已儲存切片。請檢查應用程式資料夾的存取權限。") from exc
+
+        slices = []
+        unreadable_count = 0
+        for path in paths:
+            if path.suffix != ".json" or not _SAVED_SLICE_ID_PATTERN.fullmatch(path.stem):
+                continue
+            try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise ValueError("Slice record is not a regular file")
+                value = json.loads(path.read_text(encoding="utf-8"))
+                draft = _analysis_slice_draft(value)
+                created_at = value.get("createdAt")
+                if (
+                    value.get("id") != path.stem
+                    or not isinstance(created_at, str)
+                    or datetime.fromisoformat(created_at.replace("Z", "+00:00")).utcoffset() is None
+                ):
+                    raise ValueError("Invalid slice identifier or timestamp")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, ServiceError):
+                unreadable_count += 1
+                continue
+            slices.append({**draft, "id": path.stem, "createdAt": created_at})
+        slices.sort(key=lambda entry: (entry["createdAt"], entry["id"]), reverse=True)
+        return {"slices": slices, "unreadableCount": unreadable_count}
+
+    def save_analysis_slice(self, manifest_id: str, value: dict[str, Any]) -> dict[str, Any]:
+        directory = self._analysis_slice_dir(manifest_id)
+        draft = _analysis_slice_draft(value)
+        item_ids = manifest_db.get_manifest_item_ids(self.db_path, manifest_id)
+        if not item_ids.issuperset(draft["itemIds"]):
+            raise ServiceError(409, "切片中的影像已移除或不屬於此資料集。請重新整理後再儲存。")
+        slice_id = uuid4().hex
+        created_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        record = {**draft, "id": slice_id, "createdAt": created_at}
+        try:
+            _atomic_json(directory / f"{slice_id}.json", record)
+        except OSError as exc:
+            raise ServiceError(507, "無法儲存切片。請檢查應用程式資料夾的權限和磁碟空間。") from exc
+        return record
+
+    def delete_analysis_slice(self, manifest_id: str, slice_id: str) -> None:
+        directory = self._analysis_slice_dir(manifest_id)
+        if not _SAVED_SLICE_ID_PATTERN.fullmatch(slice_id):
+            raise ServiceError(400, "切片識別碼無效。")
+        try:
+            (directory / f"{slice_id}.json").unlink(missing_ok=True)
+        except OSError as exc:
+            raise ServiceError(500, "無法刪除切片。請檢查應用程式資料夾的存取權限。") from exc
 
     def _raw_item(self, manifest_id: str, item_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         if not _ID_PATTERN.fullmatch(manifest_id):

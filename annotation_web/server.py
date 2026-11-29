@@ -162,7 +162,7 @@ def make_handler(
                 return
             self.send_response(204)
             self._cors_headers()
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Annotation-Token")
             self.send_header("Access-Control-Max-Age", "600")
             self.end_headers()
@@ -203,6 +203,9 @@ def make_handler(
                     return
                 if len(parts) >= 4 and parts[1] == "manifests":
                     manifest_id = parts[2]
+                    if parts[3:] == ["analysis-slices"]:
+                        self._json(200, service.list_analysis_slices(manifest_id))
+                        return
                     if parts[3] == "items" and len(parts) == 4:
                         view = query.get("view", ["workspace"])[0]
                         filters = {key: values[0] for key, values in query.items()}
@@ -276,6 +279,9 @@ def make_handler(
                 if parts == ["api", "workspace"]:
                     self._json(200, service.workspace(str(body.get("manifest_id") or ""), body))
                     return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "analysis-slices":
+                    self._json(201, {"slice": service.save_analysis_slice(parts[2], body)})
+                    return
                 if len(parts) == 5 and parts[1] == "manifests" and parts[3] == "labels":
                     self._json(200, service.update_labels(parts[2], parts[4], body))
                     return
@@ -341,6 +347,21 @@ def make_handler(
                             ),
                         )
                         return
+                self._json(404, {"error": "Not found"})
+            except ServiceError as exc:
+                self._json(exc.status, {"error": exc.message})
+            except Exception:
+                self._json(500, {"error": "The local ANnoTation service could not complete the request"})
+
+        def do_DELETE(self) -> None:
+            if not self._authorize():
+                return
+            parts, _query = self._segments()
+            try:
+                if len(parts) == 5 and parts[:2] == ["api", "manifests"] and parts[3] == "analysis-slices":
+                    service.delete_analysis_slice(parts[2], parts[4])
+                    self._send(204, b"")
+                    return
                 self._json(404, {"error": "Not found"})
             except ServiceError as exc:
                 self._json(exc.status, {"error": exc.message})

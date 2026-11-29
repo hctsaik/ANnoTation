@@ -9,6 +9,7 @@ type Props = {
   labels: string[];
   readOnly?: boolean;
   readOnlyMessage?: string;
+  showStoredShapes?: boolean;
   suggestionShapes?: Shape[];
   suggestionDemo?: boolean;
   onChange: (value: Annotation) => void;
@@ -68,7 +69,7 @@ function resizeBox(
   return { ...original, x: left, y: top, width: right - left, height: bottom - top };
 }
 
-export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOnly = false, readOnlyMessage, suggestionShapes, suggestionDemo = false, onChange }: Props) {
+export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOnly = false, readOnlyMessage, showStoredShapes = true, suggestionShapes, suggestionDemo = false, onChange }: Props) {
   const hintId = useId();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
@@ -171,7 +172,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
 
   useEffect(() => {
     paint();
-  }, [boxes, selected, dimensions, annotation, suggestionShapes, suggestionDemo]);
+  }, [boxes, selected, dimensions, annotation, showStoredShapes, suggestionShapes, suggestionDemo]);
 
   function paint() {
     const canvas = canvasRef.current;
@@ -184,7 +185,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
     }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-    for (const shape of annotation.shapes) {
+    for (const shape of showStoredShapes ? annotation.shapes : []) {
       if (shape.shape_type === "rectangle" || !Array.isArray(shape.points) || shape.points.length < 2) continue;
       ctx.beginPath();
       shape.points.forEach(([x, y], index) => index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
@@ -193,7 +194,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       ctx.lineWidth = Math.max(2, canvas.width / 700);
       ctx.stroke();
     }
-    boxes.forEach((box, index) => {
+    (showStoredShapes ? boxes : []).forEach((box, index) => {
       ctx.lineWidth = Math.max(2, canvas.width / 700);
       ctx.strokeStyle = index === selected ? "#f0643b" : "#2da585";
       ctx.fillStyle = index === selected ? "rgba(240,100,59,.12)" : "rgba(45,165,133,.10)";
@@ -611,7 +612,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
         {dimensions.width > 0 ? (
           <canvas
             ref={canvasRef}
-            aria-label="圖片與標注框"
+            aria-label={showStoredShapes ? "圖片與標注框" : "原始影像"}
             aria-describedby={hintId}
             className={tool === "draw" ? "annotation-canvas draw-mode" : "annotation-canvas"}
             width={dimensions.width}

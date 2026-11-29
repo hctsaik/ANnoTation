@@ -120,6 +120,84 @@ def test_empty_sidecar_stays_pending_until_confirmed_as_negative(service_and_dat
     assert service.workspace(manifest_id)["pending"] == 1
 
 
+def _slice_draft(item_ids, **overrides):
+    return {
+        "name": "  夜班待審  ",
+        "filters": {
+            "label": "scratch", "confidence": "low", "review": "pending",
+            "folder": "", "query": "  sample  ", "triage": "pending-low",
+        },
+        "itemIds": item_ids,
+        "selectedId": item_ids[0] if item_ids else None,
+        **overrides,
+    }
+
+
+def test_analysis_slices_preserve_membership_after_restart_and_are_scoped_to_the_dataset(service_and_dataset):
+    service, source, created = service_and_dataset
+    manifest_id = created["manifest_id"]
+    other = service.create_dataset({"folder_path": str(source), "manifest_name": "Different dataset"})
+    other_id = other["manifest_id"]
+    item_id = service.workspace(manifest_id)["items"][0]["item_id"]
+    draft = _slice_draft([item_id])
+
+    record = service.save_analysis_slice(manifest_id, draft)
+    assert record["name"] == "夜班待審"
+    assert record["filters"] == draft["filters"]
+    assert record["itemIds"] == [item_id]
+    assert record["selectedId"] == item_id
+    assert record["createdAt"].endswith("+00:00")
+    assert service.list_analysis_slices(other_id) == {"slices": [], "unreadableCount": 0}
+    service.delete_analysis_slice(other_id, record["id"])
+    with pytest.raises(ServiceError, match="不屬於此資料集"):
+        service.save_analysis_slice(other_id, draft)
+
+    service.review(manifest_id, item_id, "approved")
+    (source / "panel-a.png").unlink()
+    reopened = AnnotationService(service.data_dir)
+    assert reopened.list_analysis_slices(manifest_id) == {"slices": [record], "unreadableCount": 0}
+    reopened.delete_analysis_slice(manifest_id, record["id"])
+    reopened.delete_analysis_slice(manifest_id, record["id"])
+    assert reopened.list_analysis_slices(manifest_id) == {"slices": [], "unreadableCount": 0}
+
+
+def test_analysis_slices_validate_and_keep_healthy_records_when_storage_fails(service_and_dataset, monkeypatch):
+    service, _, created = service_and_dataset
+    manifest_id = created["manifest_id"]
+    item_id = service.workspace(manifest_id)["items"][0]["item_id"]
+    draft = _slice_draft([item_id])
+    previous = service.save_analysis_slice(manifest_id, draft)
+
+    for invalid in (
+        {**draft, "name": " \t "},
+        {**draft, "filters": {**draft["filters"], "confidence": ["unexpected"]}},
+        {**draft, "selectedId": "not-in-slice"},
+        {**draft, "itemIds": [item_id, item_id]},
+        {**draft, "itemIds": ["../other"]},
+        _slice_draft([]),
+    ):
+        with pytest.raises(ServiceError) as rejected:
+            service.save_analysis_slice(manifest_id, invalid)
+        assert rejected.value.status == 400
+
+    directory = service.data_dir / "analysis-slices-v1" / manifest_id
+    broken_path = directory / ("a" * 32 + ".json")
+    broken_path.write_text("{broken-json", encoding="utf-8")
+
+    def disk_full(*_args):
+        raise OSError("simulated disk full")
+
+    with monkeypatch.context() as broken_storage:
+        broken_storage.setattr("annotation_web.service.os.replace", disk_full)
+        with pytest.raises(ServiceError) as failed:
+            service.save_analysis_slice(manifest_id, _slice_draft([item_id], name="Other"))
+        assert failed.value.status == 507
+
+    assert service.list_analysis_slices(manifest_id) == {"slices": [previous], "unreadableCount": 1}
+    assert broken_path.read_text(encoding="utf-8") == "{broken-json"
+    assert not list(directory.glob("*.tmp"))
+
+
 def test_lv_duplicate_handoff_pair_context_is_path_free_and_survives_restart(tmp_path: Path):
     app_data = tmp_path / "app-data"
     images = tmp_path / "lv_labeling_handoff" / "duplicate_batch" / "images"
@@ -841,7 +919,7 @@ def test_iwisc_task_listing_claim_and_local_manifest_round_trip(tmp_path: Path, 
 
 
 def test_loopback_server_requires_session_token_and_rejects_other_origins(service_and_dataset, tmp_path: Path):
-    service, _source, _created = service_and_dataset
+    service, _source, created = service_and_dataset
     static_dir = tmp_path / "dist"
     static_dir.mkdir()
     (static_dir / "index.html").write_text("<main>ANnoTation</main>", encoding="utf-8")
@@ -879,6 +957,37 @@ def test_loopback_server_requires_session_token_and_rejects_other_origins(servic
         manifests = json.loads(response.read())
         assert response.status == 200
         assert len(manifests["manifests"]) == 1
+
+        manifest_id = created["manifest_id"]
+        item_id = service.workspace(manifest_id)["items"][0]["item_id"]
+        slices_path = f"/api/manifests/{manifest_id}/analysis-slices"
+        headers = {"Origin": origin, "X-Annotation-Token": session["token"], "Content-Type": "application/json"}
+        connection.request("POST", slices_path, json.dumps(_slice_draft([item_id])), headers)
+        response = connection.getresponse()
+        record = json.loads(response.read())["slice"]
+        assert response.status == 201
+        assert record["itemIds"] == [item_id]
+
+        slice_path = f"{slices_path}/{record['id']}"
+        connection.request("DELETE", slice_path, headers={"Origin": origin})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 401
+
+        connection.request("GET", slices_path, headers=headers)
+        response = connection.getresponse()
+        assert json.loads(response.read()) == {"slices": [record], "unreadableCount": 0}
+
+        connection.request("OPTIONS", slice_path, headers={"Origin": origin})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 204
+        assert "DELETE" in response.getheader("Access-Control-Allow-Methods", "")
+        connection.request("DELETE", slice_path, headers=headers)
+        response = connection.getresponse()
+        assert response.read() == b""
+        assert response.status == 204
+        assert service.list_analysis_slices(manifest_id) == {"slices": [], "unreadableCount": 0}
 
         remote_query = urlencode({"service_url": "file:///not-a-service"})
         connection.request(

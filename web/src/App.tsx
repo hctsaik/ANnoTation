@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
+import { AnalysisSliceLibrary } from "./AnalysisSliceLibrary";
 import { DatasetAnalysis, describeAnalysisFilters } from "./DatasetAnalysis";
 import { ItemThumbnail } from "./ItemThumbnail";
 import { ModelPanel } from "./ModelPanel";
@@ -9,6 +10,7 @@ import { isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable } from ".
 import { filterItems } from "./annotationModel";
 import { downloadAnalysisCsv } from "./analysisCsv";
 import { analyzeDataset, EMPTY_ANALYSIS_FILTERS, type AnalysisFilters } from "./datasetAnalysisModel";
+import type { SavedAnalysisSlice } from "./savedAnalysisSlices";
 import type { ModelOverlay } from "./modelPreview";
 import type { Annotation, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, Manifest, RemoteDataset, Stage, Workspace } from "./types";
 
@@ -66,7 +68,8 @@ export default function App() {
   const [stage, setStage] = useState<Stage>("workspace");
   const [analysisVisited, setAnalysisVisited] = useState(false);
   const [analysisFilters, setAnalysisFilters] = useState<AnalysisFilters>(EMPTY_ANALYSIS_FILTERS);
-  const [analysisSlice, setAnalysisSlice] = useState<ReadonlySet<string> | null>(null);
+  const [analysisScope, setAnalysisScope] = useState<{ ids: ReadonlySet<string>; name?: string } | null>(null);
+  const [analysisSelectedId, setAnalysisSelectedId] = useState("");
   const analysisScrollTop = useRef(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -310,6 +313,7 @@ export default function App() {
   }, [stage, manifestId]);
 
   const allItems = workspace?.items ?? NO_ITEMS;
+  const analysisSlice = analysisScope?.ids ?? null;
   const analysis = useMemo(() => analysisVisited
     ? analyzeDataset(allItems, analysisFilters, analysisSlice ?? undefined)
     : null, [allItems, analysisFilters, analysisSlice, analysisVisited]);
@@ -495,6 +499,7 @@ export default function App() {
     setDetail(null);
     setImageUrl("");
     setSelectedId(itemId);
+    setAnalysisSelectedId(itemId);
     if (queueIndex >= 0) setPage(Math.floor(queueIndex / pageSize));
   }
 
@@ -514,7 +519,8 @@ export default function App() {
     setDetail(null);
     setImageUrl("");
     setAnalysisFilters(EMPTY_ANALYSIS_FILTERS);
-    setAnalysisSlice(null);
+    setAnalysisScope(null);
+    setAnalysisSelectedId("");
     analysisScrollTop.current = 0;
     clearFilters();
   }
@@ -878,7 +884,7 @@ export default function App() {
     analysisScrollTop.current = document.scrollingElement?.scrollTop ?? 0;
   }
 
-  function openAnalysisSlice(next: "workspace" | "review", itemId = selectedId) {
+  function openAnalysisSlice(next: "workspace" | "review", itemId = analysisSelectedId || selectedId) {
     if (!analysis) return;
     const items = analysis.samples.map((sample) => sample.item);
     const position = items.findIndex((item) => item.item_id === itemId);
@@ -886,7 +892,8 @@ export default function App() {
     void afterSavingAnnotation(() => {
       rememberAnalysisScroll();
       clearFilters();
-      setAnalysisSlice(new Set(items.map((item) => item.item_id)));
+      if (!analysisScope) setAnalysisScope({ ids: new Set(items.map((item) => item.item_id)) });
+      setAnalysisSelectedId(target);
       if (target !== selectedId) selectItem(target, position);
       else setPage(Math.floor(Math.max(0, position) / pageSize));
       setStage(next);
@@ -895,7 +902,7 @@ export default function App() {
 
   function releaseAnalysisSlice() {
     void afterSavingAnnotation(() => {
-      setAnalysisSlice(null);
+      setAnalysisScope(null);
       if (stage === "workspace" || stage === "review") {
         clearFilters();
         const position = allItems.findIndex((item) => item.item_id === selectedId);
@@ -909,10 +916,28 @@ export default function App() {
     const items = analysis?.samples.map((sample) => sample.item) ?? [];
     if (busy || items.length === 0) return;
     try {
-      downloadAnalysisCsv(items, currentManifest?.name);
+      downloadAnalysisCsv(items, analysisScope?.name ?? currentManifest?.name);
     } catch (reason) {
       setError(`無法匯出分析 CSV：${shortError(reason)}`);
     }
+  }
+
+  function captureAnalysisSlice() {
+    const itemIds = analysis?.samples.map(({ item }) => item.item_id) ?? [];
+    const preferredId = analysisSelectedId || selectedId;
+    return { filters: analysisFilters, itemIds, selectedId: itemIds.includes(preferredId) ? preferredId : itemIds[0] ?? null };
+  }
+
+  function restoreAnalysisSlice(slice: SavedAnalysisSlice) {
+    const itemIds = new Set(slice.itemIds);
+    const available = allItems.filter((item) => itemIds.has(item.item_id));
+    const preferred = available.find((item) => item.item_id === slice.selectedId);
+    setAnalysisFilters(slice.filters);
+    setAnalysisScope({ ids: itemIds, name: slice.name });
+    setAnalysisSelectedId(preferred?.item_id ?? available[0]?.item_id ?? "");
+    const missing = slice.itemIds.length - available.length;
+    setError("");
+    setNotice(`已載入「${slice.name}」 · ${available.length.toLocaleString()} 張${missing ? ` · ${missing.toLocaleString()} 張已不在目前資料集` : ""}`);
   }
 
   function markReviewConfirmed(checked: boolean) {
@@ -953,12 +978,15 @@ export default function App() {
         {busy && <div className="busy-line" aria-label="處理中"><span /></div>}
 
         {analysis && <div hidden={stage !== "analysis"}>
-          <DatasetAnalysis key={manifestId} manifestId={manifestId} result={analysis}
-            filters={analysisFilters} selectedId={selectedId} busy={busy} thumbnailRevision={thumbnailRevision}
+          <DatasetAnalysis key={manifestId} manifestId={manifestId} result={analysis} active={stage === "analysis"}
+            filters={analysisFilters} selectedId={analysisSelectedId || selectedId} busy={busy} thumbnailRevision={thumbnailRevision}
             pinned={Boolean(analysisSlice)} onReleaseSlice={releaseAnalysisSlice}
-            onFiltersChange={(filters) => { setAnalysisFilters(filters); setAnalysisSlice(null); }}
+            onFiltersChange={(filters) => { setAnalysisFilters(filters); setAnalysisScope(null); }}
+            onSelectPreview={setAnalysisSelectedId}
             onInspect={(itemId) => openAnalysisSlice("workspace", itemId)}
             onReview={(itemId) => openAnalysisSlice("review", itemId)}
+            savedSlices={manifestId && <AnalysisSliceLibrary manifestId={manifestId} count={analysis.samples.length}
+              busy={busy} capture={captureAnalysisSlice} onLoad={restoreAnalysisSlice} />}
             onExport={exportAnalysisSlice} onOpenData={() => changeStage("data")} />
         </div>}
 
@@ -1054,7 +1082,7 @@ export default function App() {
           </div></div>
           {analysisSlice && <div className="analysis-scope" aria-label="目前分析切片">
             <div className="analysis-scope-info">
-              <strong>分析切片 · {scopedItems.length.toLocaleString()} 張</strong>
+              <strong title={analysisScope?.name}>{analysisScope?.name ?? "分析切片"} · {scopedItems.length.toLocaleString()} 張</strong>
               {scopeChips.map(({ key, label, value }) => <span className="analysis-scope-chip" key={key} title={`${label} · ${value}`}>{label} · {value}</span>)}
             </div>
             <div className="analysis-scope-actions">
