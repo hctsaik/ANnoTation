@@ -108,12 +108,13 @@ describe("ANnoTation workflow shell", () => {
     mocks.loadImageUrl.mockResolvedValue("blob:local-test");
   });
 
-  it("restores a dataset and exposes the four product stages", async () => {
+  it("restores a dataset and exposes the five workflow views", async () => {
     render(<App />);
     expect(await screen.findByRole("heading", { name: "標注工作台" })).toBeInTheDocument();
-    expect(screen.getAllByText("Inspection set").length).toBeGreaterThan(0);
+    expect(screen.getByRole("combobox", { name: "目前資料集" })).toHaveDisplayValue("Inspection set · 2 張");
     const stages = within(screen.getByRole("navigation", { name: "工作流程" }));
     expect(stages.getByRole("button", { name: /資料集/ })).toBeInTheDocument();
+    expect(stages.getByRole("button", { name: "分析" })).toBeInTheDocument();
     expect(stages.getByRole("button", { name: /審核/ })).toBeInTheDocument();
     expect(stages.getByRole("button", { name: /匯出/ })).toBeInTheDocument();
   });
@@ -225,6 +226,7 @@ describe("ANnoTation workflow shell", () => {
     render(<App />);
     await screen.findByRole("heading", { name: "標注工作台" });
     await screen.findByRole("button", { name: /panel-a\.png/ });
+    fireEvent.click(screen.getByText("標注設定", { selector: "summary" }));
     fireEvent.change(screen.getByLabelText("外部標注工具"), { target: { value: "labelme" } });
     fireEvent.change(screen.getByLabelText("工具執行檔（選填）"), {
       target: { value: "D:\\Tools\\labelme.exe" },

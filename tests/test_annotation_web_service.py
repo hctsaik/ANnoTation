@@ -600,6 +600,25 @@ def test_remote_dataset_list_download_and_ingest_round_trip(tmp_path: Path, monk
         detail = service.item_detail(created["manifest_id"], items[0]["item_id"])
         assert detail["item"]["name"] == "remote-panel.png"
         assert detail["annotation"]["shapes"] == []
+
+        download_root = Path(items[0]["file_path"]).parent
+        nested = download_root / "line-2" / "night"
+        nested.mkdir(parents=True)
+        (nested / "remote-panel.png").write_bytes(image.getvalue())
+        reopened = service.create_dataset(
+            {
+                "mode": "remote",
+                "service_url": service_url,
+                "dataset_id": "remote-1",
+                "dataset_name": "Remote inspection",
+            }
+        )
+        workspace = service.workspace(reopened["manifest_id"])
+        assert {(item["name"], item.get("relative_folder")) for item in workspace["items"]} == {
+            ("remote-panel.png", None),
+            ("remote-panel.png", "line-2/night"),
+        }
+        assert str(download_root) not in json.dumps(workspace)
     finally:
         server.shutdown()
         server.server_close()

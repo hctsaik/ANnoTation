@@ -1,20 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
+import { DatasetAnalysis, describeAnalysisFilters } from "./DatasetAnalysis";
 import { ItemThumbnail } from "./ItemThumbnail";
 import { ModelPanel } from "./ModelPanel";
 import { ReviewProgress, type ReviewFilter } from "./ReviewProgress";
 import { api, loadImageUrl } from "./api";
 import { isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable } from "./host";
 import { filterItems } from "./annotationModel";
+import { downloadAnalysisCsv } from "./analysisCsv";
+import { analyzeDataset, EMPTY_ANALYSIS_FILTERS, type AnalysisFilters } from "./datasetAnalysisModel";
 import type { ModelOverlay } from "./modelPreview";
 import type { Annotation, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, Manifest, RemoteDataset, Stage, Workspace } from "./types";
 
-const STAGES: Array<{ id: Stage; label: string; icon: string }> = [
-  { id: "data", label: "資料集", icon: "▦" },
-  { id: "workspace", label: "標注工作台", icon: "⌖" },
-  { id: "review", label: "審核", icon: "✓" },
-  { id: "export", label: "匯出", icon: "↗" },
+const STAGES: Array<{ id: Stage; label: string }> = [
+  { id: "data", label: "資料集" },
+  { id: "analysis", label: "分析" },
+  { id: "workspace", label: "標注工作台" },
+  { id: "review", label: "審核" },
+  { id: "export", label: "匯出" },
 ];
+const NO_ITEMS: Item[] = [];
 
 const FORMATS = [
   ["coco_json", "COCO JSON", "物件偵測"],
@@ -59,6 +64,10 @@ export default function App() {
   const [manifestId, setManifestId] = useState("");
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [stage, setStage] = useState<Stage>("workspace");
+  const [analysisVisited, setAnalysisVisited] = useState(false);
+  const [analysisFilters, setAnalysisFilters] = useState<AnalysisFilters>(EMPTY_ANALYSIS_FILTERS);
+  const [analysisSlice, setAnalysisSlice] = useState<ReadonlySet<string> | null>(null);
+  const analysisScrollTop = useRef(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -296,10 +305,22 @@ export default function App() {
     api.labels(manifestId).then(setLabelAnalysis).catch((reason: unknown) => setError(shortError(reason)));
   }, [manifestId, panel, stage]);
 
-  const allItems = workspace?.items ?? [];
+  useLayoutEffect(() => {
+    document.scrollingElement?.scrollTo?.(0, stage === "analysis" ? analysisScrollTop.current : 0);
+  }, [stage, manifestId]);
+
+  const allItems = workspace?.items ?? NO_ITEMS;
+  const analysis = useMemo(() => analysisVisited
+    ? analyzeDataset(allItems, analysisFilters, analysisSlice ?? undefined)
+    : null, [allItems, analysisFilters, analysisSlice, analysisVisited]);
+  const scopeChips = describeAnalysisFilters(analysisFilters);
+  const scopedItems = useMemo(
+    () => analysisSlice ? allItems.filter((item) => analysisSlice.has(item.item_id)) : allItems,
+    [allItems, analysisSlice],
+  );
   const filteredItems = useMemo(
-    () => filterItems(allItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter),
-    [allItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter],
+    () => filterItems(scopedItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter),
+    [scopedItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter],
   );
   const pageSize = 20;
   const pageCount = Math.max(1, Math.ceil(filteredItems.length / pageSize));
@@ -316,23 +337,24 @@ export default function App() {
   const currentManifest = manifests.find((item) => item.manifest_id === manifestId);
   const linkedIwiscTask = workspace?.iwisc_task ?? null;
   const linkedTaskCompleted = linkedIwiscTask?.ant_active === 2;
-  const currentItem = allItems.find((item) => item.item_id === selectedId) ?? null;
+  const currentItem = scopedItems.find((item) => item.item_id === selectedId) ?? null;
   const selectedDetailReady = detail?.item.item_id === selectedId;
   const imageCount = workspace?.total ?? currentManifest?.item_count ?? 0;
   const approvedCount = allItems.filter((item) => item.review_status === "approved").length;
-  const rejectedCount = allItems.filter((item) => item.review_status === "rejected").length;
-  const pendingReviewCount = Math.max(0, allItems.length - approvedCount - rejectedCount);
+  const approvedInScope = analysisSlice ? scopedItems.filter((item) => item.review_status === "approved").length : approvedCount;
+  const rejectedInScope = scopedItems.filter((item) => item.review_status === "rejected").length;
+  const pendingInScope = scopedItems.length - approvedInScope - rejectedInScope;
   const reviewReady = selectedDetailReady && Boolean(imageUrl) && !linkedTaskCompleted && !dirty;
   const reviewDraftKey = `${manifestId}:${selectedId}`;
   const selectedQueueIndex = filteredItems.findIndex((item) => item.item_id === selectedId);
-  const selectedItemIndex = allItems.findIndex((item) => item.item_id === selectedId);
+  const selectedItemIndex = scopedItems.findIndex((item) => item.item_id === selectedId);
   const queueIds = new Set(filteredItems.map((item) => item.item_id));
   const previousItem = selectedQueueIndex >= 0
     ? filteredItems[selectedQueueIndex - 1]
-    : allItems.slice(0, Math.max(0, selectedItemIndex)).reverse().find((item) => queueIds.has(item.item_id));
+    : scopedItems.slice(0, Math.max(0, selectedItemIndex)).reverse().find((item) => queueIds.has(item.item_id));
   const nextItem = selectedQueueIndex >= 0
     ? filteredItems[selectedQueueIndex + 1]
-    : allItems.slice(selectedItemIndex + 1).find((item) => queueIds.has(item.item_id));
+    : scopedItems.slice(selectedItemIndex + 1).find((item) => queueIds.has(item.item_id));
   const duplicateHandoff = workspace?.handoff_context?.kind === "duplicate_pair_review"
     ? workspace.handoff_context
     : null;
@@ -477,7 +499,7 @@ export default function App() {
   }
 
   function chooseItem(itemId: string) {
-    if (!itemId || itemId === selectedId) return;
+    if (!itemId || itemId === selectedId || (analysisSlice && !analysisSlice.has(itemId))) return;
     void afterSavingAnnotation(() => {
       selectItem(itemId, filteredItems.findIndex((item) => item.item_id === itemId));
     }, "切換圖片前無法保存");
@@ -491,6 +513,9 @@ export default function App() {
     setWorkspace(null);
     setDetail(null);
     setImageUrl("");
+    setAnalysisFilters(EMPTY_ANALYSIS_FILTERS);
+    setAnalysisSlice(null);
+    analysisScrollTop.current = 0;
     clearFilters();
   }
 
@@ -662,7 +687,7 @@ export default function App() {
 
   function selectReviewScope(filter: ReviewFilter) {
     const nextFilter = filter === statusFilter ? "all" : filter;
-    const queue = filterItems(allItems, search, nextFilter, classificationFilter, confidenceFilter, labelFilter);
+    const queue = filterItems(scopedItems, search, nextFilter, classificationFilter, confidenceFilter, labelFilter);
     const position = queue.findIndex((item) => item.item_id === selectedId);
     void afterSavingAnnotation(() => {
       setStatusFilter(nextFilter);
@@ -702,11 +727,11 @@ export default function App() {
       const message = negative ? "已確認為負樣本" : status === "approved" ? "已核准這張圖片" : status === "rejected" ? "已退回這張圖片" : "已重設為待審";
       if (status !== "pending") setLastReview({ manifestId, itemId: selectedId, name: imageDisplayName(currentItem) });
       if (reviewAutoAdvance && status !== "pending") {
-        const queue = filterItems(allItems.map(applyReview), search, statusFilter, classificationFilter, confidenceFilter, labelFilter);
+        const queue = filterItems(scopedItems.map(applyReview), search, statusFilter, classificationFilter, confidenceFilter, labelFilter);
         const pendingOnly = statusFilter === "all" || statusFilter === "review-pending";
         const candidates = queue.filter((item) => item.item_id !== selectedId &&
           (!pendingOnly || !item.review_status || item.review_status === "pending"));
-        const laterIds = new Set(allItems.slice(selectedItemIndex + 1).map((item) => item.item_id));
+        const laterIds = new Set(scopedItems.slice(selectedItemIndex + 1).map((item) => item.item_id));
         const target = candidates.find((item) => laterIds.has(item.item_id)) ?? (pendingOnly ? candidates[0] : undefined);
         if (target) {
           selectItem(target.item_id, queue.findIndex((item) => item.item_id === target.item_id));
@@ -833,11 +858,61 @@ export default function App() {
 
   function changeStage(next: Stage, nextPanel?: "source" | "labels") {
     if (next === stage && !nextPanel) return;
+    if (stage === "analysis" && (analysisSlice || scopeChips.length) && (next === "workspace" || next === "review")) {
+      openAnalysisSlice(next);
+      return;
+    }
     void afterSavingAnnotation(() => {
+      if (stage === "analysis") rememberAnalysisScroll();
+      if (next === "analysis") setAnalysisVisited(true);
       setStage(next);
       if (nextPanel) setPanel(nextPanel);
       clearFilters();
+      if (analysisSlice && (next === "workspace" || next === "review") && selectedItemIndex >= 0) {
+        setPage(Math.floor(selectedItemIndex / pageSize));
+      }
     }, "切換工作階段前無法保存");
+  }
+
+  function rememberAnalysisScroll() {
+    analysisScrollTop.current = document.scrollingElement?.scrollTop ?? 0;
+  }
+
+  function openAnalysisSlice(next: "workspace" | "review", itemId = selectedId) {
+    if (!analysis) return;
+    const items = analysis.samples.map((sample) => sample.item);
+    const position = items.findIndex((item) => item.item_id === itemId);
+    const target = items[Math.max(0, position)]?.item_id ?? "";
+    void afterSavingAnnotation(() => {
+      rememberAnalysisScroll();
+      clearFilters();
+      setAnalysisSlice(new Set(items.map((item) => item.item_id)));
+      if (target !== selectedId) selectItem(target, position);
+      else setPage(Math.floor(Math.max(0, position) / pageSize));
+      setStage(next);
+    }, "切換工作階段前無法保存");
+  }
+
+  function releaseAnalysisSlice() {
+    void afterSavingAnnotation(() => {
+      setAnalysisSlice(null);
+      if (stage === "workspace" || stage === "review") {
+        clearFilters();
+        const position = allItems.findIndex((item) => item.item_id === selectedId);
+        if (position < 0 && allItems[0]) selectItem(allItems[0].item_id, 0);
+        else setPage(Math.floor(Math.max(0, position) / pageSize));
+      }
+    }, "離開分析切片前無法保存");
+  }
+
+  function exportAnalysisSlice() {
+    const items = analysis?.samples.map((sample) => sample.item) ?? [];
+    if (busy || items.length === 0) return;
+    try {
+      downloadAnalysisCsv(items, currentManifest?.name);
+    } catch (reason) {
+      setError(`無法匯出分析 CSV：${shortError(reason)}`);
+    }
   }
 
   function markReviewConfirmed(checked: boolean) {
@@ -862,21 +937,30 @@ export default function App() {
     }}>
       <header className="topbar">
         <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">A</div><strong>ANnoTation</strong></div>
-        <div className="topbar-center">
-          {currentManifest ? <><span className="status-dot" /><span className="top-dataset">{currentManifest.name}</span><span className="top-count">{imageCount.toLocaleString()} 張圖片</span></> : <span className="muted">尚未選擇資料集</span>}
+        <nav className="stage-nav" aria-label="工作流程">
+          {STAGES.map((item) => <button key={item.id} type="button" className={`stage-tab ${stage === item.id ? "active" : ""}`} aria-current={stage === item.id ? "page" : undefined} disabled={busy} onClick={() => changeStage(item.id)}>{item.label}</button>)}
+        </nav>
+        <div className="topbar-right">
+          {manifests.length > 0 && <select className="dataset-switcher" aria-label="目前資料集" value={manifestId} disabled={busy} onChange={(event) => chooseManifest(event.target.value)}>
+            {manifests.map((item) => <option key={item.manifest_id} value={item.manifest_id}>{item.name} · {item.item_count.toLocaleString()} 張</option>)}
+          </select>}
+          <span className="local-badge"><i aria-hidden="true" />本機工作區</span>
         </div>
-        <div className="topbar-right"><span className="local-badge"><i aria-hidden="true" />本機工作區</span></div>
       </header>
-
-      <nav className="stage-nav" aria-label="工作流程">
-        {STAGES.map((item) => <button key={item.id} type="button" className={`stage-tab ${stage === item.id ? "active" : ""}`} aria-current={stage === item.id ? "step" : undefined} disabled={busy} onClick={() => changeStage(item.id)}>
-          <span className="stage-icon" aria-hidden="true">{item.icon}</span><span>{item.label}</span>
-        </button>)}
-      </nav>
 
       <main className="main-content">
         {(error || notice) && <div className={`notice ${error ? "error" : "success"}`} role={error ? "alert" : "status"}><span>{error || notice}</span><button onClick={() => { setError(""); setNotice(""); }} aria-label="關閉訊息" type="button">×</button></div>}
         {busy && <div className="busy-line" aria-label="處理中"><span /></div>}
+
+        {analysis && <div hidden={stage !== "analysis"}>
+          <DatasetAnalysis key={manifestId} manifestId={manifestId} result={analysis}
+            filters={analysisFilters} selectedId={selectedId} busy={busy} thumbnailRevision={thumbnailRevision}
+            pinned={Boolean(analysisSlice)} onReleaseSlice={releaseAnalysisSlice}
+            onFiltersChange={(filters) => { setAnalysisFilters(filters); setAnalysisSlice(null); }}
+            onInspect={(itemId) => openAnalysisSlice("workspace", itemId)}
+            onReview={(itemId) => openAnalysisSlice("review", itemId)}
+            onExport={exportAnalysisSlice} onOpenData={() => changeStage("data")} />
+        </div>}
 
         {stage === "data" && <section className="page-section">
           <div className="page-heading"><div><h1>資料集與標籤</h1><p className="page-description">建立本機影像資料集，設定標注類別。</p></div></div>
@@ -957,21 +1041,35 @@ export default function App() {
         </section>}
 
         {(stage === "workspace" || stage === "review") && <section className="workbench-page">
-          <div className="workbench-heading"><div><h1>{stage === "workspace" ? "標注工作台" : "審核佇列"}</h1><p className="page-description">{currentManifest?.name ?? "選擇一個資料集以開始"}</p></div><div className="workbench-actions">
-            <select aria-label="目前資料集" value={manifestId} disabled={busy} onChange={(event) => chooseManifest(event.target.value)}>{manifests.map((item) => <option key={item.manifest_id} value={item.manifest_id}>{item.name} · {item.item_count} 張</option>)}</select>
+          <div className="workbench-heading"><div><h1>{stage === "workspace" ? "標注工作台" : "審核佇列"}</h1>
+            {stage === "workspace" && manifestId && !analysisSlice && <div className="workbench-totals" aria-label="資料集進度">
+              <span><strong>{(workspace?.annotated ?? 0).toLocaleString()}</strong> / {imageCount.toLocaleString()} 張已標注</span>
+              <span><strong>{allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong> 張已分類</span>
+            </div>}
+          </div><div className="workbench-actions">
             <button className="quiet-button" onClick={() => {
               void refreshWorkspace().then(() => setThumbnailRevision((current) => current + 1));
             }} disabled={!manifestId || busy || dirty} type="button">↻ 重新掃描</button>
             {stage === "workspace" && manifestId && <button className="quiet-button canvas-focus-toggle" aria-pressed={canvasFocus} aria-controls="annotation-workbench" onClick={() => setCanvasFocus((value) => !value)} disabled={busy} type="button">{canvasFocus ? "還原工作台" : "專注畫布"}</button>}
           </div></div>
+          {analysisSlice && <div className="analysis-scope" aria-label="目前分析切片">
+            <div className="analysis-scope-info">
+              <strong>分析切片 · {scopedItems.length.toLocaleString()} 張</strong>
+              {scopeChips.map(({ key, label, value }) => <span className="analysis-scope-chip" key={key} title={`${label} · ${value}`}>{label} · {value}</span>)}
+            </div>
+            <div className="analysis-scope-actions">
+              <button className="text-action" type="button" onClick={() => changeStage("analysis")} disabled={busy}>回到分析</button>
+              <button className="quiet-button" type="button" onClick={releaseAnalysisSlice} disabled={busy}>顯示全部影像</button>
+            </div>
+          </div>}
           {duplicateHandoff && <section className="card handoff-review-context" data-testid="handoff-review-context" aria-label="重複影像成對覆核資訊">
             <div className="handoff-review-heading"><div><p className="eyebrow">LV DUPLICATE REVIEW</p><h2>重複影像成對覆核</h2><p>這批有 {duplicateHandoff.pairs.length} 對候選，距離來自 {duplicateHandoff.method === "phash" ? "dHash" : "embedding"}{duplicateHandoff.cross_split_only ? "，只包含跨 split 配對" : ""}。</p></div><strong>人工判斷 · 不會自動刪除影像</strong></div>
             {duplicateHandoff.instructions && <p className="handoff-review-instructions">{duplicateHandoff.instructions}</p>}
             <p className="handoff-review-instructions" data-testid="handoff-review-classification-guidance">請為每張圖片選擇整張圖片分類（例如 keep／drop）；分類會保存到 LV 可讀回的結果檔。這只記錄人工決定，不會刪除來源影像。</p>
             <div className="handoff-review-pairs">{duplicateHandoff.pairs.map((pair, index) => <article className="handoff-review-pair" data-testid="handoff-review-pair" key={`${pair.left_item_id}-${pair.right_item_id}-${index}`}>
-              <button type="button" onClick={() => void chooseItem(pair.left_item_id)} disabled={busy} data-testid="handoff-pair-left"><strong>{pair.left_filename}</strong><small>{pair.left_split || "未指定 split"}</small></button>
+              <button type="button" onClick={() => void chooseItem(pair.left_item_id)} disabled={busy || (analysisSlice !== null && !analysisSlice.has(pair.left_item_id))} data-testid="handoff-pair-left"><strong>{pair.left_filename}</strong><small>{pair.left_split || "未指定 split"}</small></button>
               <span className="handoff-review-distance">{duplicateHandoff.method === "phash" ? `Hamming ${Math.round(pair.distance)}` : `cosine ${pair.distance.toFixed(4)}`}</span>
-              <button type="button" onClick={() => void chooseItem(pair.right_item_id)} disabled={busy} data-testid="handoff-pair-right"><strong>{pair.right_filename}</strong><small>{pair.right_split || "未指定 split"}</small></button>
+              <button type="button" onClick={() => void chooseItem(pair.right_item_id)} disabled={busy || (analysisSlice !== null && !analysisSlice.has(pair.right_item_id))} data-testid="handoff-pair-right"><strong>{pair.right_filename}</strong><small>{pair.right_split || "未指定 split"}</small></button>
             </article>)}</div>
           </section>}
           {linkedIwiscTask && <section className={`linked-iwisc-task ${linkedTaskCompleted ? "completed" : ""}`} aria-label="iWISC 任務狀態">
@@ -982,11 +1080,11 @@ export default function App() {
             </form>}
           </section>}
           {!manifestId ? <div className="empty-state"><span>▦</span><h2>先建立或選擇資料集</h2><p>到「資料集」加入本機影像資料夾。</p><button className="primary-button" onClick={() => changeStage("data")} type="button">前往資料集 <span>→</span></button></div> : <>
-            {stage === "review" ? <ReviewProgress total={imageCount} pending={pendingReviewCount} approved={approvedCount} rejected={rejectedCount} filter={statusFilter} busy={busy} onFilter={selectReviewScope} /> : <div className="stats-strip"><div><span className="metric-icon blue">▧</span><div><small>總圖片</small><strong>{imageCount.toLocaleString()}</strong></div></div><div><span className="metric-icon mint">✓</span><div><small>已標注</small><strong>{(imageCount - (workspace?.pending ?? imageCount)).toLocaleString()}</strong></div></div><div><span className="metric-icon amber">◷</span><div><small>待標注</small><strong>{(workspace?.pending ?? imageCount).toLocaleString()}</strong></div></div><div><span className="metric-icon violet">◇</span><div><small>已分類</small><strong>{allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong></div></div><div className="completion-card"><span>完成進度</span><strong>{imageCount ? Math.round(((imageCount - (workspace?.pending ?? imageCount)) / imageCount) * 100) : 0}%</strong><div className="progress-track"><i style={{ width: `${imageCount ? ((imageCount - (workspace?.pending ?? imageCount)) / imageCount) * 100 : 0}%` }} /></div></div></div>}
+            {stage === "review" && <ReviewProgress total={analysisSlice ? scopedItems.length : imageCount} pending={pendingInScope} approved={approvedInScope} rejected={rejectedInScope} filter={statusFilter} busy={busy} onFilter={selectReviewScope} />}
 
             <div id="annotation-workbench" className={`workbench-grid${stage === "review" ? " review-workbench" : canvasFocus ? " canvas-focus" : ""}`}>
               <aside className="item-sidebar card" ref={itemSidebar}>
-                <div className="item-sidebar-header"><div><h2>{stage === "review" ? "審核清單" : "影像清單"}</h2><span aria-live="polite">{filteredItems.length} 張符合條件</span></div><button className="icon-button" onClick={() => { setSearch(""); setPage(0); }} aria-label="清除搜尋" type="button">×</button></div>
+                <div className="item-sidebar-header"><div><h2>{stage === "review" ? "審核清單" : "影像清單"}</h2><span aria-live="polite">{filteredItems.length} 張符合條件</span></div>{search && <button className="icon-button" onClick={() => { setSearch(""); setPage(0); }} aria-label="清除搜尋" type="button">×</button>}</div>
                 <label className="search-box"><span aria-hidden="true">⌕</span><input ref={searchInput} value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} placeholder="搜尋檔名或資料夾…" aria-label="搜尋影像名稱或資料夾" aria-keyshortcuts="Control+K Meta+K" /><kbd aria-hidden="true">Ctrl/⌘ K</kbd></label>
                 <div className="filter-row"><select aria-label="影像篩選" value={statusFilter} onChange={(event) => changeStatusFilter(event.target.value)}>
                   <option value="all">全部狀態</option>
@@ -1012,7 +1110,7 @@ export default function App() {
                     <span aria-live="polite">{selectedQueueIndex < 0 ? "目前圖片不在篩選結果中" : `${selectedQueueIndex + 1} / ${filteredItems.length}`}</span>
                     <button className="quiet-button" disabled={busy || !nextItem} onClick={() => chooseItem(nextItem?.item_id ?? "")} type="button">下一張 →</button>
                   </div>
-                </> : <div className="empty-canvas"><span>▧</span><p>{allItems.length ? "選擇一張影像以開始" : "這個資料集目前沒有可用圖片"}</p></div>}
+                </> : <div className="empty-canvas"><span aria-hidden="true">▧</span><p>{scopedItems.length ? "選擇一張影像以開始" : analysisSlice ? "切片中沒有可用影像" : "這個資料集目前沒有可用圖片"}</p></div>}
               </section>
 
               <aside className="inspector-column">
@@ -1022,7 +1120,13 @@ export default function App() {
                     <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 6).map((label) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}</button>)}</div>
                   </section>
                   <ModelPanel key={manifestId} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} labels={workspace?.labels ?? []} busy={busy} dirty={dirty} readOnly={linkedTaskCompleted} setBusy={setBusy} onApplied={async () => { markReviewConfirmed(false); await refreshWorkspace(); }} onSelectItem={(itemId) => void chooseItem(itemId)} onOverlayChange={setModelOverlay} />
-                  <section className="card inspector-card settings-mini"><div className="inspector-title"><span className="inspector-icon mint">⚙</span><div><h2>標注設定</h2><p>{workspace?.labels.length ?? 0} 個框選類別</p></div></div><label className="field-label">外部標注工具<select value={tool} onChange={(event) => setTool(event.target.value)}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label><label className="field-label">工具執行檔（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="工具未加入 PATH 時指定" /></label>{desktopHost && <button className="secondary-button" type="button" onClick={() => void choosePath("tool")}>選擇工具執行檔…</button>}<button className="text-action" onClick={() => changeStage("data", "labels")} disabled={busy} type="button">管理標籤與分類 →</button></section>
+                  <details className="card inspector-card settings-mini">
+                    <summary>標注設定</summary>
+                    <label className="field-label">外部標注工具<select value={tool} onChange={(event) => setTool(event.target.value)}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label>
+                    <label className="field-label">工具執行檔（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="工具未加入 PATH 時指定" /></label>
+                    {desktopHost && <button className="secondary-button" type="button" onClick={() => void choosePath("tool")}>選擇工具執行檔…</button>}
+                    <button className="text-action" onClick={() => changeStage("data", "labels")} disabled={busy} type="button">管理標籤與分類 →</button>
+                  </details>
                 </> : <section className="card inspector-card review-card"><div className="inspector-title"><span className="inspector-icon amber">✓</span><div><h2>審核決策</h2><p>檢視框選與分類後記錄結果</p></div></div>
                     <div className="review-panel-options">
                       <label className="checkbox-row"><input type="checkbox" checked={reviewAutoAdvance} onChange={(event) => changeReviewAdvance(event.target.checked)} disabled={busy || linkedTaskCompleted} /><span>保存後自動開啟下一張</span></label>
@@ -1037,7 +1141,7 @@ export default function App() {
                       <button className="approve-button" onClick={() => void updateReview("approved")} disabled={!reviewReady || busy} aria-keyshortcuts="Shift+A" type="button"><span aria-hidden="true">✓ </span>核准標注</button>
                     </div>
                     {selectedDetailReady && currentItem?.review_status && currentItem.review_status !== "pending" && <button className="text-action" onClick={() => void updateReview("pending")} disabled={!reviewReady || busy} type="button">重設為待審</button>}
-                    {lastReview?.manifestId === manifestId && lastReview.itemId !== selectedId && <div className="review-return"><button className="text-action" type="button" disabled={busy} onClick={() => chooseItem(lastReview.itemId)}>回到上次審核</button><span>{lastReview.name}</span></div>}
+                    {lastReview?.manifestId === manifestId && lastReview.itemId !== selectedId && (!analysisSlice || analysisSlice.has(lastReview.itemId)) && <div className="review-return"><button className="text-action" type="button" disabled={busy} onClick={() => chooseItem(lastReview.itemId)}>回到上次審核</button><span>{lastReview.name}</span></div>}
                     {currentItem?.reviewer && <p className="review-attribution">審核者 {currentItem.reviewer}{currentItem.reviewed_at ? ` · ${new Date(currentItem.reviewed_at).toLocaleString("zh-TW")}` : ""}</p>}
                     {selectedDetailReady && detail?.annotation.shapes.length === 0 && <div className="negative-review">
                       {currentItem?.review_negative ? <strong>已審核為負樣本</strong> : <button className="secondary-button" onClick={() => void updateReview("approved", true)} disabled={!reviewReady || busy} type="button">確認為負樣本</button>}
@@ -1098,7 +1202,6 @@ export default function App() {
         </section>}
       </main>
 
-      <footer className="app-footer"><span>ANnoTation Local Workspace</span><span><i />本機執行 · 資料儲存在此裝置</span><button className="text-action" onClick={() => changeStage("data")} disabled={busy} type="button">工作區設定</button></footer>
     </div>
   );
 }

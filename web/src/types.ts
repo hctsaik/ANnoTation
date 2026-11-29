@@ -1,4 +1,4 @@
-export type Stage = "data" | "workspace" | "review" | "export";
+export type Stage = "data" | "analysis" | "workspace" | "review" | "export";
 
 export type Manifest = {
   manifest_id: string;

@@ -401,6 +401,7 @@ test("imports a local YOLO model through React into app data without exposing it
 
   const modelBytes = Buffer.from("small local YOLO model fixture");
   const modelHash = createHash("sha256").update(modelBytes).digest("hex");
+  await expect(page.getByRole("button", { name: "匯入本機模型檔…" })).toBeEnabled();
   await page.getByLabel("匯入本機 YOLO 模型").setInputFiles({
     name: "inspection-yolo.pt",
     mimeType: "application/octet-stream",
@@ -433,13 +434,13 @@ test("recovers from empty imports and supports keyboard editing at desktop and n
   const create = page.getByRole("button", { name: /建立資料集並開始標注/ });
   await create.click();
   await expect(page.getByRole("alert")).toContainText("資料夾沒有支援的影像");
-  await expect(selectedStage).toHaveAttribute("aria-current", "step");
+  await expect(selectedStage).toHaveAttribute("aria-current", "page");
   await expect(page.getByText("0 個資料集")).toBeVisible();
   await expect(sourcePath).toHaveValue(sourceDir);
   await writeFile(join(sourceDir, "inspection.png"), PNG_FIXTURE);
   await create.click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
-  await expect(navigation.getByRole("button", { name: "標注工作台" })).toHaveAttribute("aria-current", "step");
+  await expect(navigation.getByRole("button", { name: "標注工作台" })).toHaveAttribute("aria-current", "page");
   const canvas = page.getByLabel("圖片與標注框");
   const centered = page.getByRole("button", { name: "新增置中框" });
   const initialCanvasWidth = (await page.locator(".canvas-frame").boundingBox())!.width;
@@ -842,6 +843,7 @@ test("renders every supported local image format and honors recursive scanning",
   serviceProcess = await startLocalService();
   await page.goto(`http://127.0.0.1:${servicePort}`);
   const workflow = page.getByRole("navigation", { name: "工作流程" });
+  const currentDataset = page.getByRole("combobox", { name: "目前資料集" }).locator("option:checked");
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
   await page.getByLabel("資料集名稱").fill("Recursive image format matrix");
@@ -849,7 +851,7 @@ test("renders every supported local image format and honors recursive scanning",
   await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
 
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
-  await expect(page.locator(".top-count")).toContainText("9 張圖片");
+  await expect(currentDataset).toHaveText("Recursive image format matrix · 9 張");
   for (const name of fileNames.slice(0, 9)) {
     const displayName = name.split(/[\\/]/).pop() ?? name;
     const button = page.getByRole("button", { name: new RegExp(displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
@@ -871,7 +873,7 @@ test("renders every supported local image format and honors recursive scanning",
   await page.getByRole("checkbox", { name: "包含子資料夾" }).uncheck();
   await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
-  await expect(page.locator(".top-count")).toContainText("8 張圖片");
+  await expect(currentDataset).toHaveText("Root-only image format matrix · 8 張");
   await expect(page.getByRole("button", { name: /root-0\.jpg/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /UPPER\.PNG/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /nested\.jpeg/ })).toHaveCount(0);
@@ -1806,6 +1808,135 @@ test("rapid review follows a large filtered queue and protects notes when a deci
   await workflow.getByRole("button", { name: "審核" }).click();
   await expect(auto).toBeChecked();
   await expect(progress.getByRole("status")).toHaveText("已審 4 / 25 張");
+});
+
+test("keeps an analysis slice through annotation, review, and exact CSV export", async ({ page }) => {
+  test.setTimeout(60_000);
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-analysis-e2e-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "analysis source");
+  const otherSource = join(temporaryRoot, "other source");
+  await Promise.all([
+    mkdir(join(sourceDir, "line A"), { recursive: true }),
+    mkdir(join(sourceDir, "line B"), { recursive: true }),
+    mkdir(otherSource),
+  ]);
+
+  const fixtures = [
+    { folder: "line A", image: "a-mixed", label: "scratch", scores: [0.92, 0.13] },
+    { folder: "line A", image: "b-low", label: "scratch", scores: [0.29] },
+    { folder: "line A", image: "c-high", label: "scratch", scores: [0.93] },
+    { folder: "line A", image: "d-manual", label: "scratch", scores: [null] },
+    { folder: "line B", image: "e-other", label: "dent", scores: [0.1] },
+    { folder: "line A", image: "f-negative", label: "", scores: [] },
+    { folder: "line A", image: "g-reviewed", label: "scratch", scores: [0.2] },
+  ];
+  await Promise.all(fixtures.map(async ({ folder, image, label, scores }) => {
+    const stem = join(sourceDir, folder, image);
+    await writeFile(`${stem}.png`, PNG_FIXTURE);
+    if (scores.length) await writeFile(`${stem}.json`, JSON.stringify({
+      version: "2.4.0", flags: {}, imagePath: `${image}.png`, imageWidth: 64, imageHeight: 48, imageData: null,
+      shapes: scores.map((score, index) => ({
+        label, score, shape_type: "rectangle", points: [[4 + index * 12, 4], [14 + index * 12, 18]],
+      })),
+    }));
+  }));
+  await writeFile(join(sourceDir, "line A", "g-reviewed.png.review.json"), JSON.stringify({ status: "approved" }));
+  await writeFile(join(otherSource, "unrelated.png"), PNG_FIXTURE);
+
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  const workflow = page.getByRole("navigation", { name: "工作流程" });
+  const dataset = page.getByLabel("目前資料集");
+
+  async function importFolder(path: string, name: string) {
+    await workflow.getByRole("button", { name: "資料集", exact: true }).click();
+    await page.getByLabel("資料夾路徑").fill(path);
+    await page.getByLabel("資料集名稱").fill(name);
+    const workspace = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/workspace" && response.ok());
+    await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+    await expect(dataset.locator("option:checked")).toContainText(name);
+    return (await workspace).json() as Promise<{ items: Array<{ item_id: string; name: string }> }>;
+  }
+
+  await importFolder(otherSource, "Other");
+  const { items } = await importFolder(sourceDir, "Analysis test");
+  await workflow.getByRole("button", { name: "審核", exact: true }).click();
+  const queue = page.getByLabel("影像清單", { exact: true });
+  await queue.getByRole("button", { name: /f-negative\.png/ }).click();
+  await page.getByRole("button", { name: "確認為負樣本" }).click();
+  await expect(page.getByText("已審核為負樣本", { exact: true })).toBeVisible();
+
+  await workflow.getByRole("button", { name: "分析", exact: true }).click();
+  const analysis = page.getByRole("region", { name: "資料分析" });
+  const samples = analysis.getByRole("table", { name: "影像樣本" });
+  await expect(samples.getByRole("row")).toHaveCount(8);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(analysis.getByRole("button", { name: "審核這批影像" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(samples.getByRole("row", { name: /f-negative\.png/ })).toContainText("已確認負樣本");
+  await expect(analysis.getByRole("button", { name: "scratch 5 張影像" })).toBeVisible();
+  const countUnit = analysis.getByRole("group", { name: "標籤統計單位" });
+  await countUnit.getByRole("button", { name: "物件數", exact: true }).click();
+  await analysis.getByRole("button", { name: "scratch 6 個物件" }).click();
+  await analysis.getByRole("button", { name: "0–<50% 3 張影像" }).click();
+  const reviewStatus = analysis.getByRole("combobox", { name: /審核狀態/ });
+  await analysis.getByRole("combobox", { name: /來源資料夾/ }).selectOption({ label: "line A" });
+  await reviewStatus.selectOption({ label: "待審核" });
+  const mixedRow = samples.getByRole("row", { name: /a-mixed\.png/ });
+  await expect(samples.getByRole("row")).toHaveCount(3);
+  await expect(mixedRow).toContainText("13%");
+  await expect(samples.getByRole("row", { name: /b-low\.png/ })).toBeVisible();
+
+  const mixedButton = mixedRow.getByRole("button", { name: "檢視影像 line A/a-mixed.png" });
+  await mixedButton.click();
+  const scope = page.getByLabel("目前分析切片");
+  await expect(scope).toContainText("2 張");
+  await expect(queue.getByRole("button")).toHaveCount(2);
+  await page.getByLabel("AI 信心度").selectOption("low");
+  await expect(queue.getByRole("button")).toHaveCount(2);
+  const activeImage = queue.locator('[aria-current="true"]');
+  await expect(activeImage).toContainText("a-mixed.png");
+  await workflow.getByRole("button", { name: "審核", exact: true }).click();
+  await expect(activeImage).toContainText("a-mixed.png");
+  await page.getByLabel("保存後自動開啟下一張").uncheck();
+  await page.getByRole("button", { name: "核准標注" }).click();
+  await expect(activeImage).toContainText("已核准");
+
+  await scope.getByRole("button", { name: "回到分析" }).click();
+  await expect(analysis.getByText("2 張影像 · 已保留原批次")).toBeVisible();
+  await expect(samples.getByRole("row")).toHaveCount(3);
+  await expect(mixedButton).toHaveAttribute("aria-current", "true");
+  await expect(mixedRow).toContainText("已核准");
+  await expect(reviewStatus).toHaveValue("pending");
+
+  const downloadPromise = page.waitForEvent("download");
+  await analysis.getByRole("button", { name: "匯出分析 CSV" }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("Analysis test-analysis.csv");
+  const csv = await readFile(await download.path(), "utf8");
+  const [header, ...rows] = csv.trimEnd().split("\r\n");
+  expect(header).toContain("image_id,relative_path,labels");
+  expect(rows.map((row) => row.split(",", 2)).sort()).toEqual(
+    ["a-mixed.png", "b-low.png"].map((name) => [
+      items.find((item) => item.name === name)?.item_id, `line A/${name}`,
+    ]).sort(),
+  );
+  expect(rows).toEqual(expect.arrayContaining([expect.stringMatching(/,2,0\.13,scored,annotated,approved,false$/)]));
+  expect(csv).not.toContain(sourceDir);
+
+  await dataset.selectOption({ label: "Other · 1 張" });
+  await expect(samples.getByRole("row", { name: /unrelated\.png/ })).toBeVisible();
+  await expect(samples.getByRole("row")).toHaveCount(2);
+  await expect(reviewStatus).toHaveValue("all");
+  await expect(analysis.getByRole("combobox", { name: /信心區間/ })).toHaveValue("all");
+  await expect(analysis.getByText(/已保留原批次/)).toHaveCount(0);
+  await dataset.selectOption({ label: "Analysis test · 7 張" });
+  await expect(samples.getByRole("row")).toHaveCount(8);
 });
 
 test.afterAll(async () => {

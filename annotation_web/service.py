@@ -171,7 +171,7 @@ class AnnotationService:
 
     @staticmethod
     def _display_folder_root(manifest: dict[str, Any]) -> Path | None:
-        if manifest.get("source_type") != "folder":
+        if manifest.get("source_type") not in {"folder", "remote"}:
             return None
         folder = (manifest.get("source_config") or {}).get("folder_path")
         return Path(folder) if isinstance(folder, str) and folder else None

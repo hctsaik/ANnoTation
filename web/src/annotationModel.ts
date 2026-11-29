@@ -1,3 +1,4 @@
+import { minimumAnnotationConfidence } from "./datasetAnalysisModel";
 import type { Annotation, Shape } from "./types";
 
 export type Box = { x: number; y: number; width: number; height: number; label: string; score?: number | null; source?: Shape };
@@ -71,11 +72,12 @@ export function filterItems<T extends { name: string; relative_folder?: string; 
     const matchesClassification = classification === "all" ||
       (classification === "unclassified" && !item.classification) ||
       (classification !== "unclassified" && item.classification === classification);
-    const maxConfidence = item.max_conf ?? Math.max(0, ...(item.shapes ?? []).map((shape) => Number(shape.score) || 0));
-    const matchesConfidence = confidence !== "low" || (maxConfidence > 0 && maxConfidence < 0.5);
     const itemLabels = item.labels ?? item.shapes?.map((shape) => shape.label) ?? [];
     const matchesLabel = label === "all" || itemLabels.includes(label);
-    return matchesQuery && matchesStatus && matchesClassification && matchesConfidence && matchesLabel;
+    if (!matchesQuery || !matchesStatus || !matchesClassification || !matchesLabel) return false;
+    if (confidence !== "low") return true;
+    const minConfidence = item.shapes ? minimumAnnotationConfidence(item.shapes) : item.max_conf || null;
+    return minConfidence !== null && minConfidence >= 0 && minConfidence < 0.5;
   });
 }
 
