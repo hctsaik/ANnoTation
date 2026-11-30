@@ -8,6 +8,27 @@ describe("annotation geometry and shape preservation", () => {
     expect(rectangleToBox(source)).toEqual({ x: 4, y: 6, width: 14, height: 16, label: "dent", score: undefined, source });
   });
 
+  it("reads and preserves native X-AnyLabeling four-corner rectangles when edited", () => {
+    const source = { shape_type: "rectangle", label: "dent", points: [[4, 6], [18, 6], [18, 22], [4, 22]],
+      score: 0.84, attributes: { difficult: true }, flags: { surface: true } };
+    const box = rectangleToBox(source)!;
+    expect(box).toMatchObject({ x: 4, y: 6, width: 14, height: 16, label: "dent", score: 0.84 });
+    expect(boxToRectangle({ ...box, y: 7, height: 11 })).toMatchObject({
+      ...source, points: [[4, 7], [18, 7], [18, 18], [4, 18]],
+    });
+  });
+
+  it("rejects incomplete, repeated or nonrectangular corner sets", () => {
+    for (const points of [
+      [[4, 6], [18, 6], [18, 22]],
+      [[4, 6], [18, 6], [18, 22], [18, 22]],
+      [[4, 6], [18, 6], [18, 22], [5, 22]],
+      [[4, 6], [18, 6], [18, Infinity], [4, 22]],
+    ]) {
+      expect(rectangleToBox({ shape_type: "rectangle", label: "dent", points })).toBeNull();
+    }
+  });
+
   it("preserves the prediction provenance and custom metadata when a box is edited", () => {
     const shape = { shape_type: "rectangle", label: "dent", points: [[2, 4], [8, 12]], score: .8,
       annotation_source: { provider: "python", predicted_label: "defect" }, flags: { reviewed: true }, description: "operator note" };

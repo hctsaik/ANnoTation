@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import http.client
@@ -33,6 +34,46 @@ def service_and_dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         {"folder_path": str(source), "manifest_name": "Synthetic inspection", "recursive": True}
     )
     return service, source, created
+
+
+def test_local_source_preview_only_scans_selected_extensions(service_and_dataset):
+    service, source, created = service_and_dataset
+    nested = source / "production line"
+    nested.mkdir()
+    Image.new("RGB", (15, 10), "#112233").save(nested / "panel-b.JPG")
+    (nested / "broken.jpg").write_text("not an image", encoding="utf-8")
+    params = {"folder_path": str(source), "extensions": [".jpg"], "recursive": True}
+
+    preview = service.preview_local_source(params)
+    assert preview["formats"] == {".jpg": 2}
+    assert preview["total"] == 2 and preview["unreadable"] == 1
+    assert {item["path"] for item in preview["samples"]} == {"production line/panel-b.JPG", "production line/broken.jpg"}
+    jpeg = next(item["jpeg"] for item in preview["samples"] if item["path"].endswith("panel-b.JPG"))
+    assert base64.b64decode(jpeg).startswith(b"\xff\xd8")
+    assert str(source) not in json.dumps(preview)
+    assert service.preview_local_source({**params, "recursive": False})["total"] == 0
+    assert [row["manifest_id"] for row in service.list_manifests()] == [created["manifest_id"]]
+    with pytest.raises(ServiceError, match="至少選擇一種"):
+        service.create_dataset({**params, "extensions": []})
+
+
+def test_export_history_reveals_only_saved_output_paths(service_and_dataset, tmp_path, monkeypatch):
+    service, _, created = service_and_dataset
+    manifest_id = created["manifest_id"]
+    exported = tmp_path / "output files" / "labels.csv"
+    exported.parent.mkdir()
+    exported.write_text("labels", encoding="utf-8")
+    manifest_db.create_export_record(service.db_path, "export-fixture", manifest_id, "csv", str(exported), 1)
+    calls = []
+    if sys.platform == "win32":
+        monkeypatch.setattr("annotation_web.service.os.startfile", lambda path: calls.append(path))
+    else:
+        monkeypatch.setattr("annotation_web.service.subprocess.run", lambda args, **kwargs: calls.append(args[-1]))
+    assert service.exports(manifest_id)[0]["output_path"] == str(exported)
+    assert service.reveal_export(manifest_id, "export-fixture") == {"opened": True}
+    assert calls == [str(exported.parent.resolve())]
+    with pytest.raises(ServiceError, match="找不到這筆"):
+        service.reveal_export(manifest_id, str(tmp_path))
 
 
 def test_local_dataset_image_and_annotation_round_trip(service_and_dataset):

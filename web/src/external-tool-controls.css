@@ -1,0 +1,63 @@
+.external-tool-controls {
+  color: var(--studio-ink);
+  font-size: 12px;
+}
+
+.external-tool-controls p {
+  margin: 7px 0 0;
+  line-height: 1.5;
+}
+
+.external-tool-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.external-tool-group {
+  padding: 10px;
+  margin: 13px 0 0;
+  min-width: 0;
+  border: 1px solid var(--studio-line);
+  border-radius: 8px;
+}
+
+.external-tool-group legend {
+  padding: 0 4px;
+  font-weight: 650;
+}
+
+.external-tool-group > button,
+.external-tool-group > .external-tool-actions {
+  margin-top: 8px;
+}
+
+.external-tool-interval {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 0;
+}
+
+.external-tool-interval select {
+  width: auto;
+}
+
+.external-tool-folder {
+  margin-top: 8px;
+}
+
+.external-tool-folder summary {
+  cursor: pointer;
+}
+
+.external-tool-folder code {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
+.external-tool-error {
+  color: #922b31;
+}

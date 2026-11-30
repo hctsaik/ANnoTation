@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -25,7 +26,7 @@ try:
     from PIL import Image
     from transformers import AutoImageProcessor, AutoModel
     DINO_AVAILABLE = True
-except ImportError:
+except (ImportError, RuntimeError):
     DINO_AVAILABLE = False
 
 _DINO_MODEL_ID = "facebook/dinov2-small"
@@ -36,20 +37,24 @@ _DINO_FEAT_DIM = 384
 
 _dino_processor = None
 _dino_model = None
+_dino_settings = None
 
 
-def _ensure_dino():
-    global _dino_processor, _dino_model
-    if _dino_processor is None and DINO_AVAILABLE:
-        _dino_processor = AutoImageProcessor.from_pretrained(_DINO_MODEL_ID)
-        _dino_model = AutoModel.from_pretrained(_DINO_MODEL_ID)
-        _dino_model.eval()
+def _ensure_dino(model_source: str = _DINO_MODEL_ID, local_only: bool = False):
+    global _dino_processor, _dino_model, _dino_settings
+    settings = (model_source, local_only)
+    if _dino_settings != settings and DINO_AVAILABLE:
+        processor = AutoImageProcessor.from_pretrained(model_source, local_files_only=local_only)
+        model = AutoModel.from_pretrained(model_source, local_files_only=local_only).eval()
+        _dino_processor, _dino_model, _dino_settings = processor, model, settings
 
 
-def _extract_features(frame_bgr: np.ndarray) -> np.ndarray | None:
+def _extract_features(
+    frame_bgr: np.ndarray, model_source: str = _DINO_MODEL_ID, local_only: bool = False,
+) -> np.ndarray | None:
     if not DINO_AVAILABLE:
         return None
-    _ensure_dino()
+    _ensure_dino(model_source, local_only)
     pil = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
     pil = pil.resize((_DINO_INPUT_SIZE, _DINO_INPUT_SIZE), Image.LANCZOS)
     inputs = _dino_processor(
@@ -178,7 +183,9 @@ def _write_annotation(
         "shapes": shapes,
     }
     p = ann_dir / f"frame_{frame_idx:06d}.json"
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = p.with_suffix(".worker-json")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, p)
 
 
 def _read_annotation(ann_dir: Path, frame_idx: int) -> list[dict]:
@@ -221,9 +228,9 @@ def _write_task(session_dir: Path, state: str, progress: float, current: int, to
         "dino_available": DINO_AVAILABLE,
         "error": error,
     }
-    (session_dir / "task.json").write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    temporary = session_dir / ".worker-task.tmp"
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, session_dir / "task.json")
 
 
 # ── Frame extraction ───────────────────────────────────────────────────────────
@@ -236,7 +243,12 @@ def _extract_frame(cap: cv2.VideoCapture, frame_idx: int, frames_dir: Path) -> n
     ret, frame = cap.read()
     if not ret:
         return None
-    cv2.imwrite(str(dest), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not ok:
+        return None
+    temporary = dest.with_suffix(".worker-jpg")
+    temporary.write_bytes(encoded.tobytes())
+    os.replace(temporary, dest)
     return frame
 
 
@@ -251,26 +263,31 @@ def _propagate_step(
     features_dir: Path,
     img_w: int,
     img_h: int,
+    tracking: dict | None = None,
 ) -> list[dict]:
     src_frame = _extract_frame(cap, src_frame_idx, frames_dir)
     tgt_frame = _extract_frame(cap, tgt_frame_idx, frames_dir)
     if src_frame is None or tgt_frame is None:
+        if tracking is not None:
+            raise OSError("A video frame could not be decoded")
         return src_bboxes
 
     src_feat = None
     tgt_feat = None
-    if DINO_AVAILABLE:
+    if DINO_AVAILABLE and (tracking is None or tracking["engine"] == "dino-optical-flow"):
+        model_source = tracking.get("dino_model_path", _DINO_MODEL_ID) if tracking else _DINO_MODEL_ID
+        local_only = tracking is not None
         src_npy = features_dir / f"frame_{src_frame_idx:06d}.npy"
         tgt_npy = features_dir / f"frame_{tgt_frame_idx:06d}.npy"
         if not src_npy.exists():
-            feat = _extract_features(src_frame)
+            feat = _extract_features(src_frame, model_source, local_only)
             if feat is not None:
                 np.save(str(src_npy), feat)
             src_feat = feat
         else:
             src_feat = np.load(str(src_npy))
         if not tgt_npy.exists():
-            feat = _extract_features(tgt_frame)
+            feat = _extract_features(tgt_frame, model_source, local_only)
             if feat is not None:
                 np.save(str(tgt_npy), feat)
             tgt_feat = feat
@@ -290,7 +307,8 @@ def _propagate_step(
         else:
             conf = of_conf
 
-        result.append({"label": label, "bbox": new_bbox, "confidence": conf})
+        if tracking is None or (new_bbox[0] < new_bbox[2] and new_bbox[1] < new_bbox[3]):
+            result.append({"label": label, "bbox": new_bbox, "confidence": conf})
 
     return result
 
@@ -306,6 +324,7 @@ def run(session_dir: Path, from_frame_idx: int | None = None):
     video_path = session["video_path"]
     anchor_idx = session["anchor_frame_idx"]
     time_range = session.get("time_range_sec", [-1.0, 1.0])
+    tracking = session.get("react_tracking")
 
     frames_dir = session_dir / "frames"
     features_dir = session_dir / "features"
@@ -323,11 +342,21 @@ def run(session_dir: Path, from_frame_idx: int | None = None):
     img_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     img_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    before_sec = abs(time_range[0]) if time_range[0] < 0 else time_range[0]
-    after_sec = time_range[1]
+    before_frames = int(abs(time_range[0]) * fps)
+    after_frames = int(time_range[1] * fps)
+    if tracking is not None:
+        before_frames, after_frames = tracking["before_frames"], tracking["after_frames"]
+        if tracking["engine"] == "dino-optical-flow":
+            if not DINO_AVAILABLE:
+                raise RuntimeError("DINOv2 dependencies are unavailable")
+            model_source = tracking.get("dino_model_path", _DINO_MODEL_ID)
+            _ensure_dino(model_source, local_only=True)
+            # A different checkpoint can produce different feature vectors.
+            features_dir = features_dir / tracking["feature_cache_key"]
+            features_dir.mkdir(exist_ok=True)
 
-    start_idx = max(0, anchor_idx - int(before_sec * fps))
-    end_idx = min(total_frames_video - 1, anchor_idx + int(after_sec * fps))
+    start_idx = max(0, anchor_idx - before_frames)
+    end_idx = min(total_frames_video - 1, anchor_idx + after_frames)
     total_steps = (anchor_idx - start_idx) + (end_idx - anchor_idx)
 
     propagate_from = from_frame_idx if from_frame_idx is not None else anchor_idx
@@ -357,40 +386,34 @@ def run(session_dir: Path, from_frame_idx: int | None = None):
         correction_shapes = _read_annotation(ann_dir, propagate_from)
         if correction_shapes:
             current_bboxes = _shapes_to_bboxes(correction_shapes)
-        start_idx = max(0, propagate_from - int(before_sec * fps))
-        end_idx = min(total_frames_video - 1, propagate_from + int(after_sec * fps))
+        start_idx = max(0, propagate_from - before_frames)
+        end_idx = min(total_frames_video - 1, propagate_from + after_frames)
         total_steps = (propagate_from - start_idx) + (end_idx - propagate_from)
 
     _write_task(session_dir, "running", 0.0, 0, total_steps)
     done = 0
 
-    # Backward pass (from anchor/correction toward start)
-    prev_bboxes = current_bboxes
-    for idx in range(propagate_from - 1, start_idx - 1, -1):
-        new_bboxes = _propagate_step(cap, prev_bboxes, idx + 1, idx,
-                                     frames_dir, features_dir, img_w, img_h)
-        shapes = [_bbox_to_xany_shape(b["label"], b["bbox"], b["confidence"]) for b in new_bboxes]
-        _write_annotation(ann_dir, idx, frames_dir / f"frame_{idx:06d}.jpg", shapes, img_w, img_h)
-        prev_bboxes = new_bboxes
-        done += 1
-        _write_task(session_dir, "running", done / max(total_steps, 1), done, total_steps)
-
-    # Forward pass (from anchor/correction toward end)
-    prev_bboxes = current_bboxes
-    for idx in range(propagate_from + 1, end_idx + 1):
-        new_bboxes = _propagate_step(cap, prev_bboxes, idx - 1, idx,
-                                     frames_dir, features_dir, img_w, img_h)
-        shapes = [_bbox_to_xany_shape(b["label"], b["bbox"], b["confidence"]) for b in new_bboxes]
-        _write_annotation(ann_dir, idx, frames_dir / f"frame_{idx:06d}.jpg", shapes, img_w, img_h)
-        prev_bboxes = new_bboxes
-        done += 1
-        _write_task(session_dir, "running", done / max(total_steps, 1), done, total_steps)
+    protected = set(tracking["protected_frames"]) if tracking is not None else set()
+    for step, last in ((-1, start_idx), (1, end_idx)):
+        prev_bboxes = current_bboxes
+        for idx in range(propagate_from + step, last + step, step):
+            if idx in protected:
+                prev_bboxes = _shapes_to_bboxes(_read_annotation(ann_dir, idx))
+            else:
+                prev_bboxes = _propagate_step(cap, prev_bboxes, idx - step, idx,
+                                              frames_dir, features_dir, img_w, img_h, tracking)
+                shapes = [_bbox_to_xany_shape(b["label"], b["bbox"], b["confidence"]) for b in prev_bboxes]
+                _write_annotation(ann_dir, idx, frames_dir / f"frame_{idx:06d}.jpg", shapes, img_w, img_h)
+            done += 1
+            _write_task(session_dir, "running", done / max(total_steps, 1), done, total_steps)
 
     # Write anchor frame itself (confidence=1.0, is anchor)
-    anchor_shapes_final = [_bbox_to_xany_shape(b["label"], b["bbox"], 1.0) for b in current_bboxes]
-    _write_annotation(ann_dir, propagate_from,
-                      frames_dir / f"frame_{propagate_from:06d}.jpg",
-                      anchor_shapes_final, img_w, img_h)
+    _extract_frame(cap, propagate_from, frames_dir)
+    if propagate_from not in protected:
+        anchor_shapes_final = [_bbox_to_xany_shape(b["label"], b["bbox"], 1.0) for b in current_bboxes]
+        _write_annotation(ann_dir, propagate_from,
+                          frames_dir / f"frame_{propagate_from:06d}.jpg",
+                          anchor_shapes_final, img_w, img_h)
 
     cap.release()
     _write_task(session_dir, "done", 1.0, total_steps, total_steps)

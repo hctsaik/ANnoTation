@@ -1,0 +1,77 @@
+.canvas-panel .canvas-class-search {
+  position: relative;
+  min-width: 0;
+}
+
+.canvas-panel .canvas-class-search input {
+  width: min(14ch, 100%);
+  min-height: 32px;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+}
+
+.canvas-panel .canvas-class-results {
+  position: absolute;
+  z-index: 3;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: 0;
+  display: grid;
+  min-width: 100%;
+  width: min(220px, 40vw);
+  max-height: 170px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: 0 5px 14px rgb(22 35 56 / 15%);
+  color: var(--studio-ink);
+}
+
+.canvas-panel .canvas-class-results button {
+  min-width: 0;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.canvas-panel .canvas-class-results button:is(:hover, :focus-visible) {
+  background: var(--studio-accent-light);
+  color: var(--studio-accent);
+}
+
+.canvas-panel .canvas-class-results button:focus-visible {
+  outline-offset: -2px;
+}
+
+.canvas-panel .canvas-class-results p {
+  margin: 0;
+  padding: 5px 7px;
+  color: var(--studio-subtle);
+  font-size: 12px;
+}
+
+.canvas-panel .canvas-overlay-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+
+.canvas-panel .canvas-overlay-controls .quiet-button[aria-pressed="true"] {
+  background: var(--studio-accent-light);
+  color: var(--studio-accent);
+}
+
+.analysis-preview .canvas-panel .canvas-overlay-controls {
+  display: none;
+}

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
 import { clampBox, rectangleToBox, replaceRectangles, type Box } from "./annotationModel";
 import type { Annotation, Shape } from "./types";
+import "./annotation-canvas-tools.css";
 
 type Props = {
   itemKey: string;
@@ -29,6 +30,8 @@ type Gesture = {
 type ResizeHandle = "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "nw";
 
 const MIN_SIZE = 3;
+const DEFAULT_LABELS = ["object"];
+const tinyBox = ({ width, height }: Box) => width < MIN_SIZE || height < MIN_SIZE;
 
 function resizeBox(
   original: Box,
@@ -71,6 +74,7 @@ function resizeBox(
 
 export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOnly = false, readOnlyMessage, showStoredShapes = true, suggestionShapes, suggestionDemo = false, onChange }: Props) {
   const hintId = useId();
+  const classResultsId = useId();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
@@ -79,6 +83,8 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
   const spaceDownRef = useRef(false);
   const undoRef = useRef<Box[][]>([]);
   const redoRef = useRef<Box[][]>([]);
+  const guidePoint = useRef<{ x: number; y: number } | null>(null);
+  const guideFrame = useRef<number | null>(null);
   const [boxes, setBoxes] = useState<Box[]>(() => annotation.shapes.map(rectangleToBox).filter((box): box is Box => box !== null));
   const [selected, setSelected] = useState(-1);
   const [activeLabel, setActiveLabel] = useState(labels[0] ?? "object");
@@ -89,6 +95,14 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
   const [fitSize, setFitSize] = useState({ width: 0, height: 0 });
   const [undoCount, setUndoCount] = useState(0);
   const [redoCount, setRedoCount] = useState(0);
+  const [classQuery, setClassQuery] = useState("");
+  const [showLabels, setShowLabels] = useState(true);
+  const [crosshair, setCrosshair] = useState(false);
+  const availableLabels = labels.length ? labels : DEFAULT_LABELS;
+  const literalQuery = classQuery.trim().toLocaleLowerCase();
+  const matchingLabels = literalQuery
+    ? availableLabels.filter((label) => label.toLocaleLowerCase().includes(literalQuery))
+    : [];
 
   useEffect(() => {
     const image = new Image();
@@ -172,7 +186,11 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
 
   useEffect(() => {
     paint();
-  }, [boxes, selected, dimensions, annotation, showStoredShapes, suggestionShapes, suggestionDemo]);
+    return () => {
+      if (guideFrame.current !== null) cancelAnimationFrame(guideFrame.current);
+      guideFrame.current = null;
+    };
+  }, [boxes, selected, dimensions, annotation, showStoredShapes, suggestionShapes, suggestionDemo, showLabels, crosshair]);
 
   function paint() {
     const canvas = canvasRef.current;
@@ -200,14 +218,16 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       ctx.fillStyle = index === selected ? "rgba(240,100,59,.12)" : "rgba(45,165,133,.10)";
       ctx.fillRect(box.x, box.y, box.width, box.height);
       ctx.strokeRect(box.x, box.y, box.width, box.height);
-      const fontSize = Math.max(14, canvas.width / 90);
-      ctx.font = `600 ${fontSize}px Inter, sans-serif`;
-      const caption = `${box.label}${box.score == null ? "" : ` ${(box.score * 100).toFixed(0)}%`}`;
-      const captionWidth = ctx.measureText(caption).width + 12;
-      ctx.fillStyle = index === selected ? "#f0643b" : "#2da585";
-      ctx.fillRect(box.x, Math.max(0, box.y - fontSize - 8), captionWidth, fontSize + 8);
-      ctx.fillStyle = "#fff";
-      ctx.fillText(caption, box.x + 6, Math.max(fontSize, box.y - 6));
+      if (showLabels) {
+        const fontSize = Math.max(14, canvas.width / 90);
+        ctx.font = `600 ${fontSize}px Inter, sans-serif`;
+        const caption = `${box.label}${box.score == null ? "" : ` ${(box.score * 100).toFixed(0)}%`}`;
+        const captionWidth = ctx.measureText(caption).width + 12;
+        ctx.fillStyle = index === selected ? "#f0643b" : "#2da585";
+        ctx.fillRect(box.x, Math.max(0, box.y - fontSize - 8), captionWidth, fontSize + 8);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(caption, box.x + 6, Math.max(fontSize, box.y - 6));
+      }
       if (index === selected) {
         const handle = Math.max(8, canvas.width / 130);
         ctx.fillStyle = "#fff";
@@ -242,17 +262,51 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
           ctx.closePath();
           ctx.stroke();
         }
-        const caption = `${shape.label}${suggestionDemo || shape.score == null ? "" : ` ${Math.round(shape.score * 100)}%`}`;
-        const captionWidth = ctx.measureText(caption).width + 12;
-        const x = Math.max(0, Math.min(first[0], canvas.width - captionWidth));
-        const y = Math.max(0, first[1] - fontSize - 8);
-        ctx.fillStyle = "#5c388c";
-        ctx.fillRect(x, y, captionWidth, fontSize + 8);
-        ctx.fillStyle = "#fff";
-        ctx.fillText(caption, x + 6, y + fontSize + 1);
+        if (showLabels) {
+          const caption = `${shape.label}${suggestionDemo || shape.score == null ? "" : ` ${Math.round(shape.score * 100)}%`}`;
+          const captionWidth = ctx.measureText(caption).width + 12;
+          const x = Math.max(0, Math.min(first[0], canvas.width - captionWidth));
+          const y = Math.max(0, first[1] - fontSize - 8);
+          ctx.fillStyle = "#5c388c";
+          ctx.fillRect(x, y, captionWidth, fontSize + 8);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(caption, x + 6, y + fontSize + 1);
+        }
       }
       ctx.restore();
     }
+    if (crosshair && guidePoint.current) {
+      const { x, y } = guidePoint.current;
+      const screenWidth = canvas.getBoundingClientRect().width;
+      const pixel = screenWidth > 0 ? canvas.width / screenWidth : 1;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, canvas.height);
+      ctx.moveTo(0, y);
+      ctx.lineTo(canvas.width, y);
+      ctx.lineWidth = pixel * 3;
+      ctx.strokeStyle = "rgba(0, 0, 0, .42)";
+      ctx.stroke();
+      ctx.lineWidth = pixel;
+      ctx.strokeStyle = "rgba(255, 255, 255, .76)";
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function scheduleGuidePaint() {
+    if (guideFrame.current !== null) return;
+    guideFrame.current = requestAnimationFrame(() => {
+      guideFrame.current = null;
+      paint();
+    });
+  }
+
+  function clearGuide() {
+    if (!guidePoint.current) return;
+    guidePoint.current = null;
+    if (crosshair) scheduleGuidePaint();
   }
 
   function emit(next: Box[]) {
@@ -352,6 +406,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
   function pointerDown(event: PointerEvent<HTMLCanvasElement>) {
     if (!dimensions.width || !dimensions.height) return;
     if (panMode || spaceDownRef.current || event.button === 1) {
+      clearGuide();
       event.currentTarget.focus();
       event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -407,10 +462,15 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       frameRef.current.scrollTop = pan.scrollTop - (event.clientY - pan.clientY);
       return;
     }
-    if (readOnly) return;
     const gesture = gestureRef.current;
-    if (!gesture) return;
-    const { x, y } = coords(event);
+    if (readOnly || (!gesture && !crosshair)) return;
+    const point = coords(event);
+    if (crosshair) guidePoint.current = point;
+    if (!gesture) {
+      scheduleGuidePaint();
+      return;
+    }
+    const { x, y } = point;
     const dx = x - gesture.startX;
     const dy = y - gesture.startY;
     const next = [...boxes];
@@ -463,6 +523,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
     }
     gestureRef.current = null;
     panRef.current = null;
+    clearGuide();
   }
 
   function undo() {
@@ -514,6 +575,23 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
       return;
     }
     if (readOnly) return;
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      const key = event.key.toLowerCase();
+      const label = /^[1-9]$/.test(key) ? availableLabels[Number(key) - 1] : undefined;
+      if (label) {
+        event.preventDefault();
+        assignLabel(label);
+        return;
+      }
+      if (key === "l" || key === "x") {
+        event.preventDefault();
+        if (!event.repeat) {
+          if (key === "l") setShowLabels((current) => !current);
+          else toggleCrosshair();
+        }
+        return;
+      }
+    }
     if (!event.ctrlKey && !event.metaKey && !event.altKey && ["b", "v"].includes(event.key.toLowerCase())) {
       event.preventDefault();
       setTool(event.key.toLowerCase() === "b" ? "draw" : "select");
@@ -555,9 +633,37 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
   }
 
   function changeLabel(index: number, label: string) {
+    if (readOnly || !boxes[index] || boxes[index].label === label) return;
     const next = boxes.map((box, row) => row === index ? { ...box, label } : box);
     commit(boxes);
     emit(next);
+  }
+
+  function assignLabel(label: string) {
+    if (readOnly || gestureRef.current) return;
+    setActiveLabel(label);
+    if (selected >= 0) changeLabel(selected, label);
+  }
+
+  function finishClassSearch(label?: string) {
+    if (label) assignLabel(label);
+    setClassQuery("");
+    canvasRef.current?.focus({ preventScroll: true });
+  }
+
+  function toggleCrosshair() {
+    guidePoint.current = null;
+    setCrosshair((current) => !current);
+  }
+
+  function sweepTinyBoxes() {
+    if (readOnly || gestureRef.current) return;
+    const next = boxes.filter((box) => !tinyBox(box));
+    if (next.length === boxes.length) return;
+    commit(boxes);
+    setSelected(-1);
+    emit(next);
+    canvasRef.current?.focus({ preventScroll: true });
   }
 
   function addCenteredBox() {
@@ -581,10 +687,33 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
           </div>
           <label className="label-picker">類別
             <select aria-label="目前類別" value={activeLabel} onChange={(event) => setActiveLabel(event.target.value)} disabled={readOnly}>
-              {(labels.length ? labels : ["object"]).map((label) => <option key={label}>{label}</option>)}
+              {availableLabels.map((label) => <option key={label}>{label}</option>)}
             </select>
           </label>
+          <div className="canvas-class-search"
+            onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setClassQuery(""); }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (event.key === "Escape") {
+                event.preventDefault();
+                finishClassSearch();
+              } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+                event.preventDefault();
+                if (matchingLabels[0]) finishClassSearch(matchingLabels[0]);
+              }
+            }}>
+            <input type="search" aria-label="搜尋框選類別" aria-controls={literalQuery ? classResultsId : undefined}
+              placeholder="搜尋類別…" value={classQuery} onChange={(event) => setClassQuery(event.target.value)} disabled={readOnly} />
+            {literalQuery && <div className="canvas-class-results" id={classResultsId} role="group" aria-label="符合的框選類別">
+              {matchingLabels.length
+                ? matchingLabels.map((label) => <button type="button" key={label} disabled={readOnly}
+                    onMouseDown={(event) => event.preventDefault()} onClick={() => finishClassSearch(label)}>{label}</button>)
+                : <p role="status">找不到符合的類別</p>}
+            </div>}
+          </div>
           <button className="quiet-button centered-box-action" type="button" disabled={readOnly || !imageUrl} onClick={addCenteredBox}>新增置中框</button>
+          <button className="quiet-button" type="button" disabled={readOnly || !boxes.some(tinyBox)} onClick={sweepTinyBoxes}
+            title="移除任一邊短於 3 像素的框，可復原">清理小框</button>
         </div>
         <div className="canvas-view-controls">
           <div className="canvas-history" role="group" aria-label="編輯歷程">
@@ -598,6 +727,12 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
             <button className="quiet-button" type="button" title="顯示全圖 · F" onClick={fitImage}>全圖</button>
             <button className="quiet-button" type="button" title="放大目前選取框 · Z" onClick={zoomToSelected} disabled={selected < 0}>選取框</button>
             <button className={`quiet-button ${panMode ? "active" : ""}`} type="button" title="開啟或關閉平移模式" aria-pressed={panMode} onClick={() => setPanMode((active) => !active)}>平移</button>
+          </div>
+          <div className="canvas-overlay-controls" role="group" aria-label="畫布輔助顯示">
+            <button className="quiet-button" type="button" aria-pressed={showLabels} aria-keyshortcuts="L"
+              onClick={() => setShowLabels((current) => !current)} disabled={readOnly}>顯示標籤</button>
+            <button className="quiet-button" type="button" aria-pressed={crosshair} aria-keyshortcuts="X"
+              onClick={toggleCrosshair} disabled={readOnly}>十字輔助線</button>
           </div>
         </div>
       </div>
@@ -625,6 +760,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
             } : undefined}
             onPointerDown={pointerDown}
             onPointerMove={pointerMove}
+            onPointerLeave={clearGuide}
             onPointerUp={pointerUp}
             onPointerCancel={cancelPointer}
             tabIndex={0}
@@ -651,7 +787,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, readOn
         ? "操作範例：紫色虛線為示範框，不會寫入標注。"
         : `模型預覽：${suggestionShapes.length} 個建議（紫色虛線，尚未套用）`}</p>}
       <p className="canvas-hint" id={hintId}>{readOnly ? readOnlyMessage ?? "此外部任務已完成，標注內容為唯讀。" : "拖曳新增框選，或按「新增置中框」。選取後用方向鍵移動、Alt＋方向鍵調整大小。"}</p>
-      <details className="canvas-shortcuts"><summary>畫布快捷鍵</summary><p>B 框選，V 選取，＋／− 縮放，F 顯示全圖，Z 放大選取框。按住空白鍵拖曳可平移。Shift 加速微調，Delete 刪除，Ctrl／⌘＋Z 復原，Ctrl／⌘＋Shift＋Z 重做。Alt 拖曳把手可對稱縮放。</p></details>
+      <details className="canvas-shortcuts"><summary>畫布快捷鍵</summary><p>B 框選，V 選取，1–9 指派框選類別，L 切換標籤，X 切換十字輔助線。＋／− 縮放，F 顯示全圖，Z 放大選取框。按住空白鍵拖曳可平移。Shift 加速微調，Delete 刪除，Ctrl／⌘＋Z 復原，Ctrl／⌘＋Shift＋Z 重做。Alt 拖曳把手可對稱縮放。</p></details>
     </section>
   );
 }

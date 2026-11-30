@@ -166,6 +166,24 @@ input:focus, select:focus, textarea:focus { border-color: #9eb3e5; box-shadow: 0
 .inspector-icon.violet { color: #8c78cb; background: #f3effb; }
 .workbench-grid { display: grid; grid-template-columns: minmax(225px, 260px) minmax(390px, 1fr) minmax(250px, 285px); gap: 14px; align-items: start; }
 .workbench-grid.canvas-focus { grid-template-columns: minmax(0, 1fr); }
+.workbench-grid.gallery-layout { grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); }
+.gallery-layout .item-sidebar { min-height: 0; }
+.gallery-content { min-width: 0; }
+.review-workbench .secondary-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.review-workbench .secondary-filters select { width: 100%; min-width: 0; }
+.review-workbench .secondary-filters select:last-child { grid-column: 1 / -1; }
+.local-source-formats { color: var(--control-text); font-size: 12px; }
+.local-source-formats summary { cursor: pointer; }
+.local-source-formats fieldset { border: 0; padding: 8px 0 0; margin: 0; display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.data-subnav { flex-wrap: wrap; column-gap: clamp(8px, 2vw, 24px); }
+.local-source-preview { border: 1px solid var(--line); border-radius: 7px; padding: 10px; font-size: 12px; }
+.local-source-preview p { margin: 0 0 5px; }
+.local-source-preview small { color: var(--studio-subtle); }
+.source-preview-grid { margin-top: 8px; display: grid; gap: 7px; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); }
+.source-preview-grid figure { min-width: 0; margin: 0; }
+.source-preview-grid figure > div { aspect-ratio: 4 / 3; display: grid; place-items: center; overflow: hidden; background: var(--ground); border-radius: 4px; }
+.source-preview-grid img { width: 100%; height: 100%; object-fit: contain; }
+.source-preview-grid figcaption { margin-top: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--studio-subtle); font-size: 10px; }
 .canvas-focus > .item-sidebar, .canvas-focus > .inspector-column { display: none; }
 .canvas-focus .canvas-frame { min-height: clamp(360px, 54vh, 560px); max-height: min(68vh, 740px); }
 .item-sidebar { overflow: hidden; display: flex; flex-direction: column; min-height: 570px; }
@@ -403,6 +421,7 @@ input:focus, select:focus, textarea:focus { border-color: #9eb3e5; box-shadow: 0
   .review-card { grid-column: 1 / -1; }
 }
 @media (max-width: 620px) {
+  .workbench-grid.gallery-layout { grid-template-columns: minmax(0, 1fr); }
   .main-content { padding: 16px 10px 25px; }
   .page-heading h1, .workbench-heading h1 { font-size: 21px; }
   .page-heading { margin-bottom: 16px; }

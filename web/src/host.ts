@@ -47,14 +47,17 @@ export async function pickDirectory(defaultPath?: string): Promise<string | null
   return typeof value === "string" ? value : null;
 }
 
-export async function pickModelFile(defaultPath?: string): Promise<string | null> {
+export async function pickModelFile(defaultPath?: string, classifier = false): Promise<string | null> {
+  const filters = classifier ? [{ name: "PyTorch classifier", extensions: ["pt", "pth"] }]
+    : [{ name: "YOLO models", extensions: ["pt", "onnx", "engine"] }];
+  if (isNativeAppHost()) return pickNativeAppFile(filters);
   if (!isDesktopHost()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const value = await open({
     directory: false,
     multiple: false,
     defaultPath,
-    filters: [{ name: "YOLO models", extensions: ["pt", "onnx", "engine"] }],
+    filters,
   });
   return typeof value === "string" ? value : null;
 }
@@ -69,6 +72,15 @@ export async function pickPythonScript(defaultPath?: string): Promise<string | n
     defaultPath,
     filters,
   });
+  return typeof value === "string" ? value : null;
+}
+
+export async function pickVideoFile(defaultPath?: string): Promise<string | null> {
+  const filters = [{ name: "本機影片", extensions: ["mp4", "avi", "mov", "mkv", "m4v", "webm", "mpg", "mpeg"] }];
+  if (isNativeAppHost()) return pickNativeAppFile(filters);
+  if (!isDesktopHost()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const value = await open({ multiple: false, defaultPath, filters });
   return typeof value === "string" ? value : null;
 }
 
@@ -89,13 +101,13 @@ export async function pickPythonInterpreter(defaultPath?: string): Promise<strin
 }
 
 export async function pickExecutable(defaultPath?: string): Promise<string | null> {
+  if (isNativeAppHost()) return pickNativeAppFile();
   if (!isDesktopHost()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const value = await open({
     directory: false,
     multiple: false,
     defaultPath,
-    filters: [{ name: "Applications", extensions: ["exe"] }],
   });
   return typeof value === "string" ? value : null;
 }

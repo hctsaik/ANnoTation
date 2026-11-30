@@ -4,19 +4,30 @@ import type { Annotation, Shape } from "./types";
 export type Box = { x: number; y: number; width: number; height: number; label: string; score?: number | null; source?: Shape };
 
 export function rectangleToBox(shape: Shape): Box | null {
-  if (shape.shape_type !== "rectangle" || !Array.isArray(shape.points) || shape.points.length < 2) return null;
-  const first = shape.points[0];
-  const second = shape.points[1];
-  if (!first || !second || first.length < 2 || second.length < 2) return null;
-  const x = Math.min(Number(first[0]), Number(second[0]));
-  const y = Math.min(Number(first[1]), Number(second[1]));
-  const x2 = Math.max(Number(first[0]), Number(second[0]));
-  const y2 = Math.max(Number(first[1]), Number(second[1]));
-  if (![x, y, x2, y2].every(Number.isFinite) || x2 <= x || y2 <= y) return null;
+  const { points } = shape;
+  if (shape.shape_type !== "rectangle" || !Array.isArray(points) || (points.length !== 2 && points.length !== 4)) return null;
+  if (!points.every((point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) return null;
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  const x2 = Math.max(...xs);
+  const y2 = Math.max(...ys);
+  if (x2 <= x || y2 <= y) return null;
+  if (points.length === 4 && (
+    new Set(points.map(([px, py]) => `${px},${py}`)).size !== 4 ||
+    points.some(([px, py]) => (px !== x && px !== x2) || (py !== y && py !== y2))
+  )) return null;
   return { x, y, width: x2 - x, height: y2 - y, label: shape.label, score: shape.score, source: shape };
 }
 
 export function boxToRectangle(box: Box): Shape {
+  const { x, y, width, height } = box;
+  const x2 = x + width;
+  const y2 = y + height;
+  const points = box.source?.points?.length === 4
+    ? [[x, y], [x2, y], [x2, y2], [x, y2]]
+    : [[x, y], [x2, y2]];
   return {
     group_id: null,
     description: "",
@@ -27,7 +38,7 @@ export function boxToRectangle(box: Box): Shape {
     ...box.source,
     label: box.label.trim(),
     score: box.score ?? null,
-    points: [[box.x, box.y], [box.x + box.width, box.y + box.height]],
+    points,
   };
 }
 
@@ -48,13 +59,14 @@ export function replaceRectangles(annotation: Annotation, boxes: Box[]): Annotat
   return { ...annotation, shapes };
 }
 
-export function filterItems<T extends { name: string; relative_folder?: string; has_annotation?: boolean; has_classification?: boolean; review_status?: string; classification?: string; labels?: string[]; shapes?: Shape[]; max_conf?: number }>(
+export function filterItems<T extends { name: string; relative_folder?: string; has_annotation?: boolean; has_classification?: boolean; review_status?: string; classification?: string; labels?: string[]; shapes?: Shape[]; max_conf?: number; shape_count?: number; has_bbox?: boolean }>(
   items: T[],
   query: string,
   status: string,
   classification = "all",
   confidence = "all",
   label = "all",
+  objectFilter = "all",
 ): T[] {
   const normalized = query.trim().replaceAll("\\", "/").toLocaleLowerCase();
   return items.filter((item) => {
@@ -74,7 +86,9 @@ export function filterItems<T extends { name: string; relative_folder?: string; 
       (classification !== "unclassified" && item.classification === classification);
     const itemLabels = item.labels ?? item.shapes?.map((shape) => shape.label) ?? [];
     const matchesLabel = label === "all" || itemLabels.includes(label);
-    if (!matchesQuery || !matchesStatus || !matchesClassification || !matchesLabel) return false;
+    const hasObjects = (item.shapes?.length ?? item.shape_count ?? Number(Boolean(item.has_bbox))) > 0;
+    const matchesObjects = objectFilter === "all" || hasObjects === (objectFilter === "with-objects");
+    if (!matchesQuery || !matchesStatus || !matchesClassification || !matchesLabel || !matchesObjects) return false;
     if (confidence !== "low") return true;
     const minConfidence = item.shapes ? minimumAnnotationConfidence(item.shapes) : item.max_conf || null;
     return minConfidence !== null && minConfidence >= 0 && minConfidence < 0.5;

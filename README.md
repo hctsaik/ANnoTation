@@ -172,9 +172,57 @@ The all-status queue skips items with a saved decision. **回到上次審核** o
 last saved decision for correction. Unsubmitted notes survive navigation during
 the current session.
 
+## X-AnyLabeling and other external tools
+
+In **標注工作台**, use the tool button by the image name to open that image.
+Under **標注設定**, choose X-AnyLabeling, LabelMe, or ISAT-SAM. The app looks for
+an installed executable. You can also save a different path for each tool,
+including a macOS app bundle. X-AnyLabeling opens with the dataset's labels
+and saves annotations beside the image.
+
+The local Python service launches the X-AnyLabeling desktop window on the
+machine running the service. React can use the service from a browser or from
+the NativeApp host. For help installing the desktop tool, see the
+[X-AnyLabeling installation guide](https://xanylabeling.com/docs/x-anylabeling/get_started).
+
+**以 X-AnyLabeling 開啟整個資料集** opens a working copy with the dataset's
+images and labels. The contrast and saturation option enhances those copies.
+Use **同步回原圖** to bring annotations back or **同步並結束** to finish.
+Synchronization preserves the original image bytes and keeps the working copy
+available if an annotation conflict needs manual resolution.
+
+To verify the full desktop flow, build React and run Playwright from `web/` on
+a machine with an active graphical session. Set `ANNOTATION_E2E_XANYLABELING`
+to the console executable from a Python installation of X-AnyLabeling 4.3.4.
+The test draws and saves boxes in the Qt window and checks both single-image
+reload and enhanced-folder synchronization in React.
+
+```bash
+npm --prefix web run build
+cd web
+ANNOTATION_E2E_XANYLABELING=/absolute/path/to/bin/xanylabeling npm run e2e -- xanylabeling.spec.ts
+```
+
+## Additional workspaces
+
+- **資料集 → 資料來源** offers extension selection, an image preview before
+  creating a dataset, and pending VisualLatent handoffs where available.
+- **審核 → 縮圖網格** offers overlays and individual approval and rejection
+  actions without opening the editor.
+- **分析 → 資料集健康度** shows classification distribution, annotation file
+  health, reviewer activity, and export records. **匯出** shows actual split
+  counts and can open a recorded output folder.
+- **資料集 → CIM Service** offers Sync Back, submission history, and local
+  re-ingestion of downloaded batches. It uses the configured target Service.
+- **資料集 → 影片追蹤** takes a local video, propagates manual boxes across a
+  selected frame range, and exports X-AnyLabeling, LabelMe, or ISAT files.
+  Video tracking requires OpenCV in the local Python service environment.
+  DINO tracking additionally needs a compatible local model and runtime.
+
 ## Local model support
 
-In **標注工作台 → AI 預標注**, select either **Ultralytics YOLO** or **自訂 Python**.
+In **標注工作台 → AI 預標注**, select **Ultralytics YOLO**, **PyTorch 分類器**,
+or **自訂 Python**.
 **試看一張範例** shows how suggestions appear on the current image without a
 checkpoint or any saved annotations. **檢查模型設定** checks the selected files
 and Python environment without loading the model or running the script.
@@ -193,7 +241,24 @@ predictions stays unlabelled; use the review stage to confirm negative samples.
 upload limit. Install `requirements-web-ai.txt` in the Python environment running
 the service. ONNX and TensorRT exports depend on compatible runtimes, and TensorRT
 engines require compatible NVIDIA hardware. Ultralytics detection boxes and
-segmentation polygons can use the same preview.
+segmentation polygons can use the same preview. For a YOLO classification
+checkpoint, select **推論類型 → 整張圖片分類**.
+
+**PyTorch 分類器** runs trusted `.pt` or `.pth` TorchScript classifiers and
+torchvision ResNet50 state dictionaries on CPU. The classifier receives a single
+RGB image resized and center cropped to 224 px with ImageNet normalization. A
+TorchScript model should return logits shaped `[1, classes]` or `[classes]`.
+ResNet50 checkpoints can include `class_names` or `labels`. TorchScript models
+can embed a `class_names.json` array. When selecting a model by its original path,
+a same-name `.json` array or `.txt` list can also supply the class names. Without
+names, map numbered outputs to the project's **整張圖片分類** labels in the preview.
+Use a custom Python adapter for architectures or preprocessing that differ.
+
+Classification previews show the predicted class and confidence for each image.
+They skip existing classifications by default and preserve existing geometry.
+Select **推論選項 → 允許更換已有的影像分類** to review a proposed replacement.
+Approved images remain excluded, and changes made after preview require a new
+preview before applying.
 
 **Custom Python** accepts a local `.py` script. In the browser, use **匯入 Python 檔案**
 to copy a stand-alone script into local application data. Use its original path if
@@ -228,6 +293,11 @@ Use `shape_type: "polygon"` with 3–256 vertices for segmentation. Return
 `{"predictions": []}` when nothing is detected. Each script invocation has a
 60-second timeout. An adapter can run a model or call your own inference service,
 provided it returns the same JSON.
+
+For an adapter that classifies the whole image, select **推論類型 → 整張圖片分類**
+and return `{"classification": {"label": "defect", "score": 0.91}}`. Use
+`{"classification": null}` when there is no suggestion. The download button
+offers a runnable example for the selected task.
 
 ## Verification
 

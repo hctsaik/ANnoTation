@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
     exports: vi.fn(),
     exportPreview: vi.fn(),
     remoteDatasets: vi.fn(),
+    pendingLvHandoffs: vi.fn(),
     iwiscTenants: vi.fn(),
     iwiscTasks: vi.fn(),
     registerIwiscTenant: vi.fn(),
@@ -37,7 +38,10 @@ const mocks = vi.hoisted(() => ({
   pickPythonScript: vi.fn(),
 }));
 
-vi.mock("./api", () => ({ api: mocks.api, loadImageUrl: mocks.loadImageUrl, loadThumbnailUrl: mocks.loadThumbnailUrl }));
+vi.mock("./api", () => ({
+  api: mocks.api, loadImageUrl: mocks.loadImageUrl, loadThumbnailUrl: mocks.loadThumbnailUrl,
+  request: vi.fn((path: string) => Promise.resolve(path === "/api/external-tools" ? { paths: {} } : { has_session: false, active: false })),
+}));
 vi.mock("./host", () => ({
   isDesktopHost: () => mocks.desktopHost,
   isNativeAppHost: () => mocks.nativeAppHost,
@@ -62,6 +66,7 @@ describe("ANnoTation workflow shell", () => {
     mocks.nativeAppHost = false;
     localStorage.clear();
     mocks.api.manifests.mockResolvedValue({ manifests: [manifest] });
+    mocks.api.pendingLvHandoffs.mockResolvedValue({ handoffs: [] });
     mocks.api.workspace.mockResolvedValue(workspace);
     mocks.api.detail.mockResolvedValue({ item: itemA, annotation: { version: "2.4.0", shapes: [] } });
     mocks.api.exports.mockResolvedValue({ exports: [] });
@@ -170,7 +175,7 @@ describe("ANnoTation workflow shell", () => {
     expect(mocks.api.uploadLocalModel).toHaveBeenCalledWith(expect.objectContaining({ name: "yolo-local.pt" }));
     expect(mocks.api.previewModel.mock.calls[0][1]).toMatchObject({ provider: "yolo", model_path: `local-model:${"a".repeat(64)}.pt`, model_name: "yolo-local.pt" });
     expect(screen.queryByRole("button", { name: "選擇模型檔案…" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "選擇工具執行檔…" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "選擇工具執行檔…" })).toBeInTheDocument();
   }, 15_000);
 
   it("previews only the selected batch from the filtered scope", async () => {
@@ -220,6 +225,39 @@ describe("ANnoTation workflow shell", () => {
       preview_id: "python-preview", label_map: { "model-scratch": "scratch" }, item_ids: ["img-a"],
     }));
     expect(await screen.findByText(/已套用 1 張/)).toBeInTheDocument();
+  });
+
+  it("maps whole-image model results to classification labels and makes replacement opt-in", async () => {
+    mocks.api.previewModel.mockResolvedValue({
+      preview_id: "classify-preview", model_name: "surface.pth", task: "classification", labels: ["defective"],
+      items: [{ item_id: "img-a", name: "panel-a.png", status: "ready", predictions: [],
+        classification: { label: "defective", score: .93 }, previous_classification: "OK" }],
+    });
+    render(<App />);
+    fireEvent.change(await screen.findByLabelText("模型來源"), { target: { value: "classifier" } });
+    fireEvent.change(screen.getByLabelText("模型檔案路徑"), { target: { value: "/models/surface.pth" } });
+    fireEvent.click(screen.getByText("推論選項", { selector: "summary" }));
+    const overwrite = screen.getByRole("checkbox", { name: "允許更換已有的影像分類" });
+    expect(overwrite).not.toBeChecked();
+    fireEvent.click(overwrite);
+    const previewButton = screen.getByRole("button", { name: "試跑並預覽此圖" });
+    await waitFor(() => expect(previewButton).toBeEnabled());
+    fireEvent.click(previewButton);
+    await waitFor(() => expect(mocks.api.previewModel).toHaveBeenCalledWith("demo", expect.objectContaining({
+      provider: "classifier", task: "classification", existing: "replace",
+    })));
+    const mapping = await screen.findByLabelText(/defective → 整張影像分類/);
+    expect(within(mapping).queryByRole("option", { name: "scratch" })).not.toBeInTheDocument();
+    expect(await screen.findByText("defective · 93%")).toBeInTheDocument();
+    expect(screen.getByText("原有分類：OK")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "套用到 0 張影像" })).toBeDisabled();
+    fireEvent.change(mapping, { target: { value: "label:NG" } });
+    expect(mocks.api.applyModel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "套用到 1 張影像" }));
+    await waitFor(() => expect(mocks.api.applyModel).toHaveBeenCalledWith("demo", {
+      preview_id: "classify-preview", label_map: { defective: "NG" }, item_ids: ["img-a"],
+    }));
+    expect(await screen.findByText(/已套用 1 張（1 個分類）/)).toBeInTheDocument();
   });
 
   it("launches the selected external annotation tool for the current image", async () => {

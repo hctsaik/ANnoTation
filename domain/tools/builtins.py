@@ -49,10 +49,12 @@ class _XAnyLabelingAdapter:
     def launch_file(self, file_path: str, options: dict) -> str | None:
         exe_override = options.get("executable_override")
         exe = self.get_executable(exe_override)
-        cmd = _wdac_safe_command(exe)
+        cmd = _wdac_safe_command(exe) + xany_annotation_args(
+            file_path, str(Path(file_path).parent), options.get("classes_path"),
+        )
         try:
             proc = subprocess.Popen(
-                cmd + ["--filename", file_path, "--output", str(Path(file_path).parent)],
+                cmd,
                 cwd=str(Path(file_path).parent),
                 close_fds=True,
             )
@@ -93,18 +95,17 @@ class _LabelMeAdapter:
     def launch_file(self, file_path: str, options: dict) -> str | None:
         exe = self.get_executable(options.get("executable_override"))
         exe_path = Path(exe)
+        args = [file_path, "--output", str(Path(file_path).with_suffix(".json")), "--nodata", "--autosave"]
+        if classes_path := options.get("classes_path"):
+            args.extend(["--labels", classes_path])
         # Use python -m labelme if python.exe exists alongside the exe
         if exe_path.suffix.lower() not in {"", ".py"}:
             py = exe_path.parent / "python.exe"
-            if py.exists():
-                cmd = [str(py), "-m", "labelme", file_path,
-                       "--output", str(Path(file_path).with_suffix(".json"))]
-            else:
-                cmd = [exe, file_path, "--output", str(Path(file_path).with_suffix(".json"))]
+            cmd = [str(py), "-m", "labelme"] if py.exists() else [exe]
         else:
-            cmd = [exe, file_path, "--output", str(Path(file_path).with_suffix(".json"))]
+            cmd = [exe]
         try:
-            subprocess.Popen(cmd, close_fds=True)
+            subprocess.Popen(cmd + args, close_fds=True)
             return None
         except Exception as exc:
             return str(exc)
@@ -164,6 +165,17 @@ class _IsatAdapter:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def xany_annotation_args(
+    target: str, output: str, classes_path: str | None = None, work_dir: str | None = None,
+) -> list[str]:
+    args = ["--filename", target, "--output", output, "--nodata", "--autosave", "--no-auto-update-check"]
+    if work_dir:
+        args.extend(["--work-dir", work_dir])
+    if classes_path:
+        args.extend(["--labels", classes_path, "--validatelabel", "exact", "--nosortlabels"])
+    return args
 
 
 def _wdac_safe_command(exe: str) -> list[str]:

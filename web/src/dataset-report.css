@@ -1,0 +1,29 @@
+.dataset-report { display: grid; gap: 14px; }
+.dataset-report h1 { margin: 0; font-size: 28px; }
+.dataset-report h2 { margin: 0 0 12px; font-size: 16px; }
+.report-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(115px,1fr)); gap: 8px; margin: 0; padding: 12px; font-size: 13px; }
+.report-metrics > div { padding: 4px 8px; }
+.report-metrics dt, .report-distribution p { color: var(--studio-subtle); }
+.report-metrics dd { margin: 5px 0 0; font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.report-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.report-panel { padding: 14px; }
+.report-rows { margin: 0 0 14px; font-size: 13px; }
+.report-rows > div { display: flex; justify-content: space-between; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.report-rows dd { margin: 0; font-variant-numeric: tabular-nums; }
+.report-distribution h3, .export-history-list h3 { margin: 0 0 6px; font-size: 13px; }
+.report-distribution p, .export-history-list p { margin: 0; font-size: 12px; }
+.report-distribution ul, .export-history-list ul, .report-notes { padding: 0; margin: 0; list-style: none; }
+.report-distribution li { display: grid; grid-template-columns: minmax(0,1fr) minmax(32px,1.8fr) auto; align-items: center; gap: 8px; min-height: 26px; font-size: 12px; }
+.report-distribution li span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.report-distribution meter { width: 100%; }
+.report-distribution meter::-webkit-meter-optimum-value { background: var(--studio-accent); }
+.report-distribution meter::-moz-meter-bar { background: var(--studio-accent); }
+.report-notes li { margin: 7px 0; padding: 6px; border-bottom: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }
+.report-notes p { margin: 4px 0 0; white-space: pre-wrap; }
+.report-panel details, .export-history-list details { margin-top: 10px; font-size: 12px; }
+.report-panel summary, .export-history-list summary { cursor: pointer; }
+.export-history-list .history-row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }
+.export-history-list .history-row > div { min-width: 0; }
+.history-location { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.export-result-report { display: grid; gap: 12px; }
+@media (max-width: 620px) { .report-columns { grid-template-columns: minmax(0,1fr); } }

@@ -24,6 +24,8 @@ from typing import NamedTuple
 import urllib.request
 import urllib.error
 
+from annotation_runtime import shared_root
+
 _HERE = Path(__file__).parent
 
 _cfg_spec = _ilu.spec_from_file_location("_013_config", _HERE / "_config.py")
@@ -31,7 +33,7 @@ _cfg = _ilu.module_from_spec(_cfg_spec)
 _cfg_spec.loader.exec_module(_cfg)
 
 _mdb_spec = _ilu.spec_from_file_location(
-    "_manifest_db", _HERE.parents[3] / "scripts" / "shared" / "_manifest_db.py"
+    "_manifest_db", shared_root() / "_manifest_db.py"
 )
 _mdb = _ilu.module_from_spec(_mdb_spec)
 _mdb_spec.loader.exec_module(_mdb)
@@ -486,7 +488,7 @@ def execute_logic(params: dict) -> dict:
     finished_at = datetime.now(timezone.utc).isoformat()
     _base["finished_at"] = finished_at
 
-    if ok_count > 0 or failed_count > 0:
+    if params.get("record_history", True) and (ok_count > 0 or failed_count > 0):
         if failed_count == 0:
             hist_status = "ok"
         elif ok_count == 0:

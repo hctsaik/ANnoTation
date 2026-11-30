@@ -1,4 +1,4 @@
-import type { Annotation, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, Manifest, RemoteDataset, Workspace } from "./types";
+import type { Annotation, ExportHistoryEntry, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, LocalSourcePreview, Manifest, PendingLvHandoff, RemoteDataset, Workspace } from "./types";
 import { getApiBase } from "./host";
 import type { ModelApplyRequest, ModelApplyResult, ModelPreview, ModelPreviewRequest, ModelSetup } from "./modelPreview";
 
@@ -54,6 +54,9 @@ export const loadThumbnailUrl = (manifestId: string, itemId: string, signal: Abo
 
 export const api = {
   manifests: () => request<{ manifests: Manifest[] }>("/api/manifests"),
+  previewLocalSource: (body: { folder_path: string; recursive: boolean; extensions: string[] }) =>
+    request<LocalSourcePreview>("/api/sources/local/preview", { method: "POST", body: JSON.stringify(body) }),
+  pendingLvHandoffs: () => request<{ handoffs: PendingLvHandoff[] }>("/api/sources/lv/pending"),
   remoteDatasets: (serviceUrl: string) =>
     request<{ datasets: RemoteDataset[] }>(`/api/sources/remote?${new URLSearchParams({ service_url: serviceUrl })}`),
   iwiscTenants: () => request<{ tenants: IwiscTenant[] }>("/api/sources/iwisc/tenants"),
@@ -118,9 +121,13 @@ export const api = {
       body: JSON.stringify(body),
     }),
   exports: (manifestId: string) =>
-    request<{ exports: Array<{ export_id: string; format: string; item_count: number; created_at: string }> }>(
+    request<{ exports: ExportHistoryEntry[] }>(
       `/api/manifests/${encodeURIComponent(manifestId)}/exports`,
     ),
+  revealExport: (manifestId: string, exportId: string) =>
+    request<{ opened: boolean }>(`/api/manifests/${encodeURIComponent(manifestId)}/exports/${encodeURIComponent(exportId)}/reveal`, {
+      method: "POST", body: "{}",
+    }),
   prelabel: (manifestId: string, body: Record<string, unknown>) =>
     request(`/api/manifests/${encodeURIComponent(manifestId)}/prelabel`, {
       method: "POST",

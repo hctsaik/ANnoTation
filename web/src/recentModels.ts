@@ -1,10 +1,11 @@
-import type { ModelSetup } from "./modelPreview";
+import type { ModelSetup, ModelTask } from "./modelPreview";
 
 const STORAGE_KEY = "annotation.recent-models.v1";
 const MAX_MODELS = 8;
 
 export type RecentModel = {
   provider: ModelSetup["provider"];
+  task?: ModelTask;
   source: string;
   name: string;
   pythonPath: string;
@@ -12,13 +13,14 @@ export type RecentModel = {
 };
 
 export function recentModelKey(model: RecentModel) {
-  return JSON.stringify([model.provider, model.source, model.pythonPath]);
+  return JSON.stringify([model.provider, model.task ?? "detection", model.source, model.pythonPath]);
 }
 
 function isRecentModel(value: unknown): value is RecentModel {
   if (!value || typeof value !== "object") return false;
   const model = value as Partial<RecentModel>;
-  return (model.provider === "yolo" || model.provider === "python") &&
+  return (model.provider === "yolo" || model.provider === "classifier" || model.provider === "python") &&
+    (model.task === undefined || model.task === "detection" || model.task === "classification") &&
     typeof model.source === "string" && model.source.length > 0 && model.source.length <= 4096 &&
     typeof model.name === "string" && model.name.length <= 255 &&
     typeof model.pythonPath === "string" && model.pythonPath.length <= 4096 &&
@@ -30,7 +32,7 @@ export function readRecentModels(): RecentModel[] {
     const data: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
     if (!Array.isArray(data)) return [];
     return data.filter(isRecentModel).slice(0, MAX_MODELS)
-      .map(({ provider, source, name, pythonPath, confidence }) => ({ provider, source, name, pythonPath, confidence }));
+      .map(({ provider, task, source, name, pythonPath, confidence }) => ({ provider, task, source, name, pythonPath, confidence }));
   } catch {
     return [];
   }

@@ -312,8 +312,9 @@ test("runs a real local dataset through annotation, review, export, and restart"
   await page.getByRole("button", { name: /檢查並開始匯出/ }).click();
   await expect(page.getByRole("heading", { name: "匯出檢查結果" })).toBeVisible();
   await expect(page.getByText(/Export failed/)).toBeVisible();
+  const latestHistory = page.locator(".export-aside .export-history-list > ul");
   for (const format of ["coco_json", "yolo_txt", "pascal_voc", "imagefolder", "csv"]) {
-    await expect(page.getByText(format, { exact: true })).toBeVisible();
+    await expect(latestHistory.getByText(format, { exact: true })).toBeVisible();
   }
 
   await workflow.getByRole("button", { name: "審核" }).click();
@@ -350,8 +351,9 @@ test("runs a real local dataset through annotation, review, export, and restart"
   await expect(page.getByLabel("審核備註")).toHaveValue("需補標後重送");
   await page.getByRole("button", { name: "清除", exact: true }).click();
   await workflow.getByRole("button", { name: "匯出" }).click();
-  const recentExports = page.locator(".export-aside .history-row");
+  const recentExports = latestHistory.locator(".history-row");
   await expect(recentExports).toHaveCount(5);
+  await expect(page.locator(".export-aside").getByText(/較早的匯出記錄/)).toBeVisible();
   expect(new Set(await recentExports.locator("strong").allTextContents())).toEqual(
     new Set(["coco_json", "yolo_txt", "pascal_voc", "imagefolder", "csv"]),
   );
@@ -632,6 +634,64 @@ test("previews and applies a custom Python batch without touching human labels",
   expect(JSON.parse(await readFile(join(sourceDir, "c.json"), "utf8")).shapes[0].label).toBe("dent");
 });
 
+test("applies a Python whole-image classifier while preserving geometry and human classifications", async ({ page }) => {
+  test.setTimeout(60_000);
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-python-classifier-e2e-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "input images");
+  await mkdir(sourceDir, { recursive: true });
+  for (const name of ["a.png", "b.png"]) await writeFile(join(sourceDir, name), PNG_FIXTURE);
+  const sidecar = JSON.stringify({ imagePath: "a.png", flags: { human: true }, shapes: [
+    { label: "scratch", shape_type: "rectangle", points: [[2, 4], [10, 15]] },
+  ] });
+  await writeFile(join(sourceDir, "a.json"), sidecar);
+  const scriptPath = join(temporaryRoot, "classifier.py");
+  await writeFile(scriptPath, `print('{"classification":{"label":"defective","score":0.93}}')\n`);
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  const workflow = page.getByRole("navigation", { name: "工作流程" });
+  await workflow.getByRole("button", { name: "資料集" }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await expect(page.getByRole("button", { name: /b\.png/ })).toBeVisible();
+  await workflow.getByRole("button", { name: "資料集" }).click();
+  await page.getByRole("button", { name: "標籤管理" }).click();
+  await page.getByLabel("框選標籤").fill("scratch");
+  await page.getByLabel("整張圖片分類").fill("OK\nNG");
+  await page.getByRole("button", { name: /保存工作區設定/ }).click();
+  await expect(page.getByText("工作區設定已保存")).toBeVisible();
+  await workflow.getByRole("button", { name: "標注工作台" }).click();
+  const itemList = page.getByLabel("影像清單", { exact: true });
+  await itemList.getByRole("button", { name: /b\.png/ }).click();
+  await page.getByLabel("分類結果").selectOption("OK");
+  await expect(itemList.getByRole("button", { name: /b\.png/ })).toContainText("OK");
+  await itemList.getByRole("button", { name: /a\.png/ }).click();
+  await expect(page.getByLabel("分類結果")).toHaveValue("");
+
+  const panel = page.getByRole("region", { name: "AI 預標注" });
+  await panel.getByLabel("模型來源").selectOption("python");
+  await panel.getByLabel("推論類型").selectOption("classification");
+  await panel.getByLabel("Python 腳本路徑").fill(scriptPath);
+  await panel.getByLabel("推論範圍").selectOption("filtered");
+  await panel.getByLabel("我信任這個本機腳本並允許執行").check();
+  await panel.getByRole("button", { name: "預覽這批 2 張" }).click();
+  await expect(panel.getByText("defective · 93%")).toBeVisible();
+  await expect(panel.getByText("保留既有影像分類。")).toBeVisible();
+  await expect(page.getByLabel("分類結果")).toHaveValue("");
+  expect(await readFile(join(sourceDir, "a.json"), "utf8")).toBe(sidecar);
+  await panel.getByLabel(/defective → 整張影像分類/).selectOption("label:NG");
+  await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
+  await expect(panel.getByText(/已套用 1 張（1 個分類）/)).toBeVisible();
+  await expect(page.getByLabel("分類結果")).toHaveValue("NG");
+  await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("scratch");
+  await page.reload();
+  await expect(itemList.getByRole("button", { name: /a\.png/ })).toContainText("NG");
+  await expect(itemList.getByRole("button", { name: /b\.png/ })).toContainText("OK");
+  expect(await readFile(join(sourceDir, "a.json"), "utf8")).toBe(sidecar);
+});
+
 test("runs real local YOLO CPU pre-labeling through the NativeApp same-origin React host", async ({ page }) => {
   const modelPath = process.env.ANNOTATION_E2E_YOLO_MODEL;
   const imagePath = process.env.ANNOTATION_E2E_YOLO_IMAGE;
@@ -848,6 +908,11 @@ test("renders every supported local image format and honors recursive scanning",
   await page.getByLabel("資料夾路徑").fill(sourceDir);
   await page.getByLabel("資料集名稱").fill("Recursive image format matrix");
   await page.getByRole("checkbox", { name: "包含子資料夾" }).check();
+  await page.getByRole("button", { name: "掃描預覽" }).click();
+  const preview = page.getByRole("region", { name: "資料來源掃描結果" });
+  await expect(preview.getByRole("status")).toContainText("9 張符合條件");
+  await expect(preview).toContainText("nested/nested.jpeg");
+  await expect(preview.locator("img")).toHaveCount(9);
   await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
 
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();

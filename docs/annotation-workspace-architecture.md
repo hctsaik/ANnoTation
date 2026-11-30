@@ -56,7 +56,7 @@ NativeApp hosts can import a local YOLO model through the same authenticated
 `/api` endpoint; the service writes it in chunks under app-owned data and gives
 React a SHA-256 reference without a filesystem path. NativeApp uses its existing
 same-origin `/api` proxy and `cimHost.chooseFile` folder picker for dataset and
-export folders. External-tool executable selection remains Tauri-only. The
+export folders and external tool executables. The
 synthetic NativeApp bridge browser case exercises the React host contract and
 real local API service, not a packaged NativeApp host. Browser mode keeps its
 Vite proxy and direct path fields.

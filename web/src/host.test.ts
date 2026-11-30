@@ -63,7 +63,6 @@ describe("desktop host bridge", () => {
       directory: false,
       multiple: false,
       defaultPath: undefined,
-      filters: [{ name: "Applications", extensions: ["exe"] }],
     });
   });
 

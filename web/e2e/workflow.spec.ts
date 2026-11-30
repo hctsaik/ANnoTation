@@ -30,6 +30,8 @@ async function stubApi(page: Page) {
     const path = url.pathname;
     const method = request.method();
     if (path === "/api/session") return route.fulfill({ json: { token: "test-token" } });
+    if (path === "/api/external-tools") return route.fulfill({ json: { paths: {} } });
+    if (path.endsWith("/external-tool-session")) return route.fulfill({ json: { active: false, has_session: false } });
     if (path === "/api/manifests" && method === "GET") return route.fulfill({ json: { manifests } });
     if (path === "/api/manifests" && method === "POST") {
       const created = { manifest_id: "new-set", name: "New set", source_type: "folder", created_at: "2026-01-01", item_count: 2 };

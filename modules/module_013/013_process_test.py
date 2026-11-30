@@ -11,9 +11,10 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from annotation_runtime import shared_root
 
 _HERE = Path(__file__).parent
-_SHARED = _HERE.parents[3] / "scripts" / "shared" / "_manifest_db.py"
+_SHARED = shared_root() / "_manifest_db.py"
 
 
 def _load_module(path: Path, name: str):
@@ -26,8 +27,9 @@ def _load_module(path: Path, name: str):
 def _setup_manifest(tmp_path, monkeypatch, manifest_id: str, items: list[dict]) -> tuple:
     cim_log = tmp_path / "cim_log"
     monkeypatch.setenv("CIM_LOG_DIR", str(cim_log))
+    monkeypatch.setenv("APP_DATA_DIR", str(cim_log))
     mdb = _load_module(_SHARED, f"_mdb_{manifest_id}")
-    db_path = cim_log / "db" / "manifest.sqlite"
+    db_path = cim_log / "db" / "annotation-standalone-v1.sqlite"
     mdb.create_manifest(db_path, manifest_id, "test manifest", "folder",
                         {"folder_path": str(tmp_path / "src"), "recursive": False})
     mdb.add_manifest_items(db_path, manifest_id, items)

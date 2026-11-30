@@ -91,6 +91,8 @@ def scan_folder(
     folder_path: str,
     recursive: bool,
     extensions: list[str],
+    *,
+    fingerprint: bool = True,
 ) -> list[dict]:
     """
     掃描資料夾，每個符合副檔名的圖片建立 item dict。
@@ -98,7 +100,7 @@ def scan_folder(
         [{"item_id": uuid4().hex, "file_path": str, "width": int|None,
           "height": int|None, "file_hash": str|None, "metadata": {}}, ...]
     """
-    root = Path(folder_path)
+    root = Path(folder_path).resolve()
     if not root.exists() or not root.is_dir():
         return []
 
@@ -115,7 +117,10 @@ def scan_folder(
             continue
         if fp.suffix.lower() not in ext_set:
             continue
-        abs_path = str(fp.resolve())
+        resolved = fp.resolve()
+        if not resolved.is_relative_to(root):
+            continue
+        abs_path = str(resolved)
         w, h = _image_size(abs_path)
         items.append(
             {
@@ -123,7 +128,7 @@ def scan_folder(
                 "file_path": abs_path,
                 "width": w,
                 "height": h,
-                "file_hash": _md5_prefix(abs_path),
+                "file_hash": _md5_prefix(abs_path) if fingerprint else None,
                 "metadata": {},
             }
         )

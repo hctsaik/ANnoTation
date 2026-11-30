@@ -1,10 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
 import { AnalysisSliceLibrary } from "./AnalysisSliceLibrary";
+import { CimServicePanel } from "./CimServicePanel";
 import { DatasetAnalysis, describeAnalysisFilters } from "./DatasetAnalysis";
+import { DatasetReport, ExportHistory, ExportReport } from "./DatasetReport";
+import { ExternalToolControls } from "./ExternalToolControls";
 import { ItemThumbnail } from "./ItemThumbnail";
 import { ModelPanel } from "./ModelPanel";
+import { ReviewGallery } from "./ReviewGallery";
 import { ReviewProgress, type ReviewFilter } from "./ReviewProgress";
+import { VideoTrackingPanel } from "./VideoTrackingPanel";
 import { api, loadImageUrl } from "./api";
 import { isDesktopHost, isNativeAppHost, pickDirectory, pickExecutable } from "./host";
 import { filterItems } from "./annotationModel";
@@ -12,7 +17,7 @@ import { downloadAnalysisCsv } from "./analysisCsv";
 import { analyzeDataset, EMPTY_ANALYSIS_FILTERS, type AnalysisFilters } from "./datasetAnalysisModel";
 import type { SavedAnalysisSlice } from "./savedAnalysisSlices";
 import type { ModelOverlay } from "./modelPreview";
-import type { Annotation, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, Manifest, RemoteDataset, Stage, Workspace } from "./types";
+import type { Annotation, ExportHistoryEntry, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LocalSourcePreview, Manifest, PendingLvHandoff, RemoteDataset, Stage, Workspace } from "./types";
 
 const STAGES: Array<{ id: Stage; label: string }> = [
   { id: "data", label: "資料集" },
@@ -41,6 +46,10 @@ const EXPORT_EXCLUSION: Record<string, string> = {
 };
 
 const REVIEW_ADVANCE_KEY = "annotation-review-auto-advance";
+const ANNOTATION_ADVANCE_KEY = "annotation-save-auto-advance";
+const LOCAL_IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"];
+const TOOL_NAMES: Record<string, string> = { "x-anylabeling": "X-AnyLabeling", labelme: "LabelMe", isat: "ISAT-SAM" };
+type DataPanel = "source" | "labels" | "cim" | "video";
 const REVIEW_STATUS_LABELS = { pending: "待審查", approved: "已核准", rejected: "已退回" };
 
 function lines(value: string) {
@@ -67,6 +76,7 @@ export default function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [stage, setStage] = useState<Stage>("workspace");
   const [analysisVisited, setAnalysisVisited] = useState(false);
+  const [analysisPanel, setAnalysisPanel] = useState<"samples" | "report">("samples");
   const [analysisFilters, setAnalysisFilters] = useState<AnalysisFilters>(EMPTY_ANALYSIS_FILTERS);
   const [analysisScope, setAnalysisScope] = useState<{ ids: ReadonlySet<string>; name?: string } | null>(null);
   const [analysisSelectedId, setAnalysisSelectedId] = useState("");
@@ -75,11 +85,16 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [panel, setPanel] = useState<"source" | "labels">("source");
+  const [panel, setPanel] = useState<DataPanel>("source");
+  const [videoVisited, setVideoVisited] = useState(false);
+  const [videoDirty, setVideoDirty] = useState(false);
   const [sourceMode, setSourceMode] = useState<"local" | "remote" | "iwisc">("local");
   const [folderPath, setFolderPath] = useState("");
   const [datasetName, setDatasetName] = useState("");
   const [recursive, setRecursive] = useState(true);
+  const [imageExtensions, setImageExtensions] = useState(LOCAL_IMAGE_EXTENSIONS);
+  const [localSourcePreview, setLocalSourcePreview] = useState<{ key: string; result: LocalSourcePreview } | null>(null);
+  const [pendingLvHandoffs, setPendingLvHandoffs] = useState<PendingLvHandoff[]>([]);
   const [remoteServiceUrl, setRemoteServiceUrl] = useState("");
   const [remoteDatasets, setRemoteDatasets] = useState<RemoteDataset[]>([]);
   const [remoteDatasetId, setRemoteDatasetId] = useState("");
@@ -106,6 +121,8 @@ export default function App() {
   const [imageUrl, setImageUrl] = useState("");
   const [dirty, setDirty] = useState(false);
   const annotationSaveInFlight = useRef(false);
+  const backgroundRefreshInFlight = useRef(false);
+  const backgroundRefreshScope = useRef({ manifestId: "", selectedId: "", blocked: true });
   const lastImageByManifest = useRef(new Map<string, string>());
   const [search, setSearch] = useState("");
   const searchInput = useRef<HTMLInputElement>(null);
@@ -113,6 +130,7 @@ export default function App() {
   const [classificationFilter, setClassificationFilter] = useState("all");
   const [confidenceFilter, setConfidenceFilter] = useState("all");
   const [labelFilter, setLabelFilter] = useState("all");
+  const [reviewObjectFilter, setReviewObjectFilter] = useState("all");
   const [page, setPage] = useState(0);
   const [labelsText, setLabelsText] = useState("");
   const [classificationLabelsText, setClassificationLabelsText] = useState("");
@@ -122,6 +140,8 @@ export default function App() {
   const [reviewComment, setReviewComment] = useState("");
   const reviewDrafts = useRef(new Map<string, string>());
   const [reviewAutoAdvance, setReviewAutoAdvance] = useState(() => localStorage.getItem(REVIEW_ADVANCE_KEY) === "true");
+  const [annotationAutoAdvance, setAnnotationAutoAdvance] = useState(() => localStorage.getItem(ANNOTATION_ADVANCE_KEY) === "true");
+  const [reviewGallery, setReviewGallery] = useState(false);
   const [lastReview, setLastReview] = useState<{ manifestId: string; itemId: string; name: string } | null>(null);
   const reviewWriteInFlight = useRef(false);
   const itemSidebar = useRef<HTMLElement>(null);
@@ -142,7 +162,7 @@ export default function App() {
   const checkedExportRevision = useRef("");
   const [exportScopeError, setExportScopeError] = useState("");
   const [exportScopeRefresh, setExportScopeRefresh] = useState(0);
-  const [exportHistory, setExportHistory] = useState<Array<{ export_id: string; format: string; item_count: number; created_at: string }>>([]);
+  const [exportHistory, setExportHistory] = useState<ExportHistoryEntry[]>([]);
 
   async function choosePath(kind: "dataset" | "export" | "tool") {
     try {
@@ -174,13 +194,13 @@ export default function App() {
 
   useEffect(() => {
     const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
-      if (!dirty && !reviewDrafts.current.size) return;
+      if (!dirty && !videoDirty && !reviewDrafts.current.size) return;
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", warnBeforeLeaving);
     return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
-  }, [dirty]);
+  }, [dirty, videoDirty]);
 
   useEffect(() => {
     let pendingFocus = 0;
@@ -308,11 +328,28 @@ export default function App() {
     api.labels(manifestId).then(setLabelAnalysis).catch((reason: unknown) => setError(shortError(reason)));
   }, [manifestId, panel, stage]);
 
+  useEffect(() => {
+    if (stage !== "data" || panel !== "source" || sourceMode !== "local") return;
+    let active = true;
+    api.pendingLvHandoffs().then(({ handoffs }) => {
+      if (active) setPendingLvHandoffs(handoffs ?? []);
+    }).catch(() => {
+      if (active) setPendingLvHandoffs([]);
+    });
+    return () => { active = false; };
+  }, [stage, panel, sourceMode]);
+
   useLayoutEffect(() => {
     document.scrollingElement?.scrollTo?.(0, stage === "analysis" ? analysisScrollTop.current : 0);
   }, [stage, manifestId]);
 
+  useLayoutEffect(() => {
+    backgroundRefreshScope.current = { manifestId, selectedId, blocked: stage !== "workspace" || busy || dirty };
+  }, [stage, manifestId, selectedId, busy, dirty]);
+
   const allItems = workspace?.items ?? NO_ITEMS;
+  const localSourceKey = JSON.stringify([folderPath.trim(), recursive, imageExtensions]);
+  const sourcePreview = localSourcePreview?.key === localSourceKey ? localSourcePreview.result : null;
   const analysisSlice = analysisScope?.ids ?? null;
   const analysis = useMemo(() => analysisVisited
     ? analyzeDataset(allItems, analysisFilters, analysisSlice ?? undefined)
@@ -323,8 +360,8 @@ export default function App() {
     [allItems, analysisSlice],
   );
   const filteredItems = useMemo(
-    () => filterItems(scopedItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter),
-    [scopedItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter],
+    () => filterItems(scopedItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter, reviewObjectFilter),
+    [scopedItems, search, statusFilter, classificationFilter, confidenceFilter, labelFilter, reviewObjectFilter],
   );
   const pageSize = 20;
   const pageCount = Math.max(1, Math.ceil(filteredItems.length / pageSize));
@@ -376,7 +413,7 @@ export default function App() {
   }, [stage, selectedId, listPage]);
 
   useEffect(() => {
-    if (stage !== "review") return;
+    if (stage !== "review" || reviewGallery) return;
     const reviewShortcut = (event: KeyboardEvent) => {
       if (!reviewReady || busy || event.defaultPrevented || event.isComposing || event.repeat
         || event.ctrlKey || event.metaKey || event.altKey || !event.shiftKey) return;
@@ -391,6 +428,31 @@ export default function App() {
     };
     window.addEventListener("keydown", reviewShortcut);
     return () => window.removeEventListener("keydown", reviewShortcut);
+  });
+
+  useEffect(() => {
+    if (stage !== "workspace" || busy || linkedTaskCompleted) return;
+    const annotationShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, dialog[open]"))) return;
+      const key = event.key.toLowerCase();
+      if (["n", "j", "pagedown", "p", "k", "pageup"].includes(key)) {
+        const item = ["n", "j", "pagedown"].includes(key) ? nextItem : previousItem;
+        if (item) {
+          event.preventDefault();
+          chooseItem(item.item_id);
+        }
+        return;
+      }
+      const label = /^[1-9]$/.test(key) ? workspace?.classification_labels[Number(key) - 1] : undefined;
+      if (label && selectedDetailReady && !dirty && !(target instanceof HTMLElement && target.closest(".canvas-panel"))) {
+        event.preventDefault();
+        void saveClassification(label, true);
+      }
+    };
+    window.addEventListener("keydown", annotationShortcut);
+    return () => window.removeEventListener("keydown", annotationShortcut);
   });
 
   async function refreshWorkspace(id = manifestId, resetCanvas = true) {
@@ -414,6 +476,37 @@ export default function App() {
     }
   }
 
+  async function refreshExternalAnnotations() {
+    const scope = backgroundRefreshScope.current;
+    if (scope.blocked || !scope.manifestId || backgroundRefreshInFlight.current) return;
+    backgroundRefreshInFlight.current = true;
+    const isCurrent = () => backgroundRefreshScope.current === scope;
+    try {
+      const value = await api.workspace(scope.manifestId, {});
+      if (!isCurrent()) return;
+      const before = workspace?.items.find((item) => item.item_id === scope.selectedId);
+      const after = value.items.find((item) => item.item_id === scope.selectedId);
+      const shapesChanged = JSON.stringify(before?.shapes) !== JSON.stringify(after?.shapes);
+      const selectedChanged = shapesChanged || before?.classification !== after?.classification ||
+        before?.review_status !== after?.review_status || before?.review_comment !== after?.review_comment;
+      const refreshed = selectedChanged && after ? await api.detail(scope.manifestId, scope.selectedId) : null;
+      if (!isCurrent()) return;
+      if (JSON.stringify(workspace) !== JSON.stringify(value)) {
+        setWorkspace(value);
+        setManifests((previous) => previous.map((item) => item.manifest_id === scope.manifestId ? { ...item, item_count: value.total } : item));
+        markReviewConfirmed(false);
+      }
+      if (refreshed) {
+        setDetail(refreshed);
+        setClassification(refreshed.item.classification ?? "");
+        setReviewComment(reviewDrafts.current.get(`${scope.manifestId}:${scope.selectedId}`) ?? refreshed.item.review_comment ?? "");
+        if (shapesChanged) setCanvasRevision((current) => current + 1);
+      }
+    } finally {
+      backgroundRefreshInFlight.current = false;
+    }
+  }
+
   async function persistCurrentAnnotation() {
     if (!dirty) return;
     if (!manifestId || !detail || detail.item.item_id !== selectedId || linkedTaskCompleted) {
@@ -429,6 +522,8 @@ export default function App() {
       has_bbox: annotation.shapes.some((shape) => shape.shape_type === "rectangle"),
       shape_count: saved.shape_count,
       shapes: annotation.shapes,
+      annotation_file_state: saved.shape_count > 0 ? "present" as const : "empty" as const,
+      annotation_modified_at: new Date().toISOString(),
       labels: [...new Set(annotation.shapes.map((shape) => shape.label).filter(Boolean))],
       max_conf: annotation.shapes.reduce((max, shape) => Math.max(max, Number(shape.score) || 0), 0),
       ...(saved.review_status && {
@@ -541,7 +636,7 @@ export default function App() {
     try {
       const selectedRemote = remoteDatasets.find((item) => item.dataset_id === remoteDatasetId);
       const params = sourceMode === "local"
-        ? { mode: "local", folder_path: folderPath, manifest_name: datasetName, recursive }
+        ? { mode: "local", folder_path: folderPath, manifest_name: datasetName, recursive, extensions: imageExtensions }
         : sourceMode === "remote"
           ? {
             mode: "remote",
@@ -574,6 +669,21 @@ export default function App() {
     }
   }
 
+  async function previewLocalFolder() {
+    if (!folderPath.trim() || !imageExtensions.length || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.previewLocalSource({ folder_path: folderPath, recursive, extensions: imageExtensions });
+      setLocalSourcePreview({ key: localSourceKey, result });
+    } catch (reason) {
+      setLocalSourcePreview(null);
+      setError(shortError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function loadRemoteDatasets() {
     setBusy(true);
     setError("");
@@ -585,6 +695,23 @@ export default function App() {
     } catch (reason) {
       setRemoteDatasets([]);
       setRemoteDatasetId("");
+      setError(shortError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openImportedDataset(manifest: Pick<Manifest, "manifest_id" | "name">) {
+    if (busy || dirty) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.manifests();
+      setManifests(result.manifests);
+      activateManifest(manifest.manifest_id);
+      setStage("workspace");
+      setNotice(`已開啟「${manifest.name}」`);
+    } catch (reason) {
       setError(shortError(reason));
     } finally {
       setBusy(false);
@@ -665,8 +792,9 @@ export default function App() {
     }
   }
 
-  async function saveClassification(label: string) {
-    if (!manifestId || !selectedId || !selectedDetailReady || linkedTaskCompleted) return;
+  async function saveClassification(label: string, advance = false) {
+    if (!manifestId || !selectedId || !selectedDetailReady || linkedTaskCompleted || busy) return;
+    setBusy(true);
     setClassification(label);
     try {
       await api.saveClassification(manifestId, selectedId, label);
@@ -675,8 +803,18 @@ export default function App() {
         items: current.items.map((item) => item.item_id === selectedId ? { ...item, classification: label, has_classification: Boolean(label) } : item),
       } : current);
       markReviewConfirmed(false);
+      if (advance) {
+        const target = filteredItems.find((item, index) => index > selectedQueueIndex && item.item_id !== selectedId && !item.has_classification);
+        if (target) {
+          selectItem(target.item_id, filteredItems.indexOf(target));
+          setNotice(`已設定分類「${label}」，已開啟 ${imageDisplayName(target)}`);
+        }
+      }
     } catch (reason) {
+      setClassification(classification);
       setError(shortError(reason));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -693,7 +831,7 @@ export default function App() {
 
   function selectReviewScope(filter: ReviewFilter) {
     const nextFilter = filter === statusFilter ? "all" : filter;
-    const queue = filterItems(scopedItems, search, nextFilter, classificationFilter, confidenceFilter, labelFilter);
+    const queue = filterItems(scopedItems, search, nextFilter, classificationFilter, confidenceFilter, labelFilter, reviewObjectFilter);
     const position = queue.findIndex((item) => item.item_id === selectedId);
     void afterSavingAnnotation(() => {
       setStatusFilter(nextFilter);
@@ -702,27 +840,34 @@ export default function App() {
     }, "切換審核清單前無法保存");
   }
 
-  async function updateReview(status: "approved" | "rejected" | "pending", negative = false) {
-    if (!manifestId || !selectedId || !currentItem || !reviewReady || busy || reviewWriteInFlight.current) return;
+  async function updateReview(status: "approved" | "rejected" | "pending", negative = false, galleryItemId?: string) {
+    const item = galleryItemId ? scopedItems.find((candidate) => candidate.item_id === galleryItemId) : currentItem;
+    if (!manifestId || !item || busy || dirty || linkedTaskCompleted || reviewWriteInFlight.current || (!galleryItemId && !reviewReady)) return;
+    const itemId = item.item_id;
+    const isSelected = itemId === selectedId;
+    const draftKey = `${manifestId}:${itemId}`;
+    const comment = reviewDrafts.current.get(draftKey) ?? (isSelected && selectedDetailReady ? reviewComment : item.review_comment ?? "");
     reviewWriteInFlight.current = true;
     setBusy(true);
     setError("");
     try {
       const result = negative
-        ? await api.review(manifestId, selectedId, status, reviewComment, true)
-        : await api.review(manifestId, selectedId, status, reviewComment);
+        ? await api.review(manifestId, itemId, status, comment, true)
+        : await api.review(manifestId, itemId, status, comment);
       const review = {
         review_status: status,
-        review_comment: result.comment ?? reviewComment,
+        review_comment: result.comment ?? comment,
         review_negative: Boolean(result.review_negative),
         reviewer: result.reviewer,
         reviewed_at: result.timestamp,
-        has_annotation: (currentItem.shape_count ?? detail?.annotation.shapes.length ?? 0) > 0 || Boolean(result.review_negative),
+        has_annotation: (item.shape_count ?? item.shapes?.length ?? (isSelected ? detail?.annotation.shapes.length : 0) ?? 0) > 0 || Boolean(result.review_negative),
       };
-      const applyReview = (item: Item) => item.item_id === selectedId ? { ...item, ...review } : item;
-      reviewDrafts.current.delete(reviewDraftKey);
-      setReviewComment(review.review_comment);
-      setDetail((current) => current?.item.item_id === selectedId ? { ...current, item: { ...current.item, ...review } } : current);
+      const applyReview = (candidate: Item) => candidate.item_id === itemId ? { ...candidate, ...review } : candidate;
+      reviewDrafts.current.delete(draftKey);
+      if (isSelected) {
+        setReviewComment(review.review_comment);
+        setDetail((current) => current?.item.item_id === itemId ? { ...current, item: { ...current.item, ...review } } : current);
+      }
       setWorkspace((current) => {
         if (!current || current.manifest_id !== manifestId) return current;
         const items = current.items.map(applyReview);
@@ -731,9 +876,9 @@ export default function App() {
       });
       markReviewConfirmed(false);
       const message = negative ? "已確認為負樣本" : status === "approved" ? "已核准這張圖片" : status === "rejected" ? "已退回這張圖片" : "已重設為待審";
-      if (status !== "pending") setLastReview({ manifestId, itemId: selectedId, name: imageDisplayName(currentItem) });
-      if (reviewAutoAdvance && status !== "pending") {
-        const queue = filterItems(scopedItems.map(applyReview), search, statusFilter, classificationFilter, confidenceFilter, labelFilter);
+      if (status !== "pending") setLastReview({ manifestId, itemId, name: imageDisplayName(item) });
+      if (reviewAutoAdvance && !galleryItemId && status !== "pending") {
+        const queue = filterItems(scopedItems.map(applyReview), search, statusFilter, classificationFilter, confidenceFilter, labelFilter, reviewObjectFilter);
         const pendingOnly = statusFilter === "all" || statusFilter === "review-pending";
         const candidates = queue.filter((item) => item.item_id !== selectedId &&
           (!pendingOnly || !item.review_status || item.review_status === "pending"));
@@ -754,6 +899,19 @@ export default function App() {
       reviewWriteInFlight.current = false;
       setBusy(false);
     }
+  }
+
+  function saveFromEditor() {
+    void afterSavingAnnotation(() => {
+      if (stage === "workspace" && annotationAutoAdvance && nextItem) {
+        selectItem(nextItem.item_id, filteredItems.indexOf(nextItem));
+      }
+    }, "保存標注失敗");
+  }
+
+  function changeAnnotationAdvance(enabled: boolean) {
+    setAnnotationAutoAdvance(enabled);
+    localStorage.setItem(ANNOTATION_ADVANCE_KEY, String(enabled));
   }
 
   async function updateLabels(action: string, body: Record<string, unknown>, onSuccess?: () => void) {
@@ -803,6 +961,16 @@ export default function App() {
 
   function toggleFormat(format: string) {
     setExportFormats((current) => current.includes(format) ? current.filter((item) => item !== format) : [...current, format]);
+  }
+
+  async function revealExport(exportId: string) {
+    if (busy || !manifestId) return;
+    setError("");
+    try {
+      await api.revealExport(manifestId, exportId);
+    } catch (reason) {
+      setError(shortError(reason));
+    }
   }
 
   async function exportDataset() {
@@ -860,17 +1028,21 @@ export default function App() {
     setClassificationFilter("all");
     setConfidenceFilter("all");
     setLabelFilter("all");
+    setReviewObjectFilter("all");
   }
 
-  function changeStage(next: Stage, nextPanel?: "source" | "labels") {
+  function changeStage(next: Stage, nextPanel?: DataPanel) {
     if (next === stage && !nextPanel) return;
-    if (stage === "analysis" && (analysisSlice || scopeChips.length) && (next === "workspace" || next === "review")) {
+    if (stage === "analysis" && (analysisSlice || (analysisPanel === "samples" && scopeChips.length)) && (next === "workspace" || next === "review")) {
       openAnalysisSlice(next);
       return;
     }
     void afterSavingAnnotation(() => {
       if (stage === "analysis") rememberAnalysisScroll();
-      if (next === "analysis") setAnalysisVisited(true);
+      if (next === "analysis") {
+        setAnalysisVisited(true);
+        if (analysisSlice) setAnalysisPanel("samples");
+      }
       setStage(next);
       if (nextPanel) setPanel(nextPanel);
       clearFilters();
@@ -958,7 +1130,7 @@ export default function App() {
         !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s" ||
         (stage !== "workspace" && stage !== "review") || !dirty) return;
       event.preventDefault();
-      if (!busy && !linkedTaskCompleted) void afterSavingAnnotation(() => {}, "保存標注失敗");
+      if (!busy && !linkedTaskCompleted) saveFromEditor();
     }}>
       <header className="topbar">
         <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">A</div><strong>ANnoTation</strong></div>
@@ -978,7 +1150,14 @@ export default function App() {
         {busy && <div className="busy-line" aria-label="處理中"><span /></div>}
 
         {analysis && <div hidden={stage !== "analysis"}>
-          <DatasetAnalysis key={manifestId} manifestId={manifestId} result={analysis} active={stage === "analysis"}
+          {manifestId && <nav className="subnav analysis-subnav" aria-label="分析檢視">
+            <button className={analysisPanel === "samples" ? "selected" : ""} aria-pressed={analysisPanel === "samples"}
+              onClick={() => setAnalysisPanel("samples")} type="button">樣本分析</button>
+            <button className={analysisPanel === "report" ? "selected" : ""} aria-pressed={analysisPanel === "report"}
+              onClick={() => setAnalysisPanel("report")} type="button">資料集健康度</button>
+          </nav>}
+          <div hidden={Boolean(manifestId) && analysisPanel !== "samples"}>
+          <DatasetAnalysis key={manifestId} manifestId={manifestId} result={analysis} active={stage === "analysis" && analysisPanel === "samples"}
             filters={analysisFilters} selectedId={analysisSelectedId || selectedId} busy={busy} thumbnailRevision={thumbnailRevision}
             pinned={Boolean(analysisSlice)} onReleaseSlice={releaseAnalysisSlice}
             onFiltersChange={(filters) => { setAnalysisFilters(filters); setAnalysisScope(null); }}
@@ -988,22 +1167,56 @@ export default function App() {
             savedSlices={manifestId && <AnalysisSliceLibrary manifestId={manifestId} count={analysis.samples.length}
               busy={busy} capture={captureAnalysisSlice} onLoad={restoreAnalysisSlice} />}
             onExport={exportAnalysisSlice} onOpenData={() => changeStage("data")} />
+          </div>
+          {manifestId && analysisPanel === "report" && <DatasetReport items={allItems} entries={exportHistory}
+            busy={busy} onReveal={(id) => void revealExport(id)} />}
         </div>}
 
         {stage === "data" && <section className="page-section">
           <div className="page-heading"><div><h1>資料集與標籤</h1><p className="page-description">建立本機影像資料集，設定標注類別。</p></div></div>
-          <div className="subnav"><button className={panel === "source" ? "selected" : ""} onClick={() => setPanel("source")} type="button">資料來源</button><button className={panel === "labels" ? "selected" : ""} onClick={() => setPanel("labels")} type="button">標籤管理</button></div>
-          {panel === "source" ? <div className="data-layout">
+          <div className="subnav data-subnav"><button className={panel === "source" ? "selected" : ""} onClick={() => setPanel("source")} type="button">資料來源</button><button className={panel === "labels" ? "selected" : ""} onClick={() => setPanel("labels")} type="button">標籤管理</button><button className={panel === "cim" ? "selected" : ""} onClick={() => setPanel("cim")} type="button">CIM Service</button><button className={panel === "video" ? "selected" : ""} onClick={() => { setVideoVisited(true); setPanel("video"); }} type="button">影片追蹤</button></div>
+          {panel === "video" ? null : panel === "cim" ? <CimServicePanel manifestId={manifestId} manifestName={currentManifest?.name}
+            disabled={busy || dirty} onManifestCreated={(manifest) => void openImportedDataset(manifest)} /> : panel === "source" ? <div className="data-layout">
             <section className="card source-card"><div className="card-title"><span className="card-icon mint">＋</span><div><h2>{sourceMode === "local" ? "新增本機資料集" : sourceMode === "remote" ? "從遠端 Service 載入資料集" : "載入 iWISC 標註任務"}</h2><p>{sourceMode === "local" ? "選擇含有圖片的資料夾作為工作來源" : sourceMode === "remote" ? "先連線取得資料集清單，再下載選取的資料集" : "選擇外部系統與任務，認領後將影像載入本機工作區"}</p></div></div>
               <form onSubmit={createDataset} className="form-stack">
                 <label>來源類型<select aria-label="來源類型" value={sourceMode} onChange={(event) => { const value = event.target.value as "local" | "remote" | "iwisc"; setSourceMode(value); setRemoteDatasets([]); setRemoteDatasetId(""); setIwiscTasks([]); setIwiscTasksLoaded(false); setSelectedIwiscAntId(""); }}><option value="local">本機資料夾</option><option value="remote">遠端 Service</option><option value="iwisc">iWISC 任務</option></select></label>
                 {sourceMode === "local" ? <>
+                  {pendingLvHandoffs.length > 0 && <label>VisualLatent 待處理交辦<select aria-label="VisualLatent 待處理交辦"
+                    value={pendingLvHandoffs.find((handoff) => handoff.folder_path === folderPath)?.id ?? ""}
+                    onChange={(event) => {
+                      const handoff = pendingLvHandoffs.find((entry) => entry.id === event.target.value);
+                      if (handoff) { setFolderPath(handoff.folder_path); setDatasetName(handoff.name); }
+                    }}>
+                    <option value="" disabled>選擇一批交辦以填入資料夾</option>
+                    {pendingLvHandoffs.map((handoff) => <option key={handoff.id} value={handoff.id}>{handoff.name}{handoff.task ? ` · ${handoff.task}` : ""}{handoff.count != null ? ` · ${handoff.count} 張` : ""}</option>)}
+                  </select></label>}
                   <label>資料夾路徑<input value={folderPath} onChange={(event) => setFolderPath(event.target.value)} placeholder="貼上本機影像資料夾路徑" required /></label>
                   {folderPickerHost && <button className="secondary-button" type="button" onClick={() => void choosePath("dataset")}>選擇影像資料夾…</button>}
                   <p className="field-help">圖片路徑只在本機服務中使用，不會傳送到外部伺服器。</p>
                   <label>資料集名稱<input value={datasetName} onChange={(event) => setDatasetName(event.target.value)} placeholder="留空時使用資料夾名稱" /></label>
                   <label className="checkbox-row"><input type="checkbox" checked={recursive} onChange={(event) => setRecursive(event.target.checked)} /><span>包含子資料夾</span></label>
-                  <div className="supported-types"><span>支援格式</span><div>{["JPG", "PNG", "BMP", "WEBP", "TIFF"].map((item) => <b key={item}>{item}</b>)}</div></div>
+                  <details className="local-source-formats">
+                    <summary>掃描格式 · 已選 {imageExtensions.length} 種</summary>
+                    <fieldset><legend className="visually-hidden">允許的圖片副檔名</legend>
+                      {LOCAL_IMAGE_EXTENSIONS.map((extension) => <label className="checkbox-row" key={extension}>
+                        <input type="checkbox" checked={imageExtensions.includes(extension)} onChange={(event) => {
+                          const checked = event.target.checked;
+                          setImageExtensions((current) => checked ? [...current, extension] : current.filter((value) => value !== extension));
+                        }} />{extension.toUpperCase()}
+                      </label>)}
+                    </fieldset>
+                  </details>
+                  <button className="quiet-button" type="button" disabled={busy || !folderPath.trim() || !imageExtensions.length}
+                    onClick={() => void previewLocalFolder()}>掃描預覽</button>
+                  {sourcePreview && <section className="local-source-preview" aria-label="資料來源掃描結果">
+                    <p role="status">{sourcePreview.total.toLocaleString()} 張符合條件{sourcePreview.unreadable > 0 ? ` · ${sourcePreview.unreadable} 張無法讀取` : ""}</p>
+                    {sourcePreview.total > 0 && <small>{Object.entries(sourcePreview.formats).map(([extension, count]) => `${extension.toUpperCase()} ${count.toLocaleString()}`).join(" · ")}</small>}
+                    {sourcePreview.total === 0 && <p>沒有找到符合的圖片。請確認副檔名或包含子資料夾的選項。</p>}
+                    <div className="source-preview-grid">{sourcePreview.samples.map((sample) => <figure key={sample.path}>
+                      <div>{sample.jpeg ? <img alt="" src={`data:image/jpeg;base64,${sample.jpeg}`} /> : <span>無法預覽</span>}</div>
+                      <figcaption title={sample.path}>{sample.path}</figcaption>
+                    </figure>)}</div>
+                  </section>}
                 </> : sourceMode === "remote" ? <>
                   <label>Service Base URL<input aria-label="Service Base URL" type="url" value={remoteServiceUrl} onChange={(event) => { setRemoteServiceUrl(event.target.value); setRemoteDatasets([]); setRemoteDatasetId(""); }} placeholder="http://api.internal:8080" required /></label>
                   <button className="secondary-button" type="button" onClick={() => void loadRemoteDatasets()} disabled={busy || !remoteServiceUrl.trim()}>載入資料集清單</button>
@@ -1053,7 +1266,7 @@ export default function App() {
             <section className="card label-config"><div className="section-title"><div><h2>類別設定</h2><p>供 Canvas 標注工具與快速分類使用</p></div></div>
               <label>框選標籤<textarea rows={7} value={labelsText} onChange={(event) => setLabelsText(event.target.value)} placeholder={'scratch\ndent\nstain'} /></label><span className="field-help">每行一個類別名稱。既有多邊形與其他形狀會在編輯矩形框時保留。</span>
               <label>整張圖片分類<textarea rows={5} value={classificationLabelsText} onChange={(event) => setClassificationLabelsText(event.target.value)} placeholder={'OK\nNG\n待確認'} /></label>
-              <label>外部標注工具<select value={tool} onChange={(event) => setTool(event.target.value)}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label>
+              <label>外部標注工具<select value={tool} onChange={(event) => { setTool(event.target.value); setToolExecutable(""); }}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label>
               <label>工具執行檔路徑（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="留空時使用系統已安裝的工具" /></label>
               <button className="primary-button" disabled={!manifestId || busy} onClick={() => void saveSettings()} type="button">保存工作區設定 <span>→</span></button>
             </section>
@@ -1068,6 +1281,9 @@ export default function App() {
           </div>}
         </section>}
 
+        {videoVisited && <div className="page-section" hidden={stage !== "data" || panel !== "video"}>
+          <VideoTrackingPanel onDirtyChange={setVideoDirty} />
+        </div>}
         {(stage === "workspace" || stage === "review") && <section className="workbench-page">
           <div className="workbench-heading"><div><h1>{stage === "workspace" ? "標注工作台" : "審核佇列"}</h1>
             {stage === "workspace" && manifestId && !analysisSlice && <div className="workbench-totals" aria-label="資料集進度">
@@ -1079,6 +1295,10 @@ export default function App() {
               void refreshWorkspace().then(() => setThumbnailRevision((current) => current + 1));
             }} disabled={!manifestId || busy || dirty} type="button">↻ 重新掃描</button>
             {stage === "workspace" && manifestId && <button className="quiet-button canvas-focus-toggle" aria-pressed={canvasFocus} aria-controls="annotation-workbench" onClick={() => setCanvasFocus((value) => !value)} disabled={busy} type="button">{canvasFocus ? "還原工作台" : "專注畫布"}</button>}
+            {stage === "review" && manifestId && <button className="quiet-button" type="button" aria-pressed={reviewGallery} disabled={busy}
+              onClick={() => void afterSavingAnnotation(() => setReviewGallery((value) => !value), "切換審核版面前無法保存")}>
+              {reviewGallery ? "逐張審核" : "縮圖網格"}
+            </button>}
           </div></div>
           {analysisSlice && <div className="analysis-scope" aria-label="目前分析切片">
             <div className="analysis-scope-info">
@@ -1110,27 +1330,41 @@ export default function App() {
           {!manifestId ? <div className="empty-state"><span>▦</span><h2>先建立或選擇資料集</h2><p>到「資料集」加入本機影像資料夾。</p><button className="primary-button" onClick={() => changeStage("data")} type="button">前往資料集 <span>→</span></button></div> : <>
             {stage === "review" && <ReviewProgress total={analysisSlice ? scopedItems.length : imageCount} pending={pendingInScope} approved={approvedInScope} rejected={rejectedInScope} filter={statusFilter} busy={busy} onFilter={selectReviewScope} />}
 
-            <div id="annotation-workbench" className={`workbench-grid${stage === "review" ? " review-workbench" : canvasFocus ? " canvas-focus" : ""}`}>
+            <div id="annotation-workbench" className={`workbench-grid${stage === "review" ? reviewGallery ? " review-workbench gallery-layout" : " review-workbench" : canvasFocus ? " canvas-focus" : ""}`}>
               <aside className="item-sidebar card" ref={itemSidebar}>
                 <div className="item-sidebar-header"><div><h2>{stage === "review" ? "審核清單" : "影像清單"}</h2><span aria-live="polite">{filteredItems.length} 張符合條件</span></div>{search && <button className="icon-button" onClick={() => { setSearch(""); setPage(0); }} aria-label="清除搜尋" type="button">×</button>}</div>
                 <label className="search-box"><span aria-hidden="true">⌕</span><input ref={searchInput} value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} placeholder="搜尋檔名或資料夾…" aria-label="搜尋影像名稱或資料夾" aria-keyshortcuts="Control+K Meta+K" /><kbd aria-hidden="true">Ctrl/⌘ K</kbd></label>
                 <div className="filter-row"><select aria-label="影像篩選" value={statusFilter} onChange={(event) => changeStatusFilter(event.target.value)}>
                   <option value="all">全部狀態</option>
                   {stage === "workspace" ? <><option value="pending">待標注</option><option value="annotated">已標注</option><option value="unclassified">未分類</option><option value="classified">已分類</option></> : <><option value="review-pending">待審查</option><option value="approved">已核准</option><option value="rejected">已退回</option></>}
-                </select><button className="filter-clear" disabled={statusFilter === "all" && classificationFilter === "all" && confidenceFilter === "all" && labelFilter === "all" && !search} onClick={clearFilters} type="button">清除</button></div>
-                {stage === "workspace" ? <div className="secondary-filters"><select aria-label="分類篩選" value={classificationFilter} onChange={(event) => { setClassificationFilter(event.target.value); setPage(0); }}><option value="all">全部分類</option><option value="unclassified">未分類</option>{workspace?.classification_labels.map((label) => <option key={label}>{label}</option>)}</select><select aria-label="AI 信心度" value={confidenceFilter} onChange={(event) => { setConfidenceFilter(event.target.value); setPage(0); }}><option value="all">全部信心度</option><option value="low">低信心度 (&lt; 0.50)</option></select></div> : <div className="secondary-filters"><select aria-label="標籤篩選" value={labelFilter} onChange={(event) => { setLabelFilter(event.target.value); setPage(0); }}><option value="all">全部標籤</option>{workspace?.labels.map((label) => <option key={label}>{label}</option>)}</select></div>}
-                <div className="item-list" aria-label="影像清單">{visibleItems.map((item) => <button key={item.item_id} className={`item-row ${item.item_id === selectedId ? "selected" : ""}`} aria-current={item.item_id === selectedId ? "true" : undefined} onClick={() => chooseItem(item.item_id)} disabled={busy} type="button">
+                </select><button className="filter-clear" disabled={statusFilter === "all" && classificationFilter === "all" && confidenceFilter === "all" && labelFilter === "all" && reviewObjectFilter === "all" && !search} onClick={clearFilters} type="button">清除</button></div>
+                {stage === "workspace" ? <div className="secondary-filters"><select aria-label="分類篩選" value={classificationFilter} onChange={(event) => { setClassificationFilter(event.target.value); setPage(0); }}><option value="all">全部分類</option><option value="unclassified">未分類</option>{workspace?.classification_labels.map((label) => <option key={label}>{label}</option>)}</select><select aria-label="AI 信心度" value={confidenceFilter} onChange={(event) => { setConfidenceFilter(event.target.value); setPage(0); }}><option value="all">全部信心度</option><option value="low">低信心度 (&lt; 0.50)</option></select></div> : <div className="secondary-filters"><select aria-label="標籤篩選" value={labelFilter} onChange={(event) => { setLabelFilter(event.target.value); setPage(0); }}><option value="all">全部標籤</option>{workspace?.labels.map((label) => <option key={label}>{label}</option>)}</select>
+                  <select aria-label="物件標注篩選" value={reviewObjectFilter} onChange={(event) => { setReviewObjectFilter(event.target.value); setPage(0); }}>
+                    <option value="all">全部標注狀態</option><option value="with-objects">有物件標注</option><option value="without-objects">無物件標注</option>
+                  </select>
+                  <select aria-label="分類篩選" value={classificationFilter} onChange={(event) => { setClassificationFilter(event.target.value); setPage(0); }}>
+                    <option value="all">全部分類</option><option value="unclassified">未分類</option>{workspace?.classification_labels.map((label) => <option key={label}>{label}</option>)}
+                  </select>
+                </div>}
+                {!(stage === "review" && reviewGallery) && <div className="item-list" aria-label="影像清單">{visibleItems.map((item) => <button key={item.item_id} className={`item-row ${item.item_id === selectedId ? "selected" : ""}`} aria-current={item.item_id === selectedId ? "true" : undefined} onClick={() => chooseItem(item.item_id)} disabled={busy} type="button">
                   <ItemThumbnail key={`${manifestId}:${item.item_id}:${thumbnailRevision}`} manifestId={manifestId} itemId={item.item_id} annotated={item.has_annotation} />
                   <span className="item-meta"><strong title={item.name}>{item.name}</strong>{item.relative_folder && <small className="item-relative-folder" title={item.relative_folder}>{item.relative_folder}/</small>}<small>{item.shape_count ?? 0} 個圖形{item.classification ? ` · ${item.classification}` : ""}</small></span><span className={`review-chip ${item.review_status ?? "pending"}`}>{item.review_negative ? "負樣本" : stage === "review" ? REVIEW_STATUS_LABELS[item.review_status ?? "pending"] : item.review_status === "approved" ? "已核准" : item.review_status === "rejected" ? "已退回" : item.has_annotation ? "已標注" : "待標注"}</span>
-                </button>)}{visibleItems.length === 0 && <div className="list-empty"><span>⌕</span><p>沒有符合條件的影像</p><button className="text-action" onClick={clearFilters} type="button">清除全部篩選</button></div>}</div>
+                </button>)}{visibleItems.length === 0 && <div className="list-empty"><span>⌕</span><p>沒有符合條件的影像</p><button className="text-action" onClick={clearFilters} type="button">清除全部篩選</button></div>}</div>}
                 <div className="pagination"><button disabled={listPage === 0} onClick={() => setPage(listPage - 1)} aria-label="上一頁" type="button">‹</button><span>{listPage + 1} / {pageCount}</span><button disabled={listPage >= pageCount - 1} onClick={() => setPage(listPage + 1)} aria-label="下一頁" type="button">›</button></div>
               </aside>
 
+              {stage === "review" && reviewGallery ? <div className="gallery-content">
+                <ReviewGallery manifestId={manifestId} items={visibleItems} selectedId={selectedId}
+                  thumbnailRevision={thumbnailRevision} busy={busy} readOnly={linkedTaskCompleted}
+                  onSelect={(itemId) => { chooseItem(itemId); setReviewGallery(false); }}
+                  onReview={(itemId, status) => void updateReview(status, false, itemId)} />
+                <div className="review-attestation"><label className="checkbox-row"><input type="checkbox" checked={reviewConfirmed} onChange={(event) => markReviewConfirmed(event.target.checked)} /><span>我已完成必要抽查與異常處理</span></label><p>審核決策變更後需重新確認。</p></div>
+              </div> : <>
               <section className="editor-column">
                 {currentItem && detail && selectedDetailReady ? <>
                   <div className="image-header">
                     <div className="image-heading-info"><div className="crumbs" title={imageDisplayName(currentItem)}>{currentItem.relative_folder && <span className="image-folder">{currentItem.relative_folder}/</span>}<strong>{currentItem.name}</strong></div><div className="image-meta"><span>{currentItem.width ?? "—"} × {currentItem.height ?? "—"} px</span><span>{detail.annotation.shapes.length} 個圖形</span><span className={`save-state ${dirty ? "unsaved" : ""}`} aria-live="polite">{annotationSaveInFlight.current ? "保存中…" : dirty ? "尚未儲存" : "已同步"}</span></div></div>
-                    <div className="image-header-actions"><button className="quiet-button" onClick={() => void launchTool()} disabled={busy || linkedTaskCompleted} type="button">↗ 外部工具</button><button className="primary-button compact-button" aria-keyshortcuts="Control+S Meta+S" title="保存標注 · Ctrl／⌘＋S" onClick={() => void afterSavingAnnotation(() => {}, "保存標注失敗")} disabled={!dirty || busy || linkedTaskCompleted} type="button">保存標注</button></div>
+                    <div className="image-header-actions"><button className="quiet-button" aria-label={`外部工具 · ${TOOL_NAMES[tool] ?? tool} 開啟目前影像`} onClick={() => void launchTool()} disabled={busy || linkedTaskCompleted} type="button">↗ {TOOL_NAMES[tool] ?? "外部工具"}</button><button className="primary-button compact-button" aria-keyshortcuts="Control+S Meta+S" title="保存標注 · Ctrl／⌘＋S" onClick={saveFromEditor} disabled={!dirty || busy || linkedTaskCompleted} type="button">保存標注</button></div>
                   </div>
                   <AnnotationCanvas key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} annotation={detail.annotation} labels={workspace?.labels ?? []} suggestionShapes={currentModelOverlay?.shapes} suggestionDemo={currentModelOverlay?.demo} readOnly={linkedTaskCompleted || busy} readOnlyMessage={busy && !linkedTaskCompleted ? "正在處理，請稍候。" : undefined} onChange={(annotation) => { setDetail((current) => current ? { ...current, annotation } : current); setDirty(true); }} />
                   <div className="image-footer">
@@ -1145,14 +1379,17 @@ export default function App() {
                 {stage === "workspace" ? <>
                   <section className="card inspector-card"><div className="inspector-title"><span className="inspector-icon blue">◉</span><div><h2>影像分類</h2><p>快速設定整張圖片類別</p></div></div>
                     <label className="field-label">分類結果<select value={classification} onChange={(event) => void saveClassification(event.target.value)} disabled={!selectedDetailReady || busy || linkedTaskCompleted}><option value="">尚未分類</option>{(workspace?.classification_labels ?? []).map((label) => <option key={label}>{label}</option>)}{classification && !workspace?.classification_labels.includes(classification) && <option>{classification}</option>}</select></label>
-                    <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 6).map((label) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}</button>)}</div>
+                    <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 9).map((label, index) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} title={`快捷鍵 ${index + 1} · 分類並前往下一張未分類影像`} aria-keyshortcuts={String(index + 1)} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}</button>)}</div>
                   </section>
-                  <ModelPanel key={manifestId} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} labels={workspace?.labels ?? []} busy={busy} dirty={dirty} readOnly={linkedTaskCompleted} setBusy={setBusy} onApplied={async () => { markReviewConfirmed(false); await refreshWorkspace(); }} onSelectItem={(itemId) => void chooseItem(itemId)} onOverlayChange={setModelOverlay} />
+                  <ModelPanel key={manifestId} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} labels={workspace?.labels ?? []} classificationLabels={workspace?.classification_labels ?? []} busy={busy} dirty={dirty} readOnly={linkedTaskCompleted} setBusy={setBusy} onApplied={async () => { markReviewConfirmed(false); await refreshWorkspace(); }} onSelectItem={(itemId) => void chooseItem(itemId)} onOverlayChange={setModelOverlay} />
                   <details className="card inspector-card settings-mini">
                     <summary>標注設定</summary>
-                    <label className="field-label">外部標注工具<select value={tool} onChange={(event) => setTool(event.target.value)}><option value="x-anylabeling">X-AnyLabeling</option><option value="labelme">LabelMe</option><option value="isat">ISAT-SAM</option></select></label>
-                    <label className="field-label">工具執行檔（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="工具未加入 PATH 時指定" /></label>
-                    {desktopHost && <button className="secondary-button" type="button" onClick={() => void choosePath("tool")}>選擇工具執行檔…</button>}
+                    <label className="checkbox-row"><input type="checkbox" checked={annotationAutoAdvance}
+                      onChange={(event) => changeAnnotationAdvance(event.target.checked)} /><span>保存標注後開啟下一張</span></label>
+                    <ExternalToolControls manifestId={manifestId} tool={tool} onToolChange={(toolId) => { setTool(toolId); setToolExecutable(""); }}
+                      executable={toolExecutable} onExecutableChange={setToolExecutable}
+                      onChooseExecutable={folderPickerHost ? () => void choosePath("tool") : undefined}
+                      disabled={busy || dirty || linkedTaskCompleted} onRefresh={refreshExternalAnnotations} />
                     <button className="text-action" onClick={() => changeStage("data", "labels")} disabled={busy} type="button">管理標籤與分類 →</button>
                   </details>
                 </> : <section className="card inspector-card review-card"><div className="inspector-title"><span className="inspector-icon amber">✓</span><div><h2>審核決策</h2><p>檢視框選與分類後記錄結果</p></div></div>
@@ -1178,6 +1415,7 @@ export default function App() {
                     <div className="review-attestation"><label className="checkbox-row"><input type="checkbox" checked={reviewConfirmed} onChange={(event) => markReviewConfirmed(event.target.checked)} /><span>我已完成必要抽查與異常處理</span></label><p>審核決策變更後需重新確認。</p></div>
                   </section>}
               </aside>
+              </>}
             </div>
           </>}
         </section>}
@@ -1223,9 +1461,9 @@ export default function App() {
                 <div className="split-settings"><label className="checkbox-row"><input type="checkbox" checked={enableSplit} onChange={(event) => setEnableSplit(event.target.checked)} /><span>啟用 Train / Val / Test 分割</span></label>{enableSplit && <div className="split-fields">{(["train", "val", "test"] as const).map((key) => <label key={key}>{key.toUpperCase()} (%)<input type="number" min="0" max="100" value={split[key]} onChange={(event) => setSplit((current) => ({ ...current, [key]: Number(event.target.value) }))} /></label>)}<label className="checkbox-row"><input type="checkbox" checked={split.stratified} onChange={(event) => setSplit((current) => ({ ...current, stratified: event.target.checked }))} /><span>依分類分層</span></label><small>目前合計：{split.train + split.val + split.test}%（匯出時會正規化）</small></div>}</div>
               </section>
               <section className="card destination-card"><div className="section-title"><div><h2>輸出位置</h2><p>請選擇新的本機資料夾，避免混入前次的匯出檔案。</p></div></div><label className="field-label">資料夾路徑<input value={exportDir} onChange={(event) => setExportDir(event.target.value)} placeholder="例如：~/exports/inspection-v1" /></label>{folderPickerHost && <button className="secondary-button" type="button" onClick={() => void choosePath("export")}>選擇匯出資料夾…</button>}<button className="primary-button export-button" type="button" onClick={() => void exportDataset()} disabled={busy || !exportScope?.included_items}>檢查並開始匯出 <span>→</span></button></section>
-              {exportResult && <section className={`card export-result ${exportResult.mode === "done" ? "done" : "blocked"}`} aria-live="polite"><div className="section-title"><div><h2>{exportResult.mode === "done" ? "匯出完成" : "匯出檢查結果"}</h2><p>{exportResult.error ?? `已匯出 ${exportResult.total_items ?? 0} 張，排除 ${exportResult.scope?.excluded_items ?? 0} 張。`}</p></div><span aria-hidden="true">{exportResult.mode === "done" ? "✓" : "!"}</span></div>{exportResult.validation_issues?.length ? <div className="validation-list">{exportResult.validation_issues.slice(0, 30).map((issue, index) => <p className={`validation-issue ${issue.severity}`} key={`${issue.code}-${issue.item_id}-${index}`}><span>{issue.severity === "error" ? "×" : issue.severity === "warning" ? "!" : "i"}</span>{issue.message}</p>)}</div> : null}</section>}
+              {exportResult && <section className={`card export-result ${exportResult.mode === "done" ? "done" : "blocked"}`} aria-live="polite"><div className="section-title"><div><h2>{exportResult.mode === "done" ? "匯出完成" : "匯出檢查結果"}</h2><p>{exportResult.error ?? `已匯出 ${exportResult.total_items ?? 0} 張，排除 ${exportResult.scope?.excluded_items ?? 0} 張。`}</p></div><span aria-hidden="true">{exportResult.mode === "done" ? "✓" : "!"}</span></div>{exportResult.validation_issues?.length ? <div className="validation-list">{exportResult.validation_issues.slice(0, 30).map((issue, index) => <p className={`validation-issue ${issue.severity}`} key={`${issue.code}-${issue.item_id}-${index}`}><span>{issue.severity === "error" ? "×" : issue.severity === "warning" ? "!" : "i"}</span>{issue.message}</p>)}</div> : null}{exportResult.mode === "done" && <ExportReport result={exportResult} />}</section>}
             </div>
-            <aside className="card export-aside"><span className="export-aside-icon">◈</span><p className="eyebrow">DATASET SUMMARY</p><h2>{currentManifest?.name}</h2><div className="summary-row"><span>影像總數</span><strong>{imageCount}</strong></div><div className="summary-row"><span>已標注影像</span><strong>{imageCount - (workspace?.pending ?? imageCount)}</strong></div><div className="summary-row"><span>已審核</span><strong>{approvedCount}</strong></div><div className="summary-row"><span>分類影像</span><strong>{allItems.filter((item) => item.has_classification).length}</strong></div><div className="aside-divider" /><h3>最近匯出</h3>{exportHistory.length ? exportHistory.slice(0, 5).map((item) => <div className="history-row" key={item.export_id}><span>▤</span><div><strong>{item.format}</strong><small>{item.item_count} 筆 · {item.created_at}</small></div></div>) : <p className="muted small">尚無匯出記錄</p>}</aside>
+            <aside className="card export-aside"><span className="export-aside-icon">◈</span><p className="eyebrow">DATASET SUMMARY</p><h2>{currentManifest?.name}</h2><div className="summary-row"><span>影像總數</span><strong>{imageCount}</strong></div><div className="summary-row"><span>已標注影像</span><strong>{imageCount - (workspace?.pending ?? imageCount)}</strong></div><div className="summary-row"><span>已審核</span><strong>{approvedCount}</strong></div><div className="summary-row"><span>分類影像</span><strong>{allItems.filter((item) => item.has_classification).length}</strong></div><div className="aside-divider" /><ExportHistory entries={exportHistory} busy={busy} onReveal={(id) => void revealExport(id)} /></aside>
           </div>}
         </section>}
       </main>

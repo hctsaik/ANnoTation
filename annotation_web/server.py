@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import cim_service_workflow
 from .service import AnnotationService, MAX_LOCAL_MODEL_BYTES, MAX_LOCAL_SCRIPT_BYTES, ServiceError
 
 
@@ -194,6 +195,9 @@ def make_handler(
                 if parts == ["api", "sources", "iwisc", "tenants"]:
                     self._json(200, {"tenants": service.iwisc_tenants()})
                     return
+                if parts == ["api", "sources", "lv", "pending"]:
+                    self._json(200, {"handoffs": service.pending_lv_handoffs()})
+                    return
                 if parts == ["api", "sources", "iwisc", "tasks"]:
                     tenant_id = query.get("tenant_id", [""])[0]
                     self._json(200, {"tasks": service.iwisc_tasks(tenant_id)})
@@ -201,8 +205,29 @@ def make_handler(
                 if parts == ["api", "manifests"]:
                     self._json(200, {"manifests": service.list_manifests()})
                     return
+                if parts == ["api", "external-tools"]:
+                    self._json(200, service.external_tool_paths())
+                    return
+                if parts == ["api", "videos"]:
+                    self._json(200, service.run_video_action("list_sessions"))
+                    return
+                if parts[:2] == ["api", "videos"]:
+                    if len(parts) == 3:
+                        self._json(200, service.run_video_action("session", parts[2]))
+                        return
+                    if len(parts) == 5 and parts[3] == "frames":
+                        if not parts[4].isascii() or not parts[4].isdigit() or len(parts[4]) > 9:
+                            raise ServiceError(400, "影格編號無效。")
+                        self._json(200, service.run_video_action("frame", parts[2], int(parts[4])))
+                        return
                 if len(parts) >= 4 and parts[1] == "manifests":
                     manifest_id = parts[2]
+                    if parts[3:] == ["external-tool-session"]:
+                        self._json(200, service.external_tool_session(manifest_id))
+                        return
+                    if parts[3:] == ["cim-sync"]:
+                        self._json(200, cim_service_workflow.sync_history(service, manifest_id))
+                        return
                     if parts[3:] == ["analysis-slices"]:
                         self._json(200, service.list_analysis_slices(manifest_id))
                         return
@@ -273,11 +298,36 @@ def make_handler(
                 if parts == ["api", "manifests"]:
                     self._json(201, service.create_dataset(body))
                     return
+                if parts == ["api", "sources", "local", "preview"]:
+                    self._json(200, service.preview_local_source(body))
+                    return
+                if parts == ["api", "cim", "submissions", "query"]:
+                    self._json(200, cim_service_workflow.query_submissions(service, body))
+                    return
+                if parts == ["api", "cim", "submissions", "download"]:
+                    self._json(200, cim_service_workflow.download_submission(service, body))
+                    return
                 if parts == ["api", "sources", "iwisc", "tenants"]:
                     self._json(201, service.register_iwisc_tenant(body))
                     return
                 if parts == ["api", "workspace"]:
                     self._json(200, service.workspace(str(body.get("manifest_id") or ""), body))
+                    return
+                if parts == ["api", "videos"]:
+                    self._json(201, service.run_video_action("create_session", body))
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "videos"]:
+                    if parts[3] == "propagate":
+                        self._json(200, service.run_video_action("propagate", parts[2], body))
+                        return
+                    if parts[3] == "exports":
+                        self._json(200, service.run_video_action("export", parts[2], body))
+                        return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "external-tool-session":
+                    self._json(200, service.external_tool_session(parts[2], str(body.get("action") or ""), body.get("enhanced") is True))
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "cim-sync":
+                    self._json(200, cim_service_workflow.sync_submit(service, parts[2], body))
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "analysis-slices":
                     self._json(201, {"slice": service.save_analysis_slice(parts[2], body)})
@@ -287,6 +337,9 @@ def make_handler(
                     return
                 if len(parts) == 4 and parts[1] == "manifests" and parts[3] == "exports":
                     self._json(200, service.export(parts[2], body))
+                    return
+                if len(parts) == 6 and parts[:2] == ["api", "manifests"] and parts[3] == "exports" and parts[5] == "reveal":
+                    self._json(200, service.reveal_export(parts[2], parts[4]))
                     return
                 if len(parts) == 4 and parts[1] == "manifests" and parts[3] == "prelabel":
                     self._json(200, service.run_yolo(parts[2], body))
@@ -327,6 +380,14 @@ def make_handler(
             parts, _query = self._segments()
             try:
                 body = self._read_json()
+                if parts == ["api", "external-tools"]:
+                    self._json(200, service.external_tool_paths(str(body.get("tool") or ""), str(body.get("executable") or "")))
+                    return
+                if len(parts) == 5 and parts[:2] == ["api", "videos"] and parts[3] == "frames":
+                    if not parts[4].isascii() or not parts[4].isdigit() or len(parts[4]) > 9:
+                        raise ServiceError(400, "影格編號無效。")
+                    self._json(200, service.run_video_action("save_frame", parts[2], int(parts[4]), body))
+                    return
                 if len(parts) == 6 and parts[1] == "manifests" and parts[3] == "items":
                     manifest_id, item_id, action = parts[2], parts[4], parts[5]
                     if action == "annotation":

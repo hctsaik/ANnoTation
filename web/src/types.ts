@@ -8,6 +8,22 @@ export type Manifest = {
   item_count: number;
 };
 
+export type LocalSourcePreview = {
+  total: number;
+  unreadable: number;
+  formats: Record<string, number>;
+  samples: Array<{ path: string; width: number | null; height: number | null; jpeg: string }>;
+};
+
+export type PendingLvHandoff = {
+  id: string;
+  folder_path: string;
+  name: string;
+  task: string;
+  created_at: string;
+  count: number | null;
+};
+
 export type RemoteDataset = {
   dataset_id: string;
   name: string;
@@ -74,6 +90,8 @@ export type Item = {
   classification?: string;
   max_conf?: number;
   shape_count?: number;
+  annotation_modified_at?: string;
+  annotation_file_state?: "present" | "empty" | "missing";
   labels?: string[];
   review_status?: "pending" | "approved" | "rejected";
   review_comment?: string;
@@ -149,5 +167,17 @@ export type ExportResult = {
   validation_issues?: Array<{ severity: "error" | "warning" | "info" | string; code: string; item_id: string; message: string }>;
   exports?: Record<string, string>;
   export_count?: number;
+  split_counts?: Record<"train" | "val" | "test", number>;
+  classification_counts?: Record<string, number>;
+  label_counts?: Record<string, number>;
+  handoff_delivered?: boolean;
   scope?: ExportScope;
+};
+
+export type ExportHistoryEntry = {
+  export_id: string;
+  format: string;
+  item_count: number;
+  created_at: string;
+  output_path?: string;
 };

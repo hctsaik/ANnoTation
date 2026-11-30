@@ -150,11 +150,13 @@ def save_correction(
     )
 
 
-def export_annotation_format(session_dir: str | Path, export_format: str = "x-anylabeling") -> dict:
+def export_annotation_format(
+    session_dir: str | Path, export_format: str = "x-anylabeling", *, output_dir: Path | None = None,
+) -> dict:
     sd = Path(session_dir)
     ann_dir = _ann_dir(sd)
     fmt = _normalize_format(export_format)
-    export_dir = sd / "exports" / fmt.replace("-", "_")
+    export_dir = output_dir if output_dir is not None else sd / "exports" / fmt.replace("-", "_")
     export_dir.mkdir(parents=True, exist_ok=True)
 
     ann_files = sorted(ann_dir.glob("frame_*.json"))
@@ -163,6 +165,12 @@ def export_annotation_format(session_dir: str | Path, export_format: str = "x-an
         dest = export_dir / f.name
         if fmt == "isat":
             data = _labelme_to_isat(json.loads(f.read_text(encoding="utf-8")), f)
+            if output_dir is not None:
+                data["info"]["folder"] = "frames"
+            dest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif output_dir is not None:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            data["imagePath"] = f"frames/{f.with_suffix('.jpg').name}"
             dest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
             shutil.copy2(f, dest)
@@ -177,14 +185,17 @@ def export_annotation_format(session_dir: str | Path, export_format: str = "x-an
         src = frames_src / frame_name
         if src.exists():
             shutil.copy2(src, frames_export / frame_name)
+        elif output_dir is not None:
+            raise FileNotFoundError(src)
 
     manifest = {
         "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "session_dir": str(sd),
         "format": fmt,
         "annotation_count": len(copied),
         "files": copied,
     }
+    if output_dir is None:
+        manifest["session_dir"] = str(sd)
     (export_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )

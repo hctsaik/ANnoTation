@@ -120,5 +120,7 @@ def test_labelme_file_launch_targets_image_and_adjacent_sidecar(tmp_path, monkey
 
     assert len(launched) == 1
     command, options = launched[0]
-    assert command == [str(executable), str(image), "--output", str(image.with_suffix(".json"))]
+    assert command == [
+        str(executable), str(image), "--output", str(image.with_suffix(".json")), "--nodata", "--autosave",
+    ]
     assert options["close_fds"] is True

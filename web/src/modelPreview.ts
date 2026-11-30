@@ -1,9 +1,11 @@
 import type { Item, Shape } from "./types";
 
 export const MODEL_BATCH_SIZE = 100;
+export type ModelTask = "detection" | "classification";
 
 export type ModelSetup = {
-  provider: "yolo" | "python";
+  provider: "yolo" | "classifier" | "python";
+  task?: ModelTask;
   model_path?: string;
   model_name?: string;
   script_path?: string;
@@ -14,7 +16,7 @@ export type ModelPreviewRequest = ModelSetup & {
   trust_local_script?: boolean;
   confidence: number;
   item_ids: string[];
-  existing: "skip" | "append";
+  existing: "skip" | "append" | "replace";
 };
 
 export type PreviewItem = {
@@ -22,6 +24,8 @@ export type PreviewItem = {
   name: string;
   status: "ready" | "empty" | "skipped" | "error";
   predictions: Shape[];
+  classification?: { label: string; score: number };
+  previous_classification?: string;
   message?: string;
 };
 
@@ -29,6 +33,7 @@ export type ModelPreview = {
   preview_id: string;
   model_name: string;
   labels: string[];
+  task?: ModelTask;
   items: PreviewItem[];
   demo?: boolean;
 };
@@ -48,3 +53,7 @@ export type ModelApplyResult = {
 };
 
 export type ModelOverlay = { manifestId: string; itemId: string; shapes: Shape[]; demo?: boolean };
+
+export function proposedLabels(item: PreviewItem): string[] {
+  return item.classification ? [item.classification.label] : item.predictions.map((prediction) => prediction.label);
+}

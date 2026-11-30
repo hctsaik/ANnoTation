@@ -201,6 +201,105 @@ def test_preview_cannot_cross_datasets_or_survive_expiration(workspace, tmp_path
         service.apply_model(manifest_id, {"preview_id": expired["preview_id"]})
 
 
+def test_python_classification_preserves_geometry_and_existing_human_categories(workspace, tmp_path):
+    service, manifest_id, source, ids = workspace
+    service.workspace(manifest_id, {"labels": ["刮痕"], "classification_labels": ["正常", "瑕疵"]})
+    service.save_annotation(manifest_id, ids["a.png"], {
+        "flags": {"notes": "保留"},
+        "shapes": [{"label": "刮痕", "shape_type": "rectangle", "points": [[1, 2], [5, 6]]}],
+    })
+    sidecar = (source / "a.json").read_bytes()
+    service.save_classification(manifest_id, ids["b.png"], "正常")
+    service.review(manifest_id, ids["c.png"], "approved", "人工完成")
+    script = fixture_script(tmp_path, '''print('{"classification":{"label":"defect","score":0.91}}')''')
+    params = {**python_params(script, list(ids.values())), "task": "classification"}
+    preview = service.preview_model(manifest_id, params)
+    assert preview["task"] == "classification"
+    assert preview["labels"] == ["defect"]
+    rows = {row["name"]: row for row in preview["items"]}
+    assert rows["a.png"]["classification"] == {"label": "defect", "score": 0.91}
+    assert rows["a.png"]["predictions"] == []
+    assert rows["b.png"]["status"] == "skipped"
+    assert rows["c.png"]["status"] == "skipped"
+    assert service.item_detail(manifest_id, ids["a.png"])["item"]["classification"] == ""
+    with pytest.raises(ServiceError, match="整張影像分類"):
+        service.apply_model(manifest_id, {"preview_id": preview["preview_id"], "label_map": {"defect": "刮痕"}})
+
+    result = service.apply_model(manifest_id, {"preview_id": preview["preview_id"], "label_map": {"defect": "瑕疵"}})
+    assert (result["applied"], result["skipped"], result["errors"]) == (1, 2, 0)
+    assert service.item_detail(manifest_id, ids["a.png"])["item"]["classification"] == "瑕疵"
+    assert service.item_detail(manifest_id, ids["b.png"])["item"]["classification"] == "正常"
+    assert service.item_detail(manifest_id, ids["c.png"])["item"]["classification"] == ""
+    assert (source / "a.json").read_bytes() == sidecar
+    assert not (source / "b.json").exists()
+
+    payload = {**params, "item_ids": [ids["b.png"]], "existing": "replace"}
+    overwrite = service.preview_model(manifest_id, payload)
+    assert overwrite["items"][0]["previous_classification"] == "正常"
+    service.save_classification(manifest_id, ids["b.png"], "")
+    stale = service.apply_model(manifest_id, {"preview_id": overwrite["preview_id"], "label_map": {"defect": "瑕疵"}})
+    assert "分類已變更" in stale["items"][0]["message"]
+    assert service.item_detail(manifest_id, ids["b.png"])["item"]["classification"] == ""
+
+    service.save_classification(manifest_id, ids["b.png"], "正常")
+    overwrite = service.preview_model(manifest_id, payload)
+    result = service.apply_model(manifest_id, {"preview_id": overwrite["preview_id"], "label_map": {"defect": "瑕疵"}})
+    assert result["applied"] == 1
+    assert service.item_detail(manifest_id, ids["b.png"])["item"]["classification"] == "瑕疵"
+    assert not (source / "b.json").exists()
+
+
+def test_yolo_classification_reads_top_probability_and_threshold(workspace, tmp_path, monkeypatch):
+    service, manifest_id, source, ids = workspace
+    model_path = tmp_path / "classification.onnx"
+    model_path.write_bytes(b"fixture")
+
+    class FakeYOLO:
+        names = {0: "clean", 1: "defect"}
+
+        def __init__(self, path, *, task):
+            assert task == "classify" and path == str(model_path)
+
+        def __call__(self, path, *, conf, verbose):
+            assert not verbose
+            return [SimpleNamespace(probs=SimpleNamespace(top1=1, top1conf=0.72))]
+
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeYOLO))
+    params = {"provider": "yolo", "task": "classification", "model_path": str(model_path), "item_ids": [ids["a.png"]]}
+    too_low = service.preview_model(manifest_id, {**params, "confidence": 0.75})
+    assert too_low["items"][0]["status"] == "empty"
+    preview = service.preview_model(manifest_id, {**params, "confidence": 0.7})
+    assert preview["items"][0]["classification"] == {"label": "defect", "score": 0.72}
+    assert service.apply_model(manifest_id, {"preview_id": preview["preview_id"]})["applied"] == 1
+    assert service.item_detail(manifest_id, ids["a.png"])["item"]["classification"] == "defect"
+    assert not (source / "a.json").exists()
+
+
+def test_torchscript_classifier_runs_on_cpu_from_local_upload(workspace, tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchvision")
+    service, manifest_id, source, ids = workspace
+
+    class Classifier(torch.nn.Module):
+        def forward(self, image):
+            mean = image.mean(dim=(1, 2, 3))
+            return torch.stack((-mean, mean), dim=1)
+
+    checkpoint = tmp_path / "whole_image.pth"
+    classifier = torch.jit.trace(Classifier().eval(), torch.zeros(1, 3, 224, 224))
+    classifier.save(str(checkpoint), _extra_files={"class_names.json": '["dark", "bright"]'})
+    content = checkpoint.read_bytes()
+    uploaded = service.store_yolo_model(checkpoint.name, io.BytesIO(content).read, len(content))
+    params = {"provider": "classifier", "model_path": uploaded["model_ref"], "item_ids": [ids["a.png"]]}
+    preview = service.preview_model(manifest_id, params)
+    predicted = preview["items"][0]["classification"]
+    assert preview["task"] == "classification"
+    assert predicted["label"] == "bright" and predicted["score"] > 0.95
+    assert service.apply_model(manifest_id, {"preview_id": preview["preview_id"]})["detected"] == 1
+    assert service.item_detail(manifest_id, ids["a.png"])["item"]["classification"] == "bright"
+    assert not (source / "a.json").exists()
+
+
 def test_script_import_and_setup_check_do_not_execute_code(workspace, tmp_path):
     service, manifest_id, source, items = workspace
     marker = tmp_path / "ran"

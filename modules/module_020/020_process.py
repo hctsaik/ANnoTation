@@ -40,7 +40,7 @@ def _get_json(url: str, timeout: int = 15) -> dict:
         raise RuntimeError(f"HTTP {e.code}: {body}") from e
 
 
-def _download_stream(url: str, dest: Path, progress_cb=None, timeout: int = 120) -> int:
+def _download_stream(url: str, dest: Path, progress_cb=None, timeout: int = 120, *, max_bytes: int | None = None) -> int:
     """串流下載到 dest，回傳寫入 bytes。"""
     req = urllib.request.Request(url, method="GET")
     tmp = dest.with_suffix(".tmp")
@@ -52,8 +52,10 @@ def _download_stream(url: str, dest: Path, progress_cb=None, timeout: int = 120)
                     chunk = resp.read(_STREAM_CHUNK)
                     if not chunk:
                         break
-                    f.write(chunk)
                     written += len(chunk)
+                    if max_bytes is not None and written > max_bytes:
+                        raise ValueError("下載檔案超過允許的大小")
+                    f.write(chunk)
                     if progress_cb:
                         progress_cb(written)
         os.replace(tmp, dest)
