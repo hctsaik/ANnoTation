@@ -1,7 +1,7 @@
-import { useState, type CSSProperties } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 import { ItemThumbnail } from "./ItemThumbnail";
-import { rectangleToBox } from "./annotationModel";
-import type { Item, Shape } from "./types";
+import { alignedThumbnail, thumbnailLabelColor, ThumbnailAnnotationOverlay } from "./ThumbnailAnnotationOverlay";
+import type { Item } from "./types";
 import "./review-gallery.css";
 
 type Decision = "approved" | "rejected";
@@ -14,12 +14,12 @@ type Props = {
   thumbnailRevision?: number;
   onSelect: (itemId: string) => void;
   onReview: (itemId: string, status: Decision) => void;
+  renderDetail?: (showOverlay: boolean, showOverlays: (value: boolean) => void) => ReactNode;
 };
 
 const COLUMNS = [2, 3, 4, 5, 6];
 const PREFERENCES_KEY = "annotation-review-gallery";
 const STATUS_LABELS = { pending: "待審查", approved: "已核准", rejected: "已退回" };
-const PALETTE = ["#5ef1c8", "#ffc76e", "#a4b8ff", "#ff9eb4", "#c1f17e", "#8ce5fa"];
 
 type GalleryPreferences = { columns: number; showOverlay: boolean };
 const DEFAULT_PREFERENCES: GalleryPreferences = { columns: 3, showOverlay: true };
@@ -36,36 +36,10 @@ function readPreferences(): GalleryPreferences {
   }
 }
 
-function labelColor(label: unknown) {
-  let hash = 0;
-  if (typeof label === "string") {
-    for (const character of label) hash = (hash * 31 + character.charCodeAt(0)) % PALETTE.length;
-  }
-  return PALETTE[hash];
-}
-
-function GalleryShape({ shape }: { shape: Shape }) {
-  const color = labelColor(shape.label ?? "");
-  if (shape.shape_type === "rectangle") {
-    const box = rectangleToBox(shape);
-    if (!box) return null;
-    return <rect x={box.x} y={box.y} width={box.width} height={box.height} stroke={color} fill={color} />;
-  }
-  const points = (Array.isArray(shape.points) ? shape.points : [])
-    .filter((point) => Array.isArray(point) && Number.isFinite(point[0]) && Number.isFinite(point[1]));
-  if (points.length < 2) return null;
-  const coordinates = points.map(([x, y]) => `${x},${y}`).join(" ");
-  return shape.shape_type === "polygon" && points.length > 2
-    ? <polygon points={coordinates} stroke={color} fill={color} />
-    : <polyline points={coordinates} stroke={color} fill="none" />;
-}
-
 function GalleryImage({ manifestId, item, showOverlay }: { manifestId: string; item: Item; showOverlay: boolean }) {
   const [dimensions, setDimensions] = useState<{ width: number; height: number }>();
   const { width, height, shapes } = item;
-  // Annotation points use original-image coordinates. A thumbnail rotated by EXIF may have a different aspect ratio.
-  const aligned = width && width > 0 && height && height > 0 && dimensions && dimensions.width > 0 && dimensions.height > 0 &&
-    Math.abs(width * dimensions.height - height * dimensions.width) <= Math.max(width, height);
+  const aligned = alignedThumbnail(width, height, dimensions);
 
   return <span className="review-gallery-photo" aria-hidden="true"
     onLoadCapture={(event) => {
@@ -79,13 +53,11 @@ function GalleryImage({ manifestId, item, showOverlay }: { manifestId: string; i
       } else updateDimensions();
     }} onErrorCapture={() => setDimensions(undefined)}>
     <ItemThumbnail manifestId={manifestId} itemId={item.item_id} />
-    {showOverlay && aligned && Boolean(shapes?.length) && <svg className="review-gallery-overlay" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet">
-      {shapes?.map((shape, index) => <GalleryShape key={index} shape={shape} />)}
-    </svg>}
+    {showOverlay && aligned && shapes?.length ? <ThumbnailAnnotationOverlay className="review-gallery-overlay" width={width} height={height} shapes={shapes} /> : null}
   </span>;
 }
 
-export function ReviewGallery({ manifestId, items, selectedId, busy = false, readOnly = false, thumbnailRevision = 0, onSelect, onReview }: Props) {
+export function ReviewGallery({ manifestId, items, selectedId, busy = false, readOnly = false, thumbnailRevision = 0, onSelect, onReview, renderDetail }: Props) {
   const [preferences, setPreferences] = useState(readPreferences);
 
   function updatePreferences(next: GalleryPreferences) {
@@ -97,9 +69,13 @@ export function ReviewGallery({ manifestId, items, selectedId, busy = false, rea
     }
   }
 
+  function changeOverlay(showOverlay: boolean) {
+    updatePreferences({ ...preferences, showOverlay });
+  }
+
   return <section className="review-gallery" aria-labelledby="review-gallery-title">
     <header className="review-gallery-header">
-      <h2 id="review-gallery-title">審核圖庫</h2>
+      <h2 id="review-gallery-title" tabIndex={-1}>審核圖庫</h2>
       <div className="review-gallery-settings" role="group" aria-label="圖庫顯示設定">
         <label className="review-gallery-columns" title="窄畫面會依寬度減少每行顯示數量">每行圖片數
           <select value={preferences.columns} onChange={(event) => updatePreferences({ ...preferences, columns: Number(event.target.value) })}>
@@ -107,7 +83,7 @@ export function ReviewGallery({ manifestId, items, selectedId, busy = false, rea
           </select>
         </label>
         <label className="review-gallery-toggle"><input type="checkbox" checked={preferences.showOverlay}
-          onChange={(event) => updatePreferences({ ...preferences, showOverlay: event.target.checked })} />顯示標注框</label>
+          onChange={(event) => changeOverlay(event.target.checked)} />顯示標注框</label>
       </div>
     </header>
 
@@ -120,7 +96,10 @@ export function ReviewGallery({ manifestId, items, selectedId, busy = false, rea
         const selected = item.item_id === selectedId;
         return <li key={item.item_id} className={`review-gallery-card${selected ? " is-selected" : ""}`}>
           <button className="review-gallery-open" type="button" disabled={busy} aria-current={selected ? "true" : undefined}
-            aria-label={`詳細檢視 ${path}`} title={path} onClick={() => onSelect(item.item_id)}>
+            aria-haspopup="dialog" aria-label={`詳細檢視 ${path}`} title={path} onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              onSelect(item.item_id);
+            }}>
             <GalleryImage key={`${manifestId}:${item.item_id}:${thumbnailRevision}`} manifestId={manifestId} item={item} showOverlay={preferences.showOverlay} />
             <span className="review-gallery-name">
               <strong>{item.name}</strong>
@@ -134,7 +113,7 @@ export function ReviewGallery({ manifestId, items, selectedId, busy = false, rea
           {(classes.length > 0 || item.classification) && <div className="review-gallery-classes">
             {classes.length > 0 && <span className="review-gallery-labels" title={classes.join("、")} role="group" aria-label={`物件標籤 ${classes.join("、")}`}>
               {classes.slice(0, 3).map((label) => <span key={label} className="review-gallery-label">
-                <i aria-hidden="true" style={{ backgroundColor: labelColor(label) }} />{label}
+                <i aria-hidden="true" style={{ backgroundColor: thumbnailLabelColor(label) }} />{label}
               </span>)}
               {classes.length > 3 && <span aria-hidden="true">+{classes.length - 3}</span>}
             </span>}
@@ -147,5 +126,6 @@ export function ReviewGallery({ manifestId, items, selectedId, busy = false, rea
         </li>;
       })}
     </ul> : <p className="review-gallery-empty">沒有符合篩選條件的影像。</p>}
+    {renderDetail?.(preferences.showOverlay, changeOverlay)}
   </section>;
 }

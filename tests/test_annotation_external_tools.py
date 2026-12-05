@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import threading
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from PIL import Image
 
 from annotation_runtime import _manifest_db as manifest_db
 from annotation_web import external_tool_workflow as tools
+from annotation_web.asset_queue import AssetQueue
 from annotation_web.service import AnnotationService, ServiceError
 
 
@@ -18,14 +20,18 @@ class FakeProcess:
         self.options = kwargs
         self.pid = 42
         self.exit_code = None
+        self.closed = threading.Event()
 
     def poll(self):
         return self.exit_code
 
     def terminate(self):
         self.exit_code = 0
+        self.closed.set()
 
-    def wait(self, timeout):
+    def wait(self, timeout=None):
+        if timeout is None:
+            self.closed.wait()
         return self.exit_code
 
 
@@ -146,6 +152,112 @@ def test_xany_selected_file_uses_saved_path_and_configured_class_order(tmp_path,
     assert command[:5] == [str(executable), "--filename", str(picture), "--output", str(source)]
     assert Path(command[command.index("--labels") + 1]).read_text(encoding="utf-8") == "z\na\n"
     assert {"--nosortlabels", "--autosave", "--nodata", "--validatelabel"}.issubset(command)
+
+
+def test_xany_folder_jumps_and_recovers_without_touching_originals(tmp_path, monkeypatch):
+    source = tmp_path / "originals"
+    source.mkdir()
+    originals = [source / name for name in ("first.png", "second.png")]
+    for image in originals:
+        Image.new("RGB", (20, 20), "purple").save(image)
+    pixels = [image.read_bytes() for image in originals]
+    service = AnnotationService(tmp_path / "app-data")
+    manifest = service.create_dataset({"folder_path": str(source), "manifest_name": "Managed jump"})["manifest_id"]
+    item_id = next(item["item_id"] for item in manifest_db.get_manifest_items(service.db_path, manifest)
+                   if Path(item["file_path"]).name == "second.png")
+    executable = tmp_path / "xanylabeling"
+    executable.touch()
+    service.external_tool_paths("x-anylabeling", str(executable))
+    processes = []
+
+    def launch(command, **kwargs):
+        assert not processes or processes[-1].poll() is not None
+        process = FakeProcess(command, **kwargs)
+        processes.append(process)
+        if len(processes) == 2:
+            process.exit_code = 2
+        return process
+
+    monkeypatch.setattr(tools.subprocess, "Popen", launch)
+    started = service.external_tool_session(manifest, "start", True)
+    folder = Path(started["working_folder"])
+    staged_first, staged_second = sorted(folder.glob("*.jpg"))
+    _write(staged_first.with_suffix(".json"), _sidecar("first edit"))
+
+    with pytest.raises(ServiceError, match="X-AnyLabeling 已關閉") as failure:
+        service.launch_tool(manifest, item_id, "x-anylabeling")
+    assert failure.value.status == 503
+    status = service.external_tool_session(manifest)
+    assert status["has_session"] and not status["active"]
+    assert not originals[0].with_suffix(".json").exists()
+    assert not originals[1].with_suffix(".json").exists()
+
+    assert service.launch_tool(manifest, item_id, "x-anylabeling")["managed_folder"]
+    command = processes[-1].command
+    assert command[:5] == [str(executable), "--filename", str(staged_second), "--output", str(folder)]
+    assert command[command.index("--work-dir") + 1] == str(folder.parent / "tool")
+    _write(staged_second.with_suffix(".json"), _sidecar("second edit"))
+
+    assert service.external_tool_session(manifest, "browse")["working_folder"] == str(folder)
+    assert processes[-1].command[:5] == [str(executable), "--filename", str(folder), "--output", str(folder)]
+    ended = service.external_tool_session(manifest, "stop")
+    assert not ended["has_session"] and ended["synced"] == 2
+    assert [image.read_bytes() for image in originals] == pixels
+    first, second = [json.loads(image.with_suffix(".json").read_text()) for image in originals]
+    assert first["shapes"][0]["label"] == "first edit" and first["imagePath"] == "first.png"
+    assert second["shapes"][0]["label"] == "second edit" and second["imagePath"] == "second.png"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_xany_natural_close_syncs_without_workbench_and_blocks_archive_until_settled(tmp_path, monkeypatch, conflict):
+    group = tmp_path / "media" / "inspection"
+    group.mkdir(parents=True)
+    image = group / "panel.png"
+    Image.new("RGB", (20, 20), "purple").save(image)
+    original_pixels = image.read_bytes()
+    sidecar = image.with_suffix(".json")
+    _write(sidecar, _sidecar("initial"))
+    service = AnnotationService(tmp_path / "app-data")
+    queue = AssetQueue(service)
+    asset, = queue.scan(str(group.parent))["assets"]
+    manifest = asset["manifest_id"]
+    executable = tmp_path / "xanylabeling"
+    executable.touch()
+    service.external_tool_paths("x-anylabeling", str(executable))
+    process = FakeProcess([])
+    monkeypatch.setattr(tools.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    closed = threading.Event()
+    on_exit = service.external_tools._on_exit
+
+    def observe_exit(manifest_id, exited_process):
+        try:
+            on_exit(manifest_id, exited_process)
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(service.external_tools, "_on_exit", observe_exit)
+    status = service.external_tool_session(manifest, "start")
+    staged, = Path(status["working_folder"]).glob("*.json")
+    _write(staged, _sidecar("native edit"))
+    before_sync = "newer local edit" if conflict else "initial"
+    if conflict:
+        _write(sidecar, _sidecar(before_sync))
+    assert queue.list_assets()["assets"][0]["status"] == "labeling"
+    with service._annotation_lock:
+        process.terminate()
+        assert service.external_tool_session(manifest)["sync_pending"]
+        assert queue.list_assets()["assets"][0]["status"] == "sync_pending"
+        assert queue.archive([asset["id"]])["archived"] == 0
+        assert json.loads(sidecar.read_text(encoding="utf-8"))["shapes"][0]["label"] == before_sync
+
+    assert closed.wait(2)
+    expected = "newer local edit" if conflict else "native edit"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["shapes"][0]["label"] == expected
+    assert image.read_bytes() == original_pixels
+    assert service.external_tool_session(manifest)["sync_pending"] == conflict
+    assert queue.archive([asset["id"]])["archived"] == (0 if conflict else 1)
+    assert staged.exists()
+    assert json.loads(staged.read_text(encoding="utf-8"))["shapes"][0]["label"] == "native edit"
 
 
 def test_xany_four_point_save_validates_corners_and_preserves_native_geometry(tmp_path):

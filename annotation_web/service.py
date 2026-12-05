@@ -30,7 +30,10 @@ from PIL import Image
 
 from annotation_runtime import data_root
 from annotation_runtime import _manifest_db as manifest_db
+from annotation_runtime.external_systems import sync_host_external_systems
+from domain.image_coordinates import jpeg_coordinates, oriented_annotation, oriented_prediction_image
 from domain.integrations.configuration import normalize_result_delivery_config
+from domain.yolo_xany_seed import find_class_source
 
 from . import prelabel
 from .external_tool_workflow import ExternalToolWorkflow, ExternalToolWorkflowError
@@ -158,13 +161,17 @@ def _load_module(name: str, path: Path) -> ModuleType:
 class AnnotationService:
     """Local application services used by the React UI and the desktop host."""
 
-    def __init__(self, app_data_dir: Path | str | None = None):
+    def __init__(
+        self, app_data_dir: Path | str | None = None, *,
+        folder_grant_resolver: Callable[[str], dict] | None = None,
+    ):
         if app_data_dir is not None:
             os.environ["APP_DATA_DIR"] = str(Path(app_data_dir).expanduser().resolve())
         self.data_dir = data_root()
         self.db_path = self.data_dir / "db" / "annotation-standalone-v1.sqlite"
+        self.folder_grant_resolver = folder_grant_resolver
         self.repo_root = Path(__file__).resolve().parents[1]
-        self.external_tools = ExternalToolWorkflow(self.data_dir, self.repo_root)
+        self.external_tools = ExternalToolWorkflow(self.data_dir, self.repo_root, self._sync_external_after_exit)
         if str(self.repo_root) not in sys.path:
             sys.path.insert(0, str(self.repo_root))
         self._instance = uuid4().hex[:12]
@@ -186,14 +193,14 @@ class AnnotationService:
     def video(self):
         from .video_workflow import VideoWorkflow
 
-        return VideoWorkflow(self.data_dir)
+        return VideoWorkflow(self.data_dir, lambda: self.external_tools.xany_executable())
 
     def run_video_action(self, action: str, *arguments: Any) -> Any:
         from .video_workflow import VideoWorkflowError
 
         try:
             return getattr(self.video, action)(*arguments)
-        except VideoWorkflowError as exc:
+        except (VideoWorkflowError, ExternalToolWorkflowError) as exc:
             raise ServiceError(exc.status, exc.message) from exc
 
     def _manifest(self, manifest_id: str) -> dict[str, Any]:
@@ -323,6 +330,18 @@ class AnnotationService:
         return Path(folder) if isinstance(folder, str) and folder else None
 
     @staticmethod
+    def _canvas_source_labels(manifest: dict[str, Any], image: Path) -> list[str]:
+        source = manifest.get("source_config") or {}
+        root_value = source.get("folder_path") or source.get("root")
+        if not isinstance(root_value, str) or not root_value:
+            return []
+        root = Path(root_value).expanduser().resolve()
+        folder = image.parent
+        if folder.name.lower() == "images" and folder.parent.is_relative_to(root):
+            folder = folder.parent
+        return find_class_source(folder, media_root=root).names
+
+    @staticmethod
     def _public_item(
         item: dict[str, Any],
         details: dict[str, Any] | None = None,
@@ -330,11 +349,13 @@ class AnnotationService:
         folder_root: Path | None = None,
     ) -> dict[str, Any]:
         path = Path(str(item.get("file_path") or ""))
+        coordinates = jpeg_coordinates(path)
+        width, height = coordinates.displayed if coordinates else (item.get("width"), item.get("height"))
         result = {
             "item_id": str(item.get("item_id") or ""),
             "name": path.name or str(item.get("item_id") or "Image"),
-            "width": item.get("width"),
-            "height": item.get("height"),
+            "width": width,
+            "height": height,
             "image_url": "image",
         }
         if details:
@@ -364,9 +385,38 @@ class AnnotationService:
             for row in rows
         ]
 
-    @staticmethod
-    def _local_source_settings(params: dict[str, Any]) -> tuple[Path, bool, list[str]]:
-        folder = str(params.get("folder_path") or "").strip()
+    def resolve_directory(
+        self, params: dict[str, Any], path_field: str, grant_field: str, *, require_grant: bool = False,
+    ) -> Any:
+        if grant_field not in params:
+            if require_grant and self.folder_grant_resolver is not None:
+                raise ServiceError(403, "請使用 NativeApp 選擇資料夾並授權存取。")
+            return params.get(path_field)
+        grant = params[grant_field]
+        if not isinstance(grant, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", grant) or params.get(path_field):
+            raise ServiceError(400, "資料夾授權格式不正確，請重新選擇。")
+        if self.folder_grant_resolver is None:
+            raise ServiceError(403, "這個工作階段無法使用 NativeApp 資料夾授權。")
+        try:
+            result = self.folder_grant_resolver(grant)
+            value = result.get("path") if isinstance(result, dict) else None
+            if not isinstance(value, str) or not Path(value).is_absolute():
+                raise ValueError("Invalid folder grant response")
+            path = Path(value)
+            if path.resolve(strict=True) != path or not path.is_dir():
+                raise ValueError("Folder grant no longer points to a directory")
+            return str(path)
+        except (OSError, RuntimeError, ValueError, ImportError) as exc:
+            raise ServiceError(403, "無法驗證資料夾授權。請回到 NativeApp 重新選擇資料夾。") from exc
+
+    def _local_source_settings(self, params: dict[str, Any]) -> tuple[Path, bool, list[str]]:
+        if "lv_handoff_id" in params:
+            handoff = next((entry for entry in self.pending_lv_handoffs() if entry["id"] == params["lv_handoff_id"]), None)
+            if handoff is None or params.get("folder_path") or "folder_grant_id" in params:
+                raise ServiceError(400, "找不到選定的 LV 交接資料夾。請重新選擇。")
+            folder = handoff["folder_path"]
+        else:
+            folder = str(self.resolve_directory(params, "folder_path", "folder_grant_id") or "").strip()
         if not folder:
             raise ServiceError(400, "請先輸入或選擇影像資料夾。")
         path = Path(folder).expanduser().resolve()
@@ -393,7 +443,9 @@ class AnnotationService:
                     image = base64.b64encode(thumbnail_jpeg(path)).decode("ascii")
             except (OSError, ValueError, Image.DecompressionBombError):
                 pass
-            samples.append({"path": path.relative_to(folder).as_posix(), "width": item["width"], "height": item["height"], "jpeg": image})
+            coordinates = jpeg_coordinates(path)
+            width, height = coordinates.displayed if coordinates else (item["width"], item["height"])
+            samples.append({"path": path.relative_to(folder).as_posix(), "width": width, "height": height, "jpeg": image})
         return {
             "total": len(matched),
             "unreadable": sum(not item["width"] or not item["height"] for item, _ in matched),
@@ -548,7 +600,10 @@ class AnnotationService:
 
     def iwisc_tenants(self) -> list[dict[str, Any]]:
         try:
-            rows = self._iwisc_domain_service().list_tenants()
+            with self._annotation_lock:
+                iwisc_service = self._iwisc_domain_service()
+                sync_host_external_systems(iwisc_service, self.data_dir)
+                rows = iwisc_service.list_tenants()
         except ServiceError:
             raise
         except Exception as exc:
@@ -562,7 +617,7 @@ class AnnotationService:
         api_token = str(params.get("api_token") or "").strip()
         try:
             delivery_config = normalize_result_delivery_config(
-                params.get("result_path"), params.get("result_method", "POST")
+                params.get("result_path"), params.get("result_method", "POST"), params.get("result_task_id_field"),
             )
         except ValueError as exc:
             raise ServiceError(400, str(exc)) from exc
@@ -658,6 +713,7 @@ class AnnotationService:
             "ant_id": str(task.get("ant_id") or ""),
             "ant_active": int(task.get("ant_active") or 0),
             "annotated_by": str(task.get("annotated_by") or ""),
+            "new_classification": task.get("new_classification"),
             "delivery_status": str(delivery_status.get("status") or "")
             if isinstance(delivery_status, dict) else "",
         }
@@ -688,7 +744,9 @@ class AnnotationService:
             raise ServiceError(409, "This iWISC task is complete and read-only")
         return task
 
-    def _sync_iwisc_task_bundle(self, manifest_id: str, item_id: str | None = None) -> dict[str, Any] | None:
+    def _sync_iwisc_task_bundle(
+        self, manifest_id: str, item_id: str | None = None, *, new_classification: str | None = None,
+    ) -> dict[str, Any] | None:
         manifest = self._manifest(manifest_id)
         reference = self._iwisc_manifest_ref(manifest)
         if reference is None:
@@ -710,39 +768,51 @@ class AnnotationService:
         annotation_json = dict(annotation_json) if isinstance(annotation_json, dict) else {}
         prior_bundle = annotation_json.get("react_sidecars")
         sidecar_items = dict(prior_bundle.get("items") or {}) if isinstance(prior_bundle, dict) else {}
-        classifications = self._process("012")._cfg.load_classifications(manifest_id)
+        annotations = {}
         for row in rows:
             current_id = str(row.get("item_id") or "")
             path = self._local_item_path(manifest, row)
             annotation = self._read_annotation(str(path.with_suffix(".json")))
+            annotations[current_id] = annotation
             sidecar_items[current_id] = {
                 "image_name": path.name,
                 "annotation": annotation,
-                "classification": str(classifications.get(current_id) or ""),
             }
+        classifications = self._resolved_classifications(manifest_id, rows, annotations=annotations)
+        for current_id in annotations:
+            sidecar_items[current_id]["classification"] = classifications[current_id]
         annotation_json["react_sidecars"] = {
             "format": "annotation-react-sidecar-bundle/v1",
             "items": sidecar_items,
         }
         try:
-            return domain_service.save_annotation(reference["task_id"], annotation_json)
+            return domain_service.save_annotation(
+                reference["task_id"], annotation_json, new_classification=new_classification,
+            )
         except Exception as exc:
             raise ServiceError(502, "The image was saved locally, but its iWISC task record could not be updated") from exc
 
-    def complete_iwisc_task(self, manifest_id: str, annotated_by: str) -> dict[str, Any]:
+    def complete_iwisc_task(
+        self, manifest_id: str, annotated_by: str, new_classification: str | None = None,
+    ) -> dict[str, Any]:
         worker_id = str(annotated_by or "").strip()
         if not worker_id or len(worker_id) > 128 or any(ord(char) < 32 for char in worker_id):
             raise ServiceError(400, "Enter a valid operator ID before completing this task")
+        if new_classification is not None and not isinstance(new_classification, str):
+            raise ServiceError(400, "最終分類結果必須是文字。")
+        classification = (new_classification or "").strip()
+        if len(classification) > 128 or any(ord(char) < 32 for char in classification):
+            raise ServiceError(400, "最終分類結果最多可輸入 128 個字元，且需在同一行。")
         manifest = self._manifest(manifest_id)
         reference = self._iwisc_manifest_ref(manifest)
         if reference is None:
             raise ServiceError(400, "This dataset is not linked to an iWISC task")
-        self._require_open_iwisc_task(manifest)
-        self._sync_iwisc_task_bundle(manifest_id)
-        try:
-            result = self._iwisc_domain_service().complete_task(reference["task_id"], worker_id)
-        except Exception as exc:
-            raise ServiceError(502, "The iWISC task could not be marked complete locally") from exc
+        with self._annotation_lock:
+            self._sync_iwisc_task_bundle(manifest_id, new_classification=classification or None)
+            try:
+                result = self._iwisc_domain_service().complete_task(reference["task_id"], worker_id)
+            except Exception as exc:
+                raise ServiceError(502, "The iWISC task could not be marked complete locally") from exc
         delivery = result.get("delivery") if isinstance(result.get("delivery"), dict) else {}
         status = str(delivery.get("status") or "unknown")
         return {
@@ -919,6 +989,54 @@ class AnnotationService:
             writer.writerow([answer_sha, answer_label])
         _atomic_text(answers_path, output.getvalue())
 
+    def _resolved_classifications(
+        self, manifest_id: str, rows: list[dict[str, Any]], *,
+        annotations: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, str]:
+        """Resolve explicit decisions first, including clears, then portable labels."""
+        cfg = self._process("012")._cfg
+        saved = cfg.load_classifications(manifest_id)
+        by_path = cfg.load_classifications_by_path()
+        manifest = None
+        results = {}
+        for row in rows:
+            item_id = row["item_id"]
+            value = saved.get(item_id)
+            raw_path = str(row.get("file_path") or "")
+            if not isinstance(value, str):
+                value = by_path.get(raw_path)
+            if isinstance(value, str):
+                results[item_id] = value.strip()
+                continue
+
+            annotation = annotations.get(item_id) if annotations is not None else None
+            path = None
+            if annotation is None or by_path:
+                if manifest is None:
+                    manifest = self._manifest(manifest_id)
+                try:
+                    path = self._local_item_path(manifest, row)
+                except (OSError, RuntimeError, ServiceError):
+                    pass
+            if path is not None:
+                indexed_label = by_path.get(str(path))
+                if isinstance(indexed_label, str):
+                    results[item_id] = indexed_label.strip()
+                    continue
+            if annotation is None:
+                if path is None:
+                    results[item_id] = ""
+                    continue
+                annotation = self._read_annotation(str(path.with_suffix(".json")))
+            flags = annotation.get("flags")
+            label = flags.get("classification") if isinstance(flags, dict) else None
+            image_name = annotation.get("imagePath")
+            refers_to_image = not image_name or (
+                isinstance(image_name, str) and Path(image_name.replace("\\", "/")).name == Path(raw_path).name
+            )
+            results[item_id] = label.strip() if isinstance(label, str) and refers_to_image else ""
+        return results
+
     def workspace(self, manifest_id: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         manifest = self._manifest(manifest_id)
         cfg = self._process("012")._cfg
@@ -942,12 +1060,15 @@ class AnnotationService:
         )
         if result.get("mode") != "ready":
             raise ServiceError(400, "Could not open the selected dataset")
-        classifications = self._process("012")._cfg.load_classifications(manifest_id)
+        rows = result.get("items", [])
+        annotations = {row["item_id"]: self._read_annotation(row.get("ann_path") or "") for row in rows}
+        classifications = self._resolved_classifications(manifest_id, rows, annotations=annotations)
         folder_root = self._display_folder_root(manifest)
         items = []
-        for item in result.get("items", []):
+        for item in rows:
             annotation_path = item.get("ann_path") or ""
-            ann = self._read_annotation(annotation_path)
+            ann = oriented_annotation(Path(str(item.get("file_path") or "")), annotations[item["item_id"]])
+            classification = classifications[item["item_id"]]
             review = self._review_data(str(item.get("file_path") or ""))
             shapes = ann["shapes"]
             annotation_modified_at = ""
@@ -961,12 +1082,12 @@ class AnnotationService:
                     item,
                     {
                         "has_annotation": bool(shapes or review.get("review_negative")),
-                        "has_classification": bool(classifications.get(item.get("item_id", ""))),
+                        "has_classification": bool(classification),
                         "has_bbox": bool(item.get("shape_count") or 0),
                         "shape_count": len(shapes),
                         "annotation_modified_at": annotation_modified_at,
                         "annotation_file_state": "present" if shapes else "empty" if annotation_modified_at else "missing",
-                        "classification": classifications.get(item.get("item_id", ""), ""),
+                        "classification": classification,
                         **review,
                         "shapes": shapes,
                         "max_conf": self._max_confidence(shapes),
@@ -992,11 +1113,13 @@ class AnnotationService:
     def items(self, manifest_id: str, view: str = "workspace", filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         folder_root = self._display_folder_root(self._manifest(manifest_id))
         filters = filters or {}
+        requested_filter = filters.get("filter", "全部")
+        classification_filter = view == "review" and requested_filter in {"已分類", "未分類"}
         if view == "review":
             result = self._process("018").execute_logic(
                 {
                     "manifest_id": manifest_id,
-                    "filter": filters.get("filter", "全部"),
+                    "filter": "全部" if classification_filter else requested_filter,
                     "label_filter": filters.get("label_filter", ""),
                     "review_filter": filters.get("review_filter", "全部"),
                     "cols_count": 3,
@@ -1017,10 +1140,14 @@ class AnnotationService:
                 }
             )
             rows = result.get("items", [])
-        classifications = self._process("012")._cfg.load_classifications(manifest_id)
+        annotations = {row["item_id"]: self._read_annotation(row.get("ann_path") or "") for row in rows}
+        classifications = self._resolved_classifications(manifest_id, rows, annotations=annotations)
         public = []
         for row in rows:
-            ann = self._read_annotation(row.get("ann_path") or "")
+            ann = annotations[row["item_id"]]
+            classification = classifications[row["item_id"]]
+            if classification_filter and bool(classification) != (requested_filter == "已分類"):
+                continue
             shapes = ann.get("shapes", [])
             review = self._review_data(str(row.get("file_path") or ""))
             public.append(
@@ -1029,13 +1156,8 @@ class AnnotationService:
                     {
                         "has_annotation": bool(shapes or review.get("review_negative")),
                         "has_bbox": bool(row.get("has_bbox", row.get("shape_count", 0))),
-                        "has_classification": bool(
-                            classifications.get(row.get("item_id", ""))
-                            or row.get("has_classification", False)
-                        ),
-                        "classification": classifications.get(
-                            row.get("item_id", ""), row.get("classification", "")
-                        ),
+                        "has_classification": bool(classification),
+                        "classification": classification,
                         "shape_count": int(row.get("shape_count") or 0),
                         "labels": row.get("labels") or list(dict.fromkeys(
                             str(shape.get("label") or "") for shape in shapes if shape.get("label")
@@ -1056,10 +1178,12 @@ class AnnotationService:
         manifest, item = self._raw_item(manifest_id, item_id)
         path = self._local_item_path(manifest, item)
         annotation_path = path.with_suffix(".json")
-        annotation = self._read_annotation(str(annotation_path))
+        annotation = oriented_annotation(path, self._read_annotation(str(annotation_path)))
+        classification = self._resolved_classifications(
+            manifest_id, [item], annotations={item_id: annotation}
+        )[item_id]
         annotation["imagePath"] = path.name
         annotation["imageData"] = None
-        classifications = self._process("012")._cfg.load_classifications(manifest_id)
         review = self._review_data(str(path))
         return {
             "item": self._public_item(
@@ -1067,9 +1191,10 @@ class AnnotationService:
                 {
                     "has_annotation": bool(annotation["shapes"] or review.get("review_negative")),
                     "has_bbox": any(shape.get("shape_type") == "rectangle" for shape in annotation.get("shapes", [])),
-                    "has_classification": bool(classifications.get(item_id, "")),
+                    "has_classification": bool(classification),
                     "shape_count": len(annotation.get("shapes", [])),
-                    "classification": classifications.get(item_id, ""),
+                    "classification": classification,
+                    "class_source_labels": self._canvas_source_labels(manifest, path),
                     **review,
                     "labels": list(dict.fromkeys(
                         str(shape.get("label") or "") for shape in annotation.get("shapes", []) if shape.get("label")
@@ -1172,6 +1297,10 @@ class AnnotationService:
         self._require_open_iwisc_task(self._manifest(manifest_id))
         manifest, item = self._raw_item(manifest_id, item_id)
         path = self._local_item_path(manifest, item)
+        coordinates = jpeg_coordinates(path)
+        width, height = coordinates.displayed if coordinates else (item.get("width"), item.get("height"))
+        if coordinates:
+            value = coordinates.annotation(value)
         shapes = value.get("shapes")
         if not isinstance(shapes, list) or len(shapes) > 10000:
             raise ServiceError(400, "Annotation must contain a valid shapes list")
@@ -1202,7 +1331,6 @@ class AnnotationService:
                         if set(coordinates) != set(corners):
                             raise ValueError
                         copied["points"] = [list(corner) for corner in corners]
-                    width, height = item.get("width"), item.get("height")
                     if (
                         x1 < 0
                         or y1 < 0
@@ -1225,39 +1353,70 @@ class AnnotationService:
                 "shapes": checked_shapes,
                 "imagePath": path.name,
                 "imageData": None,
-                "imageHeight": int(item.get("height") or value.get("imageHeight") or 0),
-                "imageWidth": int(item.get("width") or value.get("imageWidth") or 0),
+                "imageHeight": int(height or value.get("imageHeight") or 0),
+                "imageWidth": int(width or value.get("imageWidth") or 0),
             }
             _atomic_json(annotation_path, updated)
             self._sync_iwisc_task_bundle(manifest_id, item_id)
             review = self._review_data(str(path))
         return {"item_id": item_id, "saved": True, "shape_count": len(checked_shapes), **review}
 
-    def save_classification(self, manifest_id: str, item_id: str, label: str) -> dict[str, Any]:
-        self._require_open_iwisc_task(self._manifest(manifest_id))
+    @staticmethod
+    def _write_classification_flags(image_path: Path, label: str, score: float) -> None:
+        sidecar = image_path.with_suffix(".json")
+        if sidecar.is_symlink():
+            raise prelabel.PrelabelError("標注檔為符號連結，請確認檔案後再套用分類。")
+        if sidecar.exists():
+            try:
+                annotation = json.loads(sidecar.read_text(encoding="utf-8"))
+                if not isinstance(annotation, dict) or not isinstance(annotation.get("shapes"), list):
+                    raise ValueError
+                flags = annotation.get("flags", {})
+                if not isinstance(flags, dict):
+                    raise ValueError
+                stored_name = annotation.get("imagePath")
+                if stored_name and Path(stored_name.replace("\\", "/")).name != image_path.name:
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise prelabel.PrelabelError("無法安全更新現有標注檔，請先檢查標注格式。") from exc
+        else:
+            with Image.open(image_path) as image:
+                coordinates = jpeg_coordinates(image_path)
+                width, height = coordinates.displayed if coordinates else image.size
+            annotation = {
+                "version": "2.4.0", "shapes": [], "imagePath": image_path.name,
+                "imageData": None, "imageWidth": width, "imageHeight": height,
+            }
+            flags = {}
+        annotation["flags"] = {**flags, "classification": label, "confidence": round(score, 4)}
+        _atomic_json(sidecar, annotation)
+
+    def save_classification(
+        self, manifest_id: str, item_id: str, label: str, *, model_score: float | None = None,
+    ) -> dict[str, Any]:
         manifest, item = self._raw_item(manifest_id, item_id)
         path = self._local_item_path(manifest, item)
         label = label.strip()
         cfg = self._process("012")._cfg
         with self._annotation_lock:
+            self._require_open_iwisc_task(manifest)
+            if model_score is not None:
+                self._write_classification_flags(path, label, model_score)
+            # An empty string records an explicit clear and suppresses both older
+            # portable flags and the inherited label of a newly imported manifest.
             classifications = cfg.load_classifications(manifest_id)
-            if label:
-                classifications[item_id] = label
-            else:
-                classifications.pop(item_id, None)
+            classifications[item_id] = label
             cfg.save_classifications(manifest_id, classifications)
             by_path = cfg.load_classifications_by_path()
-            if label:
-                by_path[str(path)] = label
-            else:
-                by_path.pop(str(path), None)
+            by_path[str(path)] = label
             cfg.save_classifications_by_path(by_path)
             self._sync_duplicate_handoff_answer(manifest, item, label)
             self._sync_iwisc_task_bundle(manifest_id, item_id)
         return {"item_id": item_id, "classification": label}
 
     def review(
-        self, manifest_id: str, item_id: str, status: str, comment: str = "", *, negative: bool = False,
+        self, manifest_id: str, item_id: str, status: str, comment: str = "", *,
+        negative: bool = False, clear_record: bool = False,
     ) -> dict[str, Any]:
         self._require_open_iwisc_task(self._manifest(manifest_id))
         manifest, item = self._raw_item(manifest_id, item_id)
@@ -1272,6 +1431,12 @@ class AnnotationService:
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         with self._annotation_lock:
+            if clear_record:
+                if status != "pending" or negative:
+                    raise ServiceError(400, "只有重設為待審時可以清除原審核紀錄。")
+                self._require_open_iwisc_task(manifest)
+                review_path.unlink(missing_ok=True)
+                return {"item_id": item_id, "status": "pending", "comment": "", "review_negative": False}
             if negative:
                 revision = self._process("014").negative_sample_revision(str(path))
                 if status != "approved" or not revision:
@@ -1286,6 +1451,8 @@ class AnnotationService:
         result = self._process("017").execute_logic({"manifest_id": manifest_id})
         if result.get("error"):
             raise ServiceError(400, "Could not scan labels in the selected dataset")
+        rows = manifest_db.get_manifest_items(self.db_path, manifest_id)
+        classifications = self._resolved_classifications(manifest_id, rows)
         return {
             "manifest_id": manifest_id,
             "label_map": {
@@ -1296,7 +1463,7 @@ class AnnotationService:
             "total_items": result.get("total_items", 0),
             "annotated_xany": result.get("annotated_xany", 0),
             "label_counts": result.get("label_counts", {}),
-            "classification_counts": result.get("classification_counts", {}),
+            "classification_counts": dict(Counter(label for label in classifications.values() if label)),
             "export_count": result.get("export_count", 0),
         }
 
@@ -1333,18 +1500,59 @@ class AnnotationService:
         return {"opened": True}
 
     def update_labels(self, manifest_id: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
-        self._require_open_iwisc_task(self._manifest(manifest_id))
+        manifest = self._manifest(manifest_id)
         module = self._process("017")
         context = {"manifest_id": manifest_id}
+        if action == "rename":
+            source, target = str(params.get("old") or ""), str(params.get("new") or "")
+            operation, arguments = module.do_rename, (source, target)
+            transitions = {source: target} if source and target and source != target else {}
+        elif action == "merge":
+            sources, target = list(params.get("sources") or []), str(params.get("target") or "")
+            operation, arguments = module.do_merge, (sources, target)
+            transitions = {source: target for source in sources if isinstance(source, str) and source and target and source != target}
+        elif action == "delete":
+            source = str(params.get("label") or "")
+            operation, arguments = module.do_delete, (source,)
+            transitions = {source: ""} if source else {}
+        else:
+            raise ServiceError(404, "Unknown label operation")
+
         with self._annotation_lock:
-            if action == "rename":
-                count = module.do_rename(context, str(params.get("old") or ""), str(params.get("new") or ""))
-            elif action == "merge":
-                count = module.do_merge(context, list(params.get("sources") or []), str(params.get("target") or ""))
-            elif action == "delete":
-                count = module.do_delete(context, str(params.get("label") or ""))
-            else:
-                raise ServiceError(404, "Unknown label operation")
+            self._require_open_iwisc_task(manifest)
+            cfg = self._process("012")._cfg
+            classified = cfg.load_classifications(manifest_id)
+            by_path = cfg.load_classifications_by_path()
+            linked = []
+            if transitions and (classified or by_path):
+                for row in manifest_db.get_manifest_items(self.db_path, manifest_id):
+                    try:
+                        path = self._local_item_path(manifest, row)
+                    except (OSError, RuntimeError, ServiceError):
+                        continue
+                    item_id = row["item_id"]
+                    path_key = str(path)
+                    if classified.get(item_id) not in transitions and by_path.get(path_key) not in transitions:
+                        continue
+                    sidecar = path.with_suffix(".json")
+                    label = self._read_annotation(str(sidecar))["flags"].get("classification")
+                    if isinstance(label, str) and label in transitions:
+                        linked.append((item_id, path_key, sidecar, label, transitions[label]))
+            count = operation(context, *arguments)
+            classified_changed = path_index_changed = False
+            for item_id, path_key, sidecar, old, new in linked:
+                if self._read_annotation(str(sidecar))["flags"].get("classification") != new:
+                    continue
+                if classified.get(item_id) == old:
+                    classified[item_id] = new
+                    classified_changed = True
+                if by_path.get(path_key) == old:
+                    by_path[path_key] = new
+                    path_index_changed = True
+            if classified_changed:
+                cfg.save_classifications(manifest_id, classified)
+            if path_index_changed:
+                cfg.save_classifications_by_path(by_path)
         return {"updated": int(count), "labels": self.labels(manifest_id)}
 
     @staticmethod
@@ -1355,22 +1563,42 @@ class AnnotationService:
             raise ServiceError(400, "請選擇至少一種支援的匯出格式。")
         return list(dict.fromkeys(formats))
 
-    def export_preview(self, manifest_id: str, formats: list[str]) -> dict[str, Any]:
+    @staticmethod
+    def _export_policy(policy: Any) -> str:
+        if policy not in ("streamlit", "qualified"):
+            raise ServiceError(400, "請選擇支援的匯出規則。")
+        return policy
+
+    def export_preview(self, manifest_id: str, formats: list[str], policy: str = "qualified") -> dict[str, Any]:
         self._manifest(manifest_id)
-        return self._process("014").preview_react_export(manifest_id, self._export_formats(formats))
+        with self._annotation_lock:
+            items = manifest_db.get_manifest_items(self.db_path, manifest_id)
+            classifications = self._resolved_classifications(manifest_id, items)
+            return self._process("014").preview_react_export(
+                manifest_id, self._export_formats(formats), classifications=classifications, policy=self._export_policy(policy),
+            )
 
     def export(self, manifest_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        self._manifest(manifest_id)
+        manifest = self._manifest(manifest_id)
+        if "output_grant_id" in params:
+            directory = self.resolve_directory(params, "export_dir", "output_grant_id")
+            source = self._display_folder_root(manifest)
+            if source is not None and Path(directory).is_relative_to(source):
+                raise ServiceError(400, "請選擇影像來源以外的獨立匯出資料夾。")
+            params = {**params, "export_dir": directory}
         formats = self._export_formats(params.get("export_formats", ["coco_json"]))
+        policy = self._export_policy(params.get("scope_policy", "qualified"))
         revision = params.get("scope_revision", "")
         if not isinstance(revision, str) or (revision and not re.fullmatch(r"[0-9a-f]{64}", revision)):
             raise ServiceError(400, "請重新確認匯出範圍。")
-        result = self._process("014").execute_logic({
-            **params,
-            "manifest_id": manifest_id,
-            "export_formats": formats,
-            "react_scope": {"allow_partial": params.get("allow_partial") is True, "revision": revision},
-        })
+        with self._annotation_lock:
+            items = manifest_db.get_manifest_items(self.db_path, manifest_id)
+            result = self._process("014").execute_logic({
+                **params,
+                "manifest_id": manifest_id,
+                "export_formats": formats,
+                "react_scope": {"allow_partial": params.get("allow_partial") is True, "revision": revision, "policy": policy},
+            }, classification_lookup=self._resolved_classifications(manifest_id, items))
         result.pop("export_dir", None)
         result.pop("export_paths", None)
         result["handoff_delivered"] = bool(result.pop("lv_handoff_closed", None))
@@ -1385,11 +1613,9 @@ class AnnotationService:
             raise ServiceError(exc.status, exc.message) from exc
         return {"paths": paths}
 
-    def external_tool_session(self, manifest_id: str, action: str = "status", enhanced: bool = False) -> dict[str, Any]:
-        manifest = self._manifest(manifest_id)
-        if action != "status":
-            self._require_open_iwisc_task(manifest)
-
+    def _external_annotation_callbacks(
+        self, manifest_id: str,
+    ) -> tuple[Callable[[str], Path], Callable[[str, dict[str, Any]], None]]:
         def locate(item_id: str) -> Path:
             try:
                 item_manifest, item = self._raw_item(manifest_id, item_id)
@@ -1403,6 +1629,22 @@ class AnnotationService:
             except ServiceError as exc:
                 raise ValueError(exc.message) from exc
 
+        return locate, write
+
+    def _sync_external_after_exit(self, manifest_id: str, process: subprocess.Popen) -> None:
+        try:
+            with self._annotation_lock:
+                locate, write = self._external_annotation_callbacks(manifest_id)
+                self.external_tools.sync_exited(manifest_id, process, locate, write)
+        except ExternalToolWorkflowError:
+            # The staged sidecars are still available for an explicit retry.
+            pass
+
+    def external_tool_session(self, manifest_id: str, action: str = "status", enhanced: bool = False) -> dict[str, Any]:
+        manifest = self._manifest(manifest_id)
+        if action != "status":
+            self._require_open_iwisc_task(manifest)
+        locate, write = self._external_annotation_callbacks(manifest_id)
         try:
             with self._annotation_lock:
                 if action == "status":
@@ -1412,6 +1654,8 @@ class AnnotationService:
                              for item in manifest_db.get_manifest_items(self.db_path, manifest_id)]
                     labels = self._process("012")._cfg.load_config().get("annotation_labels", [])
                     return self.external_tools.start(manifest_id, items, labels, enhanced)
+                if action == "browse":
+                    return self.external_tools.browse(manifest_id)
                 if action == "sync":
                     return self.external_tools.sync(manifest_id, locate, write)
                 if action == "stop":
@@ -1427,25 +1671,33 @@ class AnnotationService:
         tool_id: str,
         executable_override: str = "",
     ) -> dict[str, Any]:
-        self._require_open_iwisc_task(self._manifest(manifest_id))
-        manifest, item = self._raw_item(manifest_id, item_id)
-        path = self._local_item_path(manifest, item)
         if tool_id not in TOOLS:
             raise ServiceError(400, "Unsupported annotation tool")
-        try:
-            from domain.tools.registry import get_tool_registry
+        with self._annotation_lock:
+            manifest, item = self._raw_item(manifest_id, item_id)
+            self._require_open_iwisc_task(manifest)
+            result = {"launched": True, "tool": tool_id, "item_id": item_id}
+            try:
+                if tool_id == "x-anylabeling" and self.external_tools.open_staged_image(manifest_id, item_id, executable_override):
+                    return {**result, "managed_folder": True}
+            except ExternalToolWorkflowError as exc:
+                raise ServiceError(exc.status, exc.message) from exc
 
-            labels = self._process("012")._cfg.load_config().get("annotation_labels", [])
-            options = self.external_tools.launch_options(tool_id, manifest_id, labels, executable_override)
-            _tool, adapter = get_tool_registry().get(tool_id)
-            error = adapter.launch_file(str(path), options)
-        except ExternalToolWorkflowError as exc:
-            raise ServiceError(exc.status, exc.message) from exc
-        except Exception as exc:  # tool installation is optional
-            raise ServiceError(503, "The selected annotation tool could not be started") from exc
-        if error:
-            raise ServiceError(503, "無法啟動外部標注工具。請在標注設定確認執行檔路徑與安裝狀態。")
-        return {"launched": True, "tool": tool_id, "item_id": item_id}
+            path = self._local_item_path(manifest, item)
+            try:
+                from domain.tools.registry import get_tool_registry
+
+                labels = self._process("012")._cfg.load_config().get("annotation_labels", [])
+                options = self.external_tools.launch_options(tool_id, manifest_id, labels, executable_override)
+                _tool, adapter = get_tool_registry().get(tool_id)
+                error = adapter.launch_file(str(path), options)
+            except ExternalToolWorkflowError as exc:
+                raise ServiceError(exc.status, exc.message) from exc
+            except Exception as exc:  # tool installation is optional
+                raise ServiceError(503, "The selected annotation tool could not be started") from exc
+            if error:
+                raise ServiceError(503, "無法啟動外部標注工具。請在標注設定確認執行檔路徑與安裝狀態。")
+            return result
 
     def store_yolo_model(
         self, filename: str, reader: Callable[[int], bytes], content_length: int
@@ -1731,6 +1983,7 @@ class AnnotationService:
         confidence: float,
         task: prelabel.PredictionTask,
         previous_classification: str,
+        include_approved: bool,
     ) -> prelabel.PreviewItem:
         item_id = item["item_id"]
         name = Path(str(item.get("file_path") or "")).name or item_id
@@ -1738,7 +1991,8 @@ class AnnotationService:
             path = self._local_item_path(manifest, item)
             with self._annotation_lock:
                 revision = self._prediction_revision(path)
-                if self._review_status(str(path)) == "approved":
+                approved = self._review_status(str(path)) == "approved"
+                if approved and not include_approved:
                     return prelabel.PreviewItem(item_id, name, "skipped", [], "影像已審核通過。")
                 if existing == "skip":
                     if task == "classification" and previous_classification:
@@ -1746,15 +2000,17 @@ class AnnotationService:
                                                     previous_classification=previous_classification)
                     if task == "detection" and revision.annotation_digest is not None:
                         return prelabel.PreviewItem(item_id, name, "skipped", [], "保留既有標注。")
-            if task == "classification":
-                classification = prelabel.validate_classification(predict(path), confidence)
-                if classification is None:
-                    return prelabel.PreviewItem(item_id, name, "empty", [], "沒有達到信心度門檻的影像分類。")
-                return prelabel.PreviewItem(item_id, name, "ready", [], revision=revision,
-                                            classification=classification, previous_classification=previous_classification)
-            with Image.open(path) as source:
-                width, height = source.size
-            predictions = prelabel.validate_predictions(predict(path), width, height, confidence)
+            with oriented_prediction_image(path) as model_input:
+                if task == "classification":
+                    classification = prelabel.validate_classification(predict(model_input), confidence)
+                    if classification is None:
+                        return prelabel.PreviewItem(item_id, name, "empty", [], "沒有達到信心度門檻的影像分類。")
+                    return prelabel.PreviewItem(item_id, name, "ready", [], revision=revision,
+                                                classification=classification, previous_classification=previous_classification,
+                                                overwrites_approved=approved)
+                with Image.open(model_input) as source:
+                    width, height = source.size
+                predictions = prelabel.validate_predictions(predict(model_input), width, height, confidence)
         except prelabel.PrelabelError as exc:
             return prelabel.PreviewItem(item_id, name, "error", [], str(exc))
         except (OSError, ServiceError):
@@ -1762,8 +2018,15 @@ class AnnotationService:
         except Exception:
             return prelabel.PreviewItem(item_id, name, "error", [], "模型無法處理此影像。請檢查格式或對此圖重試。")
         if not predictions:
+            if existing == "replace" and revision.annotation_digest is not None:
+                return prelabel.PreviewItem(
+                    item_id, name, "ready", [], "套用後會清除既有物件標注。", revision=revision,
+                    overwrites_approved=approved,
+                )
             return prelabel.PreviewItem(item_id, name, "empty", [], "沒有達到信心度門檻的預測。")
-        return prelabel.PreviewItem(item_id, name, "ready", predictions, revision=revision)
+        return prelabel.PreviewItem(
+            item_id, name, "ready", predictions, revision=revision, overwrites_approved=approved,
+        )
 
     def _prune_model_previews(self, now: float) -> None:
         for preview_id, preview in list(self._previews.items()):
@@ -1776,7 +2039,8 @@ class AnnotationService:
         path = self._local_item_path(manifest, item)
         try:
             with Image.open(path) as image:
-                width, height = image.size
+                coordinates = jpeg_coordinates(path)
+                width, height = coordinates.displayed if coordinates else image.size
         except OSError as exc:
             raise ServiceError(400, "無法在這張圖片上顯示範例，請改選可讀取的圖片。") from exc
         prediction = {
@@ -1803,8 +2067,11 @@ class AnnotationService:
         existing = params.get("existing", "skip")
         if task == "classification" and existing not in ("skip", "replace"):
             raise ServiceError(400, "請選擇保留或覆寫既有影像分類。")
-        if task == "detection" and existing not in ("skip", "append"):
-            raise ServiceError(400, "請選擇略過或保留既有標注並新增。")
+        if task == "detection" and existing not in ("skip", "append", "replace"):
+            raise ServiceError(400, "請選擇略過、追加或覆蓋既有物件標注。")
+        include_approved = params.get("include_approved", False)
+        if type(include_approved) is not bool or (include_approved and existing != "replace"):
+            raise ServiceError(400, "只可在覆蓋既有結果時納入已核准影像。")
         selected_ids = self._prediction_ids(params.get("item_ids"))
         all_items = {item["item_id"]: item for item in manifest_db.get_manifest_items(self.db_path, manifest_id)}
         if any(item_id not in all_items for item_id in selected_ids):
@@ -1814,7 +2081,9 @@ class AnnotationService:
             for item_id, item in all_items.items() if item.get("file_path")
         }
         sidecar_counts = Counter(annotation_keys.values())
-        classifications = self._process("012")._cfg.load_classifications(manifest_id) if task == "classification" else {}
+        classifications = self._resolved_classifications(
+            manifest_id, [all_items[item_id] for item_id in selected_ids]
+        ) if task == "classification" else {}
         provider, model_name, predict = self._prediction_provider(params, confidence, task)
         if not self._prediction_slots.acquire(blocking=False):
             raise ServiceError(429, "已有預標注正在執行。請等候完成後再試。")
@@ -1823,7 +2092,7 @@ class AnnotationService:
         try:
             for item_id in selected_ids:
                 source = all_items[item_id]
-                if task == "detection" and sidecar_counts[annotation_keys.get(item_id, "")] > 1:
+                if sidecar_counts[annotation_keys.get(item_id, "")] > 1:
                     item = prelabel.PreviewItem(
                         item_id, Path(source["file_path"]).name, "error", [],
                         "同一資料夾有相同檔名的影像，會共用標注檔。請重新命名後再試。",
@@ -1831,6 +2100,7 @@ class AnnotationService:
                 else:
                     item = self._model_preview_item(
                         manifest, source, existing, predict, confidence, task, str(classifications.get(item_id) or ""),
+                        include_approved,
                     )
                 row_size = len(json.dumps(item.public()).encode("utf-8"))
                 if size + row_size > prelabel.MAX_PREVIEW_BYTES:
@@ -1854,6 +2124,7 @@ class AnnotationService:
             "preview_id": preview_id,
             "model_name": model_name,
             "task": task,
+            "existing": existing,
             "labels": sorted({label for item in items.values() for label in item.labels()}),
             "items": [item.public() for item in items.values()],
         }
@@ -1897,13 +2168,38 @@ class AnnotationService:
             return None
         return shape["label"], shape["shape_type"], tuple(tuple(point) for point in shape["points"])
 
+    def _backup_model_replacement(
+        self, manifest_id: str, preview_id: str, item: prelabel.PreviewItem,
+        image_path: Path, original_annotation: str | None, *, previous_classification: str | None = None,
+    ) -> None:
+        backup_dir = self.data_dir / "prelabel-backups" / manifest_id / preview_id
+        if original_annotation is not None:
+            _atomic_text(backup_dir / f"{item.item_id}.json", original_annotation)
+        if previous_classification is not None:
+            _atomic_json(backup_dir / f"{item.item_id}.classification.json", {"classification": previous_classification})
+        if not item.overwrites_approved:
+            return
+
+        review_path = image_path.with_name(image_path.name + ".review.json")
+        previous_review = review_path.read_bytes()
+        if item.revision is None or hashlib.sha256(previous_review).hexdigest() != item.revision.review_digest:
+            raise prelabel.PrelabelError("審核已變更。請重新預覽此圖再套用。")
+        _atomic_text(backup_dir / f"{item.item_id}.review.json", previous_review.decode("utf-8"))
+        if self._prediction_revision(image_path) != item.revision:
+            raise prelabel.PrelabelError("影像、標注或審核已變更。請重新預覽此圖再套用。")
+        # Invalidate approval before writing new results. A partial disk
+        # failure must not leave an unreviewed annotation marked approved.
+        self.review(manifest_id, item.item_id, "pending", clear_record=True)
+
     def _apply_model_item(
         self,
         manifest: dict[str, Any],
         preview: prelabel.ModelPreview,
         item: prelabel.PreviewItem,
         mapped: dict[str, str | None],
-    ) -> int:
+        preview_id: str,
+        current_classification: str,
+    ) -> int | None:
         if item.revision is None:
             raise prelabel.PrelabelError("此影像沒有可套用的預測。")
         try:
@@ -1911,23 +2207,34 @@ class AnnotationService:
             path = self._local_item_path(manifest, raw)
         except ServiceError as exc:
             raise prelabel.PrelabelError("影像已移動或移除。請重新掃描資料集。") from exc
-        if self._prediction_revision(path) != item.revision or self._review_status(str(path)) == "approved":
+        if self._prediction_revision(path) != item.revision or (
+            self._review_status(str(path)) == "approved" and not item.overwrites_approved
+        ):
             raise prelabel.PrelabelError("影像、標注或審核已變更。請重新預覽此圖再套用。")
         if preview.task == "classification":
             if item.classification is None:
-                return 0
+                return None
             target = mapped[item.classification["label"]]
             if target is None:
-                return 0
-            classifications = self._process("012")._cfg.load_classifications(manifest["manifest_id"])
-            current_classification = str(classifications.get(item.item_id) or "")
+                return None
             if current_classification != item.previous_classification:
                 raise prelabel.PrelabelError("影像分類已變更。請重新預覽此圖再套用。")
-            if target == current_classification:
-                return 0
             if current_classification and preview.existing != "replace":
                 raise prelabel.PrelabelError("影像已有分類，請明確允許覆寫後再重新預覽。")
-            self.save_classification(manifest["manifest_id"], item.item_id, target)
+            if item.overwrites_approved or (preview.existing == "replace" and current_classification):
+                original = None
+                if item.revision.annotation_digest is not None:
+                    try:
+                        original = path.with_suffix(".json").read_bytes().decode("utf-8")
+                    except UnicodeError as exc:
+                        raise prelabel.PrelabelError("無法安全更新現有標注檔，請先檢查標注格式。") from exc
+                self._backup_model_replacement(
+                    manifest["manifest_id"], preview_id, item, path, original,
+                    previous_classification=current_classification,
+                )
+            self.save_classification(
+                manifest["manifest_id"], item.item_id, target, model_score=item.classification["score"],
+            )
             return 1
         suggestions = [
             {
@@ -1947,14 +2254,17 @@ class AnnotationService:
             for shape in item.predictions
             if mapped[shape["label"]] is not None
         ]
-        if not suggestions:
-            return 0
+        replacing = preview.existing == "replace"
+        if not suggestions and (not replacing or item.predictions or item.revision.annotation_digest is None):
+            return None
         existing = {}
+        original_text = None
         if item.revision.annotation_digest is not None:
-            if preview.existing != "append":
-                raise prelabel.PrelabelError("影像已有標注。請重新預覽並確認是否要新增。")
+            if preview.existing not in ("append", "replace"):
+                raise prelabel.PrelabelError("影像已有標注。請重新預覽並確認要追加或覆蓋。")
             try:
-                existing = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+                original_text = path.with_suffix(".json").read_bytes().decode("utf-8")
+                existing = json.loads(original_text)
                 if not isinstance(existing, dict) or not isinstance(existing.get("shapes"), list):
                     raise ValueError
                 stored_image = existing.get("imagePath")
@@ -1962,7 +2272,8 @@ class AnnotationService:
                     raise ValueError
             except (TypeError, ValueError, AttributeError) as exc:
                 raise prelabel.PrelabelError("無法合併現有標注檔，請先檢查檔案。") from exc
-        current = existing.get("shapes", [])
+        existing = oriented_annotation(path, existing)
+        current = [] if replacing else existing.get("shapes", [])
         # Repeated append previews can produce identical shapes. Keep the first copy.
         existing_shapes = {self._model_shape_identity(shape) for shape in current}
         additions = []
@@ -1971,10 +2282,13 @@ class AnnotationService:
             if key not in existing_shapes:
                 additions.append(shape)
                 existing_shapes.add(key)
-        if not additions:
-            return 0
+        if not additions and not replacing:
+            return None
         with Image.open(path) as source:
-            width, height = source.size
+            coordinates = jpeg_coordinates(path)
+            width, height = coordinates.displayed if coordinates else source.size
+        if replacing:
+            self._backup_model_replacement(manifest["manifest_id"], preview_id, item, path, original_text)
         self.save_annotation(
             manifest["manifest_id"], item.item_id,
             {**existing, "shapes": current + additions, "imageWidth": width, "imageHeight": height},
@@ -1990,11 +2304,25 @@ class AnnotationService:
             preview = self._previews.get(preview_id)
             if preview is None or preview.manifest_id != manifest_id:
                 raise ServiceError(409, "預覽已過期、已套用或不屬於此資料集。請重新預覽。")
+            if preview.task == "detection" and preview.existing == "replace" and params.get("confirm_replacement") is not True:
+                raise ServiceError(400, "請確認覆蓋既有物件標注後再套用。")
             ids = self._prediction_ids(params["item_ids"]) if "item_ids" in params else list(preview.items)
             if any(item_id not in preview.items for item_id in ids):
                 raise ServiceError(400, "只能套用這批預覽中的影像。")
             selected = [preview.items[item_id] for item_id in ids]
+            if any(item.overwrites_approved for item in selected) and (
+                params.get("confirm_replacement") is not True or params.get("confirm_approved_replacement") is not True
+            ):
+                raise ServiceError(400, "請確認覆蓋已核准影像並重新審核後再套用。")
             mapped = self._model_label_map(params.get("label_map", {}), selected, preview.task)
+            if preview.task == "classification":
+                requested = set(ids)
+                rows = manifest_db.get_manifest_items(self.db_path, manifest_id)
+                classifications = self._resolved_classifications(
+                    manifest_id, [row for row in rows if row["item_id"] in requested],
+                )
+            else:
+                classifications = {}
             del self._previews[preview_id]
 
             result = {"applied": 0, "skipped": 0, "errors": 0, "detected": 0, "items": []}
@@ -2005,8 +2333,10 @@ class AnnotationService:
                     row["message"] = item.message
                 else:
                     try:
-                        count = self._apply_model_item(manifest, preview, item, mapped)
-                        if count:
+                        count = self._apply_model_item(
+                            manifest, preview, item, mapped, preview_id, classifications.get(item.item_id, ""),
+                        )
+                        if count is not None:
                             row["status"] = "applied"
                             result["detected"] += count
                         else:
@@ -2056,7 +2386,8 @@ class AnnotationService:
                 except Exception as exc:
                     raise ServiceError(503, "Could not load the selected local YOLO model") from exc
             try:
-                prediction = model(str(path), conf=confidence, verbose=False)[0]
+                with oriented_prediction_image(path) as model_input:
+                    prediction = model(str(model_input), conf=confidence, verbose=False)[0]
                 height, width = (int(prediction.orig_shape[0]), int(prediction.orig_shape[1]))
                 shapes = []
                 for box in prediction.boxes:

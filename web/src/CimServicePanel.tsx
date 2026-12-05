@@ -1,13 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { request } from "./api";
+import { CIM_STATUS_LABELS, CimStatus, CimSyncHistory, displayCimTime } from "./CimSyncHistory";
 import "./cim-service.css";
 
 const SYSTEMS = ["iWISC", "SMM"];
 const DATA_TYPES = ["Simulation", "Issue", "Retrain"];
-const STATUS_LABELS: Record<string, string> = {
-  ok: "成功", done: "成功", success: "成功", succeeded: "成功", partial_fail: "部分失敗", failed: "失敗",
-  fail: "失敗", error: "失敗", validation_error: "驗證未通過", pending: "處理中",
-};
 
 type ImportedManifest = { manifest_id: string; name: string; item_count: number; source_type?: string };
 type Props = {
@@ -15,6 +12,15 @@ type Props = {
   manifestName?: string;
   disabled?: boolean;
   onManifestCreated?: (manifest: ImportedManifest) => void;
+};
+type ValidationIssue = { severity: "error" | "warning" | "info"; code: string; item_id: string; message: string };
+type SyncPreview = {
+  can_submit: boolean;
+  preview_id: string | null;
+  error: string | null;
+  scope_count: number;
+  total_count: number;
+  validation_issues: ValidationIssue[];
 };
 type SyncResult = {
   mode: string;
@@ -25,18 +31,6 @@ type SyncResult = {
   export_upload_status?: string;
   validation_issues?: Array<{ message: string }>;
   chunk_results?: Array<{ chunk: number; error?: string }>;
-};
-type Attempt = {
-  attempt_id?: string;
-  submit_id: string;
-  dataset_id: string;
-  service_url?: string;
-  started_at: string;
-  status: string;
-  ok_count: number;
-  failed_count: number;
-  error?: string;
-  export_upload_status?: string;
 };
 type ArchiveFilters = {
   service_url: string;
@@ -68,64 +62,56 @@ function localDate(daysFromToday = 0) {
   return `${date.getFullYear()}-${month}-${day}`;
 }
 
-function displayTime(value?: string) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? value : date.toLocaleString("zh-TW", { dateStyle: "medium", timeStyle: "short" });
-}
-
 function errorMessage(reason: unknown) {
   return reason instanceof Error ? reason.message : "CIM Service 操作未完成。";
 }
 
-function Status({ value }: { value?: string }) {
-  const label = value ? STATUS_LABELS[value] ?? value : "—";
-  return <span className="cim-status" data-status={label === "成功" ? "success" : /失敗|未通過/.test(label) ? "error" : undefined}>{label}</span>;
-}
-
 export function CimServicePanel({ manifestId, manifestName, disabled = false, onManifestCreated }: Props) {
   const [view, setView] = useState<"sync" | "archive">("sync");
-  const [serviceUrl, setServiceUrl] = useState("");
+  const [savedServiceUrl, setSavedServiceUrl] = useState("");
+  const [serviceUrlDraft, setServiceUrlDraft] = useState<string | null>(null);
   const [account, setAccount] = useState("");
   const [system, setSystem] = useState(SYSTEMS[0]);
   const [dataType, setDataType] = useState(DATA_TYPES[0]);
   const [destination, setDestination] = useState<string | null>(null);
-  const [scope, setScope] = useState("partial");
-  const [format, setFormat] = useState("none");
+  const [scope, setScope] = useState("full");
+  const [format, setFormat] = useState("coco_json");
   const [description, setDescription] = useState("");
   const [archiveSystem, setArchiveSystem] = useState("");
   const [archiveType, setArchiveType] = useState("");
   const [dateFrom, setDateFrom] = useState(() => localDate(-30));
   const [dateTo, setDateTo] = useState(() => localDate());
-  const [pending, setPending] = useState<"sync" | "query" | "download" | null>(null);
+  const [pending, setPending] = useState<"preview" | "sync" | "query" | "download" | null>(null);
   const operation = useRef(false);
   const [error, setError] = useState("");
-  const [historyError, setHistoryError] = useState("");
   const [historyRevision, setHistoryRevision] = useState(0);
-  const [history, setHistory] = useState<{ manifestId: string; attempts: Attempt[] }>();
+  const [preview, setPreview] = useState<{ formKey: string; response: SyncPreview }>();
   const [result, setResult] = useState<{ manifestId: string; response: SyncResult }>();
   const [archive, setArchive] = useState<{ filters: ArchiveFilters; result: ArchivePage }>();
   const [download, setDownload] = useState<Download>();
 
   const inactive = disabled || pending !== null;
+  const serviceUrl = serviceUrlDraft ?? savedServiceUrl;
   const syncPath = `/api/manifests/${encodeURIComponent(manifestId)}/cim-sync`;
   const target = destination ?? `${system}_${dataType}_${localDate().replaceAll("-", "")}`;
-  const attempts = history?.manifestId === manifestId ? history.attempts : [];
+  const syncOptions = {
+    service_url: serviceUrl, dataset_id: target, nt_account: account, system_name: system,
+    data_type: dataType, scope, export_format: format, description,
+  };
+  const formKey = JSON.stringify([manifestId, syncOptions]);
+  const previewResult = preview?.formKey === formKey ? preview.response : undefined;
+  const canPrepare = Boolean(manifestId && serviceUrl.trim() && target.trim() && account.trim());
   const syncResult = result?.manifestId === manifestId ? result.response : undefined;
   const page = archive?.result.page ?? 1;
   const pages = archive ? Math.max(1, Math.ceil(archive.result.total / archive.result.page_size)) : 1;
 
   useEffect(() => {
-    if (!manifestId || view !== "sync") return;
-    let active = true;
-    setHistoryError("");
-    void request<{ attempts: Attempt[] }>(syncPath).then(({ attempts }) => {
-      if (active) setHistory({ manifestId, attempts });
-    }).catch((reason: unknown) => {
-      if (active) setHistoryError(errorMessage(reason));
-    });
-    return () => { active = false; };
-  }, [historyRevision, manifestId, syncPath, view]);
+    const controller = new AbortController();
+    void request<{ service_url: string }>("/api/cim/settings", { signal: controller.signal }).then(({ service_url }) => {
+      if (!controller.signal.aborted && typeof service_url === "string") setSavedServiceUrl(service_url);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, []);
 
   async function perform(kind: NonNullable<typeof pending>, action: () => Promise<void>) {
     if (inactive || operation.current) return;
@@ -142,15 +128,24 @@ export function CimServicePanel({ manifestId, manifestName, disabled = false, on
     }
   }
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  function prepare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!manifestId || !serviceUrl.trim() || !target.trim() || !account.trim()) return;
+    if (!canPrepare) return;
+    void perform("preview", async () => {
+      setResult(undefined);
+      setPreview(undefined);
+      const response = await request<SyncPreview>(`${syncPath}/preview`, { method: "POST", body: JSON.stringify(syncOptions) });
+      setPreview({ formKey, response });
+    });
+  }
+
+  function submit() {
+    if (!canPrepare || !previewResult?.can_submit || !previewResult.preview_id) return;
+    const previewId = previewResult.preview_id;
     void perform("sync", async () => {
       setResult(undefined);
-      const response = await request<SyncResult>(syncPath, { method: "POST", body: JSON.stringify({
-        service_url: serviceUrl, dataset_id: target, nt_account: account, system_name: system,
-        data_type: dataType, scope, export_format: format, description,
-      }) });
+      setPreview(undefined);
+      const response = await request<SyncResult>(syncPath, { method: "POST", body: JSON.stringify({ ...syncOptions, preview_id: previewId }) });
       setResult({ manifestId, response });
       setHistoryRevision((previous) => previous + 1);
     });
@@ -194,25 +189,38 @@ export function CimServicePanel({ manifestId, manifestName, disabled = false, on
     </div>
     {error && <p className="cim-notice error" role="alert">{error}</p>}
     <div className="cim-fields">
-      <label>Service URL<input type="url" placeholder="https://service.example.com" value={serviceUrl} disabled={inactive} onChange={(event) => setServiceUrl(event.target.value)} /></label>
+      <label>Service URL<input type="url" placeholder="https://service.example.com" value={serviceUrl} disabled={inactive} onChange={(event) => setServiceUrlDraft(event.target.value)} /></label>
       <label>{view === "sync" ? "NT Account" : "NT Account（選填）"}<input value={account} maxLength={128} disabled={inactive} onChange={(event) => setAccount(event.target.value)} /></label>
     </div>
     {view === "sync" ? <>
-      {manifestId ? <form className="cim-form" onSubmit={submit}>
+      {manifestId ? <form className="cim-form" onSubmit={prepare}>
         <p className="cim-muted">目前資料集 · {manifestName || manifestId}</p>
         <fieldset className="cim-fields" disabled={inactive}>
           <label>系統名稱<select value={system} onChange={(event) => setSystem(event.target.value)}>{SYSTEMS.map((option) => <option key={option}>{option}</option>)}</select></label>
           <label>資料類型<select value={dataType} onChange={(event) => setDataType(event.target.value)}>{DATA_TYPES.map((option) => <option key={option}>{option}</option>)}</select></label>
-          <label>送出範圍<select value={scope} onChange={(event) => setScope(event.target.value)}><option value="partial">有標注或分類的影像</option><option value="full">全部影像</option></select></label>
-          <label>訓練格式<select value={format} onChange={(event) => setFormat(event.target.value)}><option value="none">不上傳格式包</option><option value="coco_json">COCO JSON</option><option value="yolo_txt">YOLO TXT</option></select></label>
+          <label>送出範圍<select value={scope} onChange={(event) => setScope(event.target.value)}><option value="full">全部影像</option><option value="partial">有標注或分類的影像</option></select></label>
+          <label>訓練格式<select value={format} onChange={(event) => setFormat(event.target.value)}><option value="coco_json">COCO JSON</option><option value="yolo_txt">YOLO TXT</option><option value="none">不上傳格式包</option></select></label>
           <label className="cim-wide">遠端資料集 ID<input value={target} maxLength={128} required onChange={(event) => setDestination(event.target.value)} /></label>
           <label className="cim-wide">資料描述（選填）<textarea value={description} maxLength={2000} rows={2} onChange={(event) => setDescription(event.target.value)} /></label>
         </fieldset>
-        <button className="primary-button" type="submit" disabled={inactive || !serviceUrl.trim() || !target.trim() || !account.trim()}>{pending === "sync" ? "正在送出…" : "送出標注至 Service"}</button>
+        {previewResult && <div className={`cim-notice cim-preflight${previewResult.can_submit ? "" : " error"}`} role={previewResult.can_submit ? "status" : "alert"}>
+          <strong>驗證摘要</strong>
+          <span>{previewResult.scope_count.toLocaleString()} / {previewResult.total_count.toLocaleString()} 張影像符合送出範圍</span>
+          {previewResult.error && <span>{previewResult.error}</span>}
+          {previewResult.validation_issues.length > 0 && <ul>{previewResult.validation_issues.map(({ severity, code, item_id, message }, index) =>
+            <li data-severity={severity} key={`${code}-${item_id}-${index}`}>{severity === "warning" && <strong>注意 · </strong>}{message}</li>
+          )}</ul>}
+        </div>}
+        <div className="cim-sync-actions">
+          <button className={previewResult?.can_submit ? "quiet-button" : "primary-button"} type="submit"
+            disabled={inactive || !canPrepare}>{pending === "preview" ? "驗證中…" : previewResult ? "重新驗證" : "預覽並驗證送出範圍"}</button>
+          <button className={previewResult?.can_submit ? "primary-button" : "quiet-button"} type="button" onClick={submit}
+            disabled={inactive || !canPrepare || !previewResult?.can_submit || !previewResult.preview_id}>{pending === "sync" ? "正在送出…" : "送出標注至 Service"}</button>
+        </div>
       </form> : <p className="cim-muted">選擇資料集後即可送出標注。</p>}
 
       {syncResult && <div className={`cim-notice${syncResult.mode === "done" ? "" : " error"}`} role={syncResult.mode === "done" ? "status" : "alert"}>
-        <strong>{STATUS_LABELS[syncResult.mode] ?? "同步結果"}</strong>
+        <strong>{CIM_STATUS_LABELS[syncResult.mode] ?? "同步結果"}</strong>
         {(syncResult.ok_count !== undefined || syncResult.failed_count !== undefined) && <span>{syncResult.ok_count ?? 0} 張成功 · {syncResult.failed_count ?? 0} 張失敗</span>}
         {syncResult.error && <span>{syncResult.error}</span>}
         {syncResult.history_error && <span>{syncResult.history_error}</span>}
@@ -222,19 +230,7 @@ export function CimServicePanel({ manifestId, manifestName, disabled = false, on
         {Boolean(syncResult.chunk_results?.some(({ error }) => error)) && <ul>{syncResult.chunk_results?.filter(({ error }) => error).map(({ chunk, error }) => <li key={chunk}>第 {chunk + 1} 批 · {error}</li>)}</ul>}
       </div>}
 
-      {manifestId && <section className="cim-history" aria-labelledby="cim-sync-history">
-        <h3 id="cim-sync-history">本機同步紀錄</h3>
-        {historyError ? <p role="alert">無法讀取紀錄 · {historyError}</p> : history?.manifestId !== manifestId ? <p className="cim-muted">正在讀取紀錄…</p> : attempts.length === 0 ? <p className="cim-muted">本資料集尚無同步紀錄。</p> : <ul className="cim-attempts">
-          {attempts.map((attempt, index) => <li key={attempt.attempt_id || attempt.submit_id || index}>
-            <div className="cim-row-title"><strong>{attempt.dataset_id}</strong><Status value={attempt.status} /></div>
-            <small>{displayTime(attempt.started_at)} · {attempt.ok_count} 張成功 · {attempt.failed_count} 張失敗</small>
-            {attempt.service_url && <small>{attempt.service_url}</small>}
-            {attempt.error && <span className="cim-muted">{attempt.error}</span>}
-            {attempt.export_upload_status === "ok" && <span className="cim-muted">訓練格式包已上傳</span>}
-            {attempt.export_upload_status?.startsWith("failed") && <span className="cim-muted">訓練格式包上傳失敗</span>}
-          </li>)}
-        </ul>}
-      </section>}
+      <CimSyncHistory manifestId={manifestId} revision={historyRevision} />
     </> : <>
       <form className="cim-form" onSubmit={queryArchive}>
         <fieldset className="cim-fields" disabled={inactive}>
@@ -249,8 +245,8 @@ export function CimServicePanel({ manifestId, manifestName, disabled = false, on
         <h3 id="cim-archive-title">上傳批次 · {archive.result.total.toLocaleString()} 筆</h3>
         {archive.result.items.length ? <ul className="cim-attempts">
           {archive.result.items.map((submission, index) => <li className="cim-submission" key={submission.submit_id || index}>
-            <div><div className="cim-row-title"><strong title={submission.submit_id}>{submission.dataset_id || submission.submit_id || "—"}</strong><Status value={submission.status} /></div>
-              <small>{[displayTime(submission.timestamp), submission.system_name, submission.data_type, submission.nt_account, `${submission.item_count ?? 0} 張`].filter(Boolean).join(" · ")}</small>
+            <div><div className="cim-row-title"><strong title={submission.submit_id}>{submission.dataset_id || submission.submit_id || "—"}</strong><CimStatus value={submission.status} /></div>
+              <small>{[displayCimTime(submission.timestamp), submission.system_name, submission.data_type, submission.nt_account, `${submission.item_count ?? 0} 張`].filter(Boolean).join(" · ")}</small>
               {submission.description && <p>{submission.description}</p>}</div>
             <button className="quiet-button" type="button" disabled={inactive || !submission.submit_id || ["failed", "fail", "error"].includes(submission.status ?? "")}
               aria-label={`重新下載 ${submission.submit_id}`} onClick={() => retrieve(submission.submit_id)}>{pending === "download" ? "正在下載…" : "重新下載"}</button>

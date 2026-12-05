@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import cim_service_workflow
+from . import cim_service_workflow, folder_picker, legacy_manifest_import, legacy_video_import, nativeapp_folders
+from .asset_queue import AssetQueue
 from .service import AnnotationService, MAX_LOCAL_MODEL_BYTES, MAX_LOCAL_SCRIPT_BYTES, ServiceError
 
 
@@ -65,6 +66,8 @@ def make_handler(
     static_dir: Path,
     allowed_origins: set[str],
 ) -> type[BaseHTTPRequestHandler]:
+    asset_queue = AssetQueue(service)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "ANnoTationWeb/1.0"
 
@@ -120,6 +123,15 @@ def make_handler(
             if not isinstance(value, dict):
                 raise ServiceError(400, "Request body must be a JSON object")
             return value
+
+        def _require_managed_folder(self, body: dict[str, Any], grant_field: str) -> None:
+            if service.folder_grant_resolver is not None and grant_field not in body:
+                raise ServiceError(403, "請使用 NativeApp 選擇資料夾並授權存取。")
+
+        def _legacy_media_root(self, body: dict[str, Any], field: str) -> dict[str, Any]:
+            if "media_folder_grant_id" not in body:
+                return body
+            return {**body, field: service.resolve_directory(body, field, "media_folder_grant_id")}
 
         def _authorize(self) -> bool:
             if not self._check_host():
@@ -177,7 +189,9 @@ def make_handler(
                 if not self._check_host() or not self._check_origin():
                     self._json(403, {"error": "This browser origin is not allowed"})
                     return
-                self._json(200, {"token": token})
+                self._json(200, {"token": token, "capabilities": {
+                    "pick_directory": folder_picker.available(), "pick_video": folder_picker.video_available(),
+                }})
                 return
             if not parts or parts[0] != "api":
                 if not self._check_host() or not self._check_origin():
@@ -188,6 +202,9 @@ def make_handler(
             if not self._authorize():
                 return
             try:
+                if parts == ["api", "cim", "settings"]:
+                    self._json(200, cim_service_workflow.connection_settings(service))
+                    return
                 if parts == ["api", "sources", "remote"]:
                     service_url = query.get("service_url", [""])[0]
                     self._json(200, {"datasets": service.remote_datasets(service_url)})
@@ -208,12 +225,18 @@ def make_handler(
                 if parts == ["api", "external-tools"]:
                     self._json(200, service.external_tool_paths())
                     return
+                if parts == ["api", "asset-queue"]:
+                    self._json(200, asset_queue.list_assets())
+                    return
                 if parts == ["api", "videos"]:
                     self._json(200, service.run_video_action("list_sessions"))
                     return
                 if parts[:2] == ["api", "videos"]:
                     if len(parts) == 3:
                         self._json(200, service.run_video_action("session", parts[2]))
+                        return
+                    if len(parts) == 6 and parts[3] == "frames" and parts[5] == "thumbnail":
+                        self._json(200, service.run_video_action("thumbnail", parts[2], parts[4]))
                         return
                     if len(parts) == 5 and parts[3] == "frames":
                         if not parts[4].isascii() or not parts[4].isdigit() or len(parts[4]) > 9:
@@ -257,7 +280,8 @@ def make_handler(
                         return
                     if parts[3:] == ["exports", "preview"]:
                         formats = query.get("formats", ["coco_json"])[0].split(",")
-                        self._json(200, service.export_preview(manifest_id, formats))
+                        policy = query.get("policy", ["qualified"])[0]
+                        self._json(200, service.export_preview(manifest_id, formats, policy))
                         return
                 self._json(404, {"error": "Not found"})
             except ServiceError as exc:
@@ -292,13 +316,53 @@ def make_handler(
                     self._json(201, store(query.get("filename", [""])[0], self.rfile.read, content_length))
                     return
                 body = self._read_json()
+                if parts == ["api", "pick-directory"]:
+                    self._json(200, {"path": folder_picker.pick_directory(body.get("purpose", "dataset"), body.get("default_path"))})
+                    return
+                if parts == ["api", "pick-video"]:
+                    self._json(200, {"path": folder_picker.pick_video()})
+                    return
+                if parts == ["api", "pick-file"]:
+                    self._json(200, {"path": folder_picker.pick_file(body.get("purpose"), body.get("default_path"))})
+                    return
+                if parts == ["api", "asset-queue"]:
+                    self._json(200, asset_queue.scan(service.resolve_directory(body, "folder_path", "folder_grant_id", require_grant=True)))
+                    return
+                if parts == ["api", "asset-queue", "archive"]:
+                    self._json(200, asset_queue.archive(body.get("asset_ids")))
+                    return
+                if parts == ["api", "legacy", "assets", "preview"]:
+                    self._json(200, asset_queue.preview_legacy(self._legacy_media_root(body, "source_root")))
+                    return
+                if parts == ["api", "legacy", "assets", "import"]:
+                    self._json(201, asset_queue.import_legacy(self._legacy_media_root(body, "source_root")))
+                    return
+                if parts[:3] == ["api", "legacy", "videos"] and len(parts) == 4 and parts[3] in {"preview", "import"}:
+                    for field, grant in (("workspace_path", "workspace_folder_grant_id"), ("source_root", "media_folder_grant_id")):
+                        body[field] = service.resolve_directory(body, field, grant, require_grant=True)
+                    handler = legacy_video_import.preview if parts[3] == "preview" else legacy_video_import.apply_import
+                    self._json(200, handler(service, body))
+                    return
                 if parts == ["api", "models", "check"]:
                     self._json(200, service.check_model_setup(body))
                     return
+                if parts == ["api", "legacy", "manifests", "preview"]:
+                    result = legacy_manifest_import.preview(service, self._legacy_media_root(body, "image_root"))
+                    if "media_folder_grant_id" in body:
+                        result.pop("image_root", None)
+                    self._json(200, result)
+                    return
+                if parts == ["api", "legacy", "manifests", "import"]:
+                    self._json(200, legacy_manifest_import.apply_import(service, self._legacy_media_root(body, "image_root")))
+                    return
                 if parts == ["api", "manifests"]:
+                    if body.get("mode", "local") == "local" and "lv_handoff_id" not in body:
+                        self._require_managed_folder(body, "folder_grant_id")
                     self._json(201, service.create_dataset(body))
                     return
                 if parts == ["api", "sources", "local", "preview"]:
+                    if "lv_handoff_id" not in body:
+                        self._require_managed_folder(body, "folder_grant_id")
                     self._json(200, service.preview_local_source(body))
                     return
                 if parts == ["api", "cim", "submissions", "query"]:
@@ -318,24 +382,43 @@ def make_handler(
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "videos"]:
                     if parts[3] == "propagate":
+                        if body.get("dino_model_path") or "dino_folder_grant_id" in body:
+                            body["dino_model_path"] = service.resolve_directory(
+                                body, "dino_model_path", "dino_folder_grant_id", require_grant=True,
+                            )
                         self._json(200, service.run_video_action("propagate", parts[2], body))
                         return
                     if parts[3] == "exports":
+                        body["output_dir"] = service.resolve_directory(body, "output_dir", "output_grant_id", require_grant=True)
                         self._json(200, service.run_video_action("export", parts[2], body))
                         return
+                    if parts[3] == "x-anylabeling":
+                        self._json(200, service.run_video_action("xany_clip", parts[2], body))
+                        return
+                if len(parts) == 6 and parts[:2] == ["api", "videos"] and parts[3] == "frames" and parts[5] == "x-anylabeling":
+                    self._json(200, service.run_video_action("xany_frame", parts[2], parts[4], body))
+                    return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "external-tool-session":
                     self._json(200, service.external_tool_session(parts[2], str(body.get("action") or ""), body.get("enhanced") is True))
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "cim-sync":
                     self._json(200, cim_service_workflow.sync_submit(service, parts[2], body))
                     return
+                if len(parts) == 5 and parts[:2] == ["api", "manifests"] and parts[3:] == ["cim-sync", "preview"]:
+                    self._json(200, cim_service_workflow.sync_preview(service, parts[2], body))
+                    return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "analysis-slices":
                     self._json(201, {"slice": service.save_analysis_slice(parts[2], body)})
+                    return
+                if len(parts) == 6 and parts[:2] == ["api", "manifests"] and parts[3] == "analysis-slices" and parts[5] == "delete":
+                    service.delete_analysis_slice(parts[2], parts[4])
+                    self._send(204, b"")
                     return
                 if len(parts) == 5 and parts[1] == "manifests" and parts[3] == "labels":
                     self._json(200, service.update_labels(parts[2], parts[4], body))
                     return
                 if len(parts) == 4 and parts[1] == "manifests" and parts[3] == "exports":
+                    self._require_managed_folder(body, "output_grant_id")
                     self._json(200, service.export(parts[2], body))
                     return
                 if len(parts) == 6 and parts[:2] == ["api", "manifests"] and parts[3] == "exports" and parts[5] == "reveal":
@@ -355,7 +438,9 @@ def make_handler(
                         self._json(200, service.apply_model(parts[2], body))
                         return
                 if len(parts) == 5 and parts[1] == "manifests" and parts[3:] == ["iwisc", "complete"]:
-                    self._json(200, service.complete_iwisc_task(parts[2], str(body.get("annotated_by") or "")))
+                    self._json(200, service.complete_iwisc_task(
+                        parts[2], str(body.get("annotated_by") or ""), body.get("new_classification"),
+                    ))
                     return
                 if len(parts) == 6 and parts[1] == "manifests" and parts[3] == "items" and parts[5] == "launch":
                     self._json(
@@ -405,6 +490,7 @@ def make_handler(
                                 str(body.get("status") or ""),
                                 str(body.get("comment") or ""),
                                 negative=body.get("negative") is True,
+                                clear_record=body.get("clear_record") is True,
                             ),
                         )
                         return
@@ -444,7 +530,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.host not in {"127.0.0.1", "localhost"}:
         parser.error("The local web API must bind to a loopback address")
-    service = AnnotationService(args.app_data_dir)
+    service = AnnotationService(args.app_data_dir, folder_grant_resolver=nativeapp_folders.managed_resolver())
     token = args.token or secrets.token_urlsafe(32)
     origins = _DEFAULT_DEV_ORIGINS | set(args.allowed_origin)
     static_dir = args.web_dir.expanduser().resolve()

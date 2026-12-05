@@ -31,7 +31,7 @@ provides:
       current_path: plugins/labeling/sheets/annotation.yaml   # ✅ moved here (P6); engine _reconcile scans sheets/*.yaml + plugins/*/sheets/*.yaml
       target_path: plugins/labeling/sheets/annotation.yaml
   mcp:
-    current_path: plugins/labeling/mcp/   # ✅ moved here (P6); launch: python -m plugins.labeling.mcp.server (PYTHONPATH=sidecar/python-engine)
+    current_path: annotation_mcp/       # Standalone launch: python -m annotation_mcp.server
     target_path: plugins/labeling/mcp/
   docs:
     current_path:                                # platform-level docs map: docs/README.md
@@ -39,7 +39,7 @@ provides:
       - docs/Annotation_Platform_Interface.md
       - docs/XANYLABELING_INTEGRATION.md
       - docs/sync-back-viewer-spec.md
-      - docs/modules/                            # per-module docs (module_006/008/009/012-018/026)
+      - docs/modules/                            # per-module docs (module_008/009/012-018/026)
     target_path: plugins/labeling/docs/
   tests:
     current_path: tests/annotation/              # + scripts/module_*/*_test.py
@@ -52,7 +52,6 @@ provides:
     # shared/ stays at scripts/shared (platform-shared, also used by module_021);
     # moved modules reach it via _HERE.parents[3]/"scripts"/"shared".
     active:
-      - { id: module_006, slug: animal-image-tagger,     name: 動物影像標記 }
       - { id: module_008, slug: video-tracking-annotator, name: 影片追蹤標注 }
       - { id: module_009, slug: unified-annotation-platform, name: 統一標注平台 }
       - { id: module_012, slug: annotation-session,       name: 標注作業 }

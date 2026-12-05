@@ -14,9 +14,16 @@ def install_driver(directory):
 
     target = Path(sys.argv[sys.argv.index("--filename") + 1])
     folder = target.is_dir()
-    name = "folder" if folder else "single"
+    managed = "--work-dir" in sys.argv
+    if folder and "xany-clips" in target.parts:
+        first = next(iter(sorted(target.glob("frame_*.json"))))
+        name = "video-clip" if json.loads(first.read_text(encoding="utf-8"))["shapes"] else "video-starter"
+    elif folder:
+        name = "browse" if (directory / "folder.json").exists() else "folder"
+    else:
+        name = "jump" if "external-tool-sessions" in target.parts else "single"
     result = directory / f"{name}.json"
-    if "--work-dir" not in sys.argv:
+    if not managed:
         # Keep the installed tool's ordinary user profile out of this test.
         profile = directory / "single-profile"
         profile.mkdir()
@@ -55,8 +62,9 @@ def install_driver(directory):
                 "version": window.app.applicationVersion(),
                 "image": str(image),
                 "annotation": annotation,
+                "files": [view.file_list_widget.item(index).text() for index in range(view.file_list_widget.count())],
             })
-            if not folder:
+            if name in {"single", "browse", "video-clip", "video-starter"}:
                 window.close()
 
         def publish(value):
@@ -75,7 +83,11 @@ def install_driver(directory):
                 assert image.parent == target if folder else image == target
                 width, height = canvas.pixmap.width(), canvas.pixmap.height()
                 assert width >= 300 and height >= 200
-                assert [shape.label for shape in canvas.shapes] == (["scratch"] if folder else [])
+                if name == "browse":
+                    assert [shape.label for shape in canvas.shapes] == ["scratch", "dent"]
+                    finish()
+                    return
+                assert [shape.label for shape in canvas.shapes] == (["scratch"] if folder and name != "video-starter" else [])
                 first = (0.52, 0.48) if folder else (0.12, 0.19)
                 second = (0.86, 0.79) if folder else (0.41, 0.44)
                 view.actions.create_rectangle_mode.trigger()

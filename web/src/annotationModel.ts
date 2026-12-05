@@ -83,12 +83,14 @@ export function filterItems<T extends { name: string; relative_folder?: string; 
       (status === "review-pending" && (!item.review_status || item.review_status === "pending"));
     const matchesClassification = classification === "all" ||
       (classification === "unclassified" && !item.classification) ||
+      (classification === "__any-classified" && Boolean(item.classification)) ||
       (classification !== "unclassified" && item.classification === classification);
     const itemLabels = item.labels ?? item.shapes?.map((shape) => shape.label) ?? [];
     const matchesLabel = label === "all" || itemLabels.includes(label);
     const hasObjects = (item.shapes?.length ?? item.shape_count ?? Number(Boolean(item.has_bbox))) > 0;
     const matchesObjects = objectFilter === "all" || hasObjects === (objectFilter === "with-objects");
     if (!matchesQuery || !matchesStatus || !matchesClassification || !matchesLabel || !matchesObjects) return false;
+    if (confidence === "legacy-low") return Boolean(item.max_conf && item.max_conf > 0 && item.max_conf < 0.5);
     if (confidence !== "low") return true;
     const minConfidence = item.shapes ? minimumAnnotationConfidence(item.shapes) : item.max_conf || null;
     return minConfidence !== null && minConfidence >= 0 && minConfidence < 0.5;

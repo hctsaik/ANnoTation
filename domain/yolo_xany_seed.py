@@ -162,20 +162,30 @@ def _names_from_data_yaml(text: str) -> list[str]:
     return _ordered_from_pairs(map_pairs)
 
 
-def _classes_from_dir(d: Path) -> tuple[list[str], str]:
+def _authorized_class_file(path: Path, media_root: Path | None) -> Path | None:
+    if media_root is None:
+        return path
+    try:
+        resolved = path.resolve()
+        return resolved if resolved.is_relative_to(media_root) else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def _classes_from_dir(d: Path, *, media_root: Path | None = None) -> tuple[list[str], str]:
     """Read ONE directory → (names, kind). ``classes.txt`` (one name per line)
     wins over ``data.yaml``. ``utf-8-sig`` so a Windows BOM never corrupts the
     first name. Returns ``([], "")`` if neither yields names or on any read error
     (never raises — discovery must not abort on one bad file)."""
     try:
-        cf = d / "classes.txt"
-        if cf.is_file():
+        cf = _authorized_class_file(d / "classes.txt", media_root)
+        if cf is not None and cf.is_file():
             names = [ln.strip() for ln in cf.read_text(encoding="utf-8-sig").splitlines()
                      if ln.strip()]
             if names:
                 return names, "classes.txt"
-        dy = d / "data.yaml"
-        if dy.is_file():
+        dy = _authorized_class_file(d / "data.yaml", media_root)
+        if dy is not None and dy.is_file():
             names = _names_from_data_yaml(dy.read_text(encoding="utf-8-sig"))
             if names:
                 return names, "data.yaml"
@@ -309,7 +319,8 @@ def _looks_dataset_related(p: Path) -> bool:
 
 
 def find_class_source(folder: Path, labels_dir: Path | None = None, *,
-                      max_up: int = 3, max_id: int | None = None) -> ClassSource:
+                      max_up: int = 3, max_id: int | None = None,
+                      media_root: Path | None = None) -> ClassSource:
     """Locate the YOLO class source for ``folder``, searching beyond it when the
     selected folder has none. Deterministic; see module docstring for the policy.
 
@@ -321,8 +332,22 @@ def find_class_source(folder: Path, labels_dir: Path | None = None, *,
     neighbour is never grabbed). A level's candidates must cover ``max_id``: if
     all are too small the search KEEPS CLIMBING for a correctly-sized source; if
     two correctly-sized lists DISAGREE it refuses. A beyond-folder pick is flagged.
+    With ``media_root`` use only canonical files within that authorized root in
+    the folder and its ancestors. This path also works before any boxes exist.
     """
     folder = Path(folder).resolve()
+    if media_root is not None:
+        root = Path(media_root).resolve()
+        for base in (folder, *folder.parents[:max_up]):
+            if not base.is_relative_to(root):
+                break
+            labels = Path(labels_dir) if labels_dir is not None and base == folder else base / "labels"
+            for directory in (base, labels):
+                names, kind = _classes_from_dir(directory, media_root=root)
+                if names:
+                    return ClassSource(names, str(directory / kind), kind, in_folder=base == folder)
+        return ClassSource()
+
     if labels_dir is None:
         _, labels_dir = _resolve_dirs(folder)
     labels_dir = Path(labels_dir)

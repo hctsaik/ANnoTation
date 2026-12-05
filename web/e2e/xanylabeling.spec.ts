@@ -52,7 +52,7 @@ async function configureTool(page: Page, service: ChildProcess, source: string, 
   await page.getByRole("button", { name: /保存工作區設定/ }).click();
   await expect(page.getByText("工作區設定已保存")).toBeVisible();
   await nav.getByRole("button", { name: "標注工作台", exact: true }).click();
-  await page.getByText("標注設定", { exact: true }).click();
+  await page.getByRole("tab", { name: "設定", exact: true }).click();
   await expect(page.getByLabel("外部標注工具")).toHaveValue("x-anylabeling");
   await page.getByLabel("工具執行檔（選填）").fill(launcher);
   await page.getByRole("button", { name: "儲存工具路徑" }).click();
@@ -120,18 +120,22 @@ if folder:
     await page.getByRole("button", { name: /外部工具/ }).click();
     await expect(page.getByText(/已要求本機標注工具/)).toBeVisible();
     await expect.poll(async () => readFile(sidecar, "utf-8").catch(() => "")).toContain("scratch");
+    await page.getByRole("tab", { name: "物件", exact: true }).click();
     // Simulate returning to ANnoTation after editing in a separate tool window.
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("scratch");
 
+    await page.getByRole("tab", { name: "設定", exact: true }).click();
     await page.getByRole("checkbox", { name: "使用對比與飽和度強化副本" }).check();
     await page.getByRole("button", { name: "以 X-AnyLabeling 開啟整個資料集" }).click();
     await expect(page.getByText(/標注工具執行中.*1 張強化圖/)).toBeVisible();
     await expect.poll(async () => readFile(launcher + ".folder-ready").then(() => true, () => false)).toBe(true);
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByRole("tab", { name: "物件", exact: true }).click();
     await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("dent");
     expect(JSON.parse(await readFile(sidecar, "utf-8"))).toMatchObject({ imagePath: "part.png", imageData: null, shapes: [{ label: "dent" }] });
     expect(await readFile(image)).toEqual(imageBytes);
+    await page.getByRole("tab", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "同步並結束" }).click();
     await expect(page.getByRole("button", { name: "以 X-AnyLabeling 開啟整個資料集" })).toBeVisible();
   } finally {
@@ -139,7 +143,7 @@ if folder:
   }
 });
 
-test("opens the installed X-AnyLabeling GUI and syncs rectangles drawn there", async ({ page }, testInfo) => {
+test("opens native X-AnyLabeling, jumps between staged images, and syncs rectangles", async ({ page }, testInfo) => {
   const launcher = process.env.ANNOTATION_E2E_XANYLABELING;
   test.skip(!launcher, "Set ANNOTATION_E2E_XANYLABELING to the official Python-installed xanylabeling executable");
   test.setTimeout(170_000);
@@ -151,6 +155,8 @@ test("opens the installed X-AnyLabeling GUI and syncs rectangles drawn there", a
   const source = join(temporary, "input images");
   const image = join(source, "part.png");
   const sidecar = join(source, "part.json");
+  const secondImage = join(source, "second.png");
+  const secondSidecar = join(source, "second.json");
   await mkdir(source);
   await run(python, ["-c", `from PIL import Image, ImageDraw
 import sys
@@ -161,6 +167,7 @@ draw.line((121, 113, 285, 220), fill="#4b6079", width=7)
 draw.ellipse((498, 267, 668, 382), fill="#8299af", outline="#607791", width=7)
 image.save(sys.argv[1])`, image]);
   const imageBytes = await readFile(image);
+  await writeFile(secondImage, imageBytes);
   const driver = join(ROOT, "web", "e2e", "fixtures", "xanylabeling-qt");
   const service = startService(temporary, {
     ...process.env,
@@ -172,7 +179,7 @@ image.save(sys.argv[1])`, image]);
   const singleShape = { label: "scratch", shape_type: "rectangle" };
   const folderShape = { label: "dent", shape_type: "rectangle" };
 
-  async function nativeResult(mode: "single" | "folder") {
+  async function nativeResult(mode: "single" | "folder" | "jump" | "browse") {
     const resultPath = join(temporary, `${mode}.json`);
     await expect.poll(() => readFile(resultPath, "utf-8").catch(() => ""), { timeout: 65_000 }).not.toBe("");
     const result = JSON.parse(await readFile(resultPath, "utf-8"));
@@ -185,28 +192,67 @@ image.save(sys.argv[1])`, image]);
 
   try {
     await configureTool(page, service, source, launcher!);
+    const navigation = page.getByRole("navigation", { name: "工作流程" });
+    await navigation.getByRole("button", { name: "審核", exact: true }).click();
+    await page.getByRole("button", { name: "詳細檢視 part.png", exact: true }).click();
+    const detail = page.getByRole("dialog", { name: "詳細檢視 · part.png" });
     const launch = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/launch"));
-    await page.getByRole("button", { name: /外部工具.*X-AnyLabeling/ }).click();
+    await detail.getByRole("button", { name: "在 X-AnyLabeling 開啟", exact: true }).click();
     expect((await launch).ok()).toBe(true);
     const single = await nativeResult("single");
     expect(single.image).toBe(await realpath(image));
     expect(single.annotation).toMatchObject({ version, imagePath: "part.png", imageData: null, shapes: [singleShape] });
     expect(single.annotation.shapes[0].points).toHaveLength(4);
     expect(single.annotation.shapes[0].points[0][1]).toBe(single.annotation.shapes[0].points[1][1]);
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => readFile(sidecar, "utf-8").catch(() => "")).toContain("scratch");
+    await detail.getByRole("button", { name: "重新讀取標注" }).click();
+    await expect(detail.getByText("scratch", { exact: true })).toBeVisible();
+    await detail.getByRole("button", { name: "關閉詳細檢視" }).click();
+    await navigation.getByRole("button", { name: "標注工作台", exact: true }).click();
+    await page.getByRole("tab", { name: "物件", exact: true }).click();
     await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("scratch");
     await expect(page.locator(".box-coordinates").first()).toHaveText(/^[1-9]\d* × [1-9]\d*$/);
 
+    await page.getByRole("tab", { name: "設定", exact: true }).click();
     await page.getByRole("checkbox", { name: "自動重新掃描標注" }).uncheck();
     await page.getByRole("checkbox", { name: "使用對比與飽和度強化副本" }).check();
     await page.getByRole("button", { name: "以 X-AnyLabeling 開啟整個資料集" }).click();
-    await expect(page.getByText(/標注工具執行中.*1 張強化圖/)).toBeVisible();
+    await expect(page.getByText(/標注工具執行中.*2 張強化圖/)).toBeVisible();
     const folder = await nativeResult("folder");
     expect(basename(folder.image)).toBe("000001-part.jpg");
     expect(folder.annotation).toMatchObject({ version, imagePath: "000001-part.jpg", shapes: [singleShape, folderShape] });
     expect(folder.annotation.shapes[1].points).toHaveLength(4);
-    await page.getByRole("button", { name: "同步回原圖" }).click();
-    await expect(page.getByText("已同步 1 張影像的標注。")).toBeVisible();
+
+    const jumpResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/launch"));
+    await page.getByTitle("在 X-AnyLabeling 開啟 second.png").click();
+    expect(await (await jumpResponse).json()).toMatchObject({ launched: true, managed_folder: true });
+    await expect(page.locator(".image-header .crumbs")).toHaveText("second.png");
+    const jump = await nativeResult("jump");
+    expect(basename(jump.image)).toBe("000002-second.jpg");
+    expect(jump.annotation).toMatchObject({ imagePath: "000002-second.jpg", shapes: [singleShape] });
+    expect(JSON.parse(await readFile(sidecar, "utf-8")).shapes).toHaveLength(1);
+    await expect(readFile(secondSidecar, "utf-8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    await page.getByRole("tab", { name: "設定", exact: true }).click();
+    await page.getByRole("button", { name: "瀏覽整個工作資料夾" }).click();
+    const browse = await nativeResult("browse");
+    expect(browse.files).toEqual([folder.image, jump.image]);
+    expect(browse.annotation.shapes).toEqual(folder.annotation.shapes);
+    // The native window closes after the screenshot. With browser auto-scan off,
+    // both source sidecars must be updated by the service's exit watcher alone.
+    await expect.poll(async () => {
+      try {
+        const first = JSON.parse(await readFile(sidecar, "utf-8"));
+        const second = JSON.parse(await readFile(secondSidecar, "utf-8"));
+        return [first.shapes.length, second.shapes.length];
+      } catch {
+        return null;
+      }
+    }).toEqual([2, 1]);
+    await page.getByRole("button", { name: /重新掃描/ }).click();
+    await page.getByRole("tab", { name: "物件", exact: true }).click();
+    await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("scratch");
+    await page.getByRole("button", { name: /part\.png/ }).click();
     await expect(page.getByLabel("第 2 個框選類別")).toHaveValue("dent");
     await expect(page.locator(".box-coordinates").nth(1)).toHaveText(/^[1-9]\d* × [1-9]\d*$/);
     const saved = JSON.parse(await readFile(sidecar, "utf-8"));
@@ -214,10 +260,13 @@ image.save(sys.argv[1])`, image]);
     expect(saved.shapes.map((shape: { points: number[][] }) => shape.points)).toEqual(
       folder.annotation.shapes.map((shape: { points: number[][] }) => shape.points),
     );
+    expect(JSON.parse(await readFile(secondSidecar, "utf-8"))).toMatchObject({ imagePath: "second.png", imageData: null, shapes: [singleShape] });
     expect(await readFile(image)).toEqual(imageBytes);
+    expect(await readFile(secondImage)).toEqual(imageBytes);
+    await page.getByRole("tab", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "同步並結束", exact: true }).click();
     await expect(page.getByRole("button", { name: "以 X-AnyLabeling 開啟整個資料集" })).toBeVisible();
-    await page.getByText("標注設定", { exact: true }).click();
+    await page.getByRole("tab", { name: "物件", exact: true }).click();
     await page.evaluate(() => window.scrollTo(0, 0));
     await testInfo.attach("React after native annotation sync", { body: await page.screenshot(), contentType: "image/png" });
   } finally {

@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util as _ilu
 import io
 import json
+import math
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -68,14 +69,16 @@ def validate_pre_sync(
         fname = Path(fp).name if fp else iid
 
         for s in shapes_map.get(iid, []):
-            if s.get("x2", 0) <= s.get("x1", 0) or s.get("y2", 0) <= s.get("y1", 0):
+            x1, y1, x2, y2 = (s.get(key, 0) for key in ("x1", "y1", "x2", "y2"))
+            if not all(math.isfinite(value) for value in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
                 issues.append(ValidationIssue(
                     severity="error",
                     code="invalid_bbox",
                     item_id=iid,
                     message=f"{fname} 包含面積為零或負的 BBox（label={s.get('label', '')}）",
                 ))
-            if not s.get("label", "").strip():
+            label = s.get("label", "")
+            if not isinstance(label, str) or not label.strip():
                 issues.append(ValidationIssue(
                     severity="error",
                     code="empty_label",
@@ -96,6 +99,56 @@ def validate_pre_sync(
         ))
 
     return issues
+
+
+class SyncPlan(NamedTuple):
+    items: list[dict]
+    send_items: list[dict]
+    shapes_map: dict[str, list[dict]]
+    classifications: dict[str, str]
+    issues: list[ValidationIssue]
+
+    def summary(self) -> dict:
+        errors = sum(issue.severity == "error" for issue in self.issues)
+        error = None
+        if errors:
+            error = f"發現 {errors} 個錯誤，請修正後再送出"
+        elif not self.send_items:
+            error = "送出範圍內沒有可送出的影像。"
+        return {
+            "can_submit": error is None,
+            "error": error,
+            "total_count": len(self.items),
+            "scope_count": len(self.send_items),
+            "validation_issues": [issue._asdict() for issue in self.issues],
+        }
+
+
+def prepare_sync(
+    manifest_id: str, scope: str, *, classification_lookup: dict[str, str] | None = None,
+) -> SyncPlan | None:
+    db_path = _cfg.get_manifest_db_path()
+    if _mdb.get_manifest(db_path, manifest_id) is None:
+        return None
+    items = _mdb.get_manifest_items(db_path, manifest_id)
+    classifications = _cfg.load_classifications(manifest_id) if classification_lookup is None else classification_lookup
+    shapes_map: dict[str, list[dict]] = {}
+    parse_issues: list[ValidationIssue] = []
+    for item in items:
+        iid, file_path = item["item_id"], item.get("file_path", "")
+        try:
+            annotation = _p14._load_xany_annotation(file_path)
+            shapes_map[iid] = _p14._parse_shapes(annotation.get("shapes", []))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            name = Path(file_path).name if file_path else iid
+            parse_issues.append(ValidationIssue("error", "invalid_annotation", iid, f"{name} 的標注格式無法讀取。"))
+
+    send_items = items if scope != "partial" else [
+        item for item in items
+        if shapes_map.get(item["item_id"]) or classifications.get(item["item_id"])
+    ]
+    issues = parse_issues + validate_pre_sync(items, shapes_map, classifications)
+    return SyncPlan(items, send_items, shapes_map, classifications, issues)
 
 
 # ─── 格式 zip 產生（記憶體） ───────────────────────────────────────────────────
@@ -276,7 +329,7 @@ def _post_multipart(
 
 # ─── 主流程 ───────────────────────────────────────────────────────────────────
 
-def execute_logic(params: dict) -> dict:
+def execute_logic(params: dict, plan: SyncPlan | None = None) -> dict:
     """
     params:
         manifest_id:   str
@@ -326,22 +379,21 @@ def execute_logic(params: dict) -> dict:
     if not service_url:
         return {**_base, "mode": "error", "error": "未填寫 Service URL"}
 
-    db_path = _cfg.get_manifest_db_path()
-    manifest = _mdb.get_manifest(db_path, manifest_id)
-    if manifest is None:
+    if plan is None:
+        plan = prepare_sync(manifest_id, scope)
+    if plan is None:
         return {**_base, "mode": "error", "error": f"找不到 Manifest：{manifest_id}"}
 
-    # ── 1. 組裝資料 ───────────────────────────────────────────────────────────
-    items = _mdb.get_manifest_items(db_path, manifest_id)
-    classifications = _cfg.load_classifications(manifest_id)
-
-    shapes_map: dict[str, list[dict]] = {}
-    for it in items:
-        iid = it["item_id"]
-        ann = _p14._load_xany_annotation(it.get("file_path", ""))
-        shapes_map[iid] = _p14._parse_shapes(ann.get("shapes", []))
+    summary = plan.summary()
+    _base["validation_issues"] = summary["validation_issues"]
+    _base["scope_count"] = summary["scope_count"]
+    if not summary["can_submit"]:
+        mode = "validation_error" if any(issue.severity == "error" for issue in plan.issues) else "error"
+        return {**_base, "mode": mode, "error": summary["error"]}
+    items, send_items, shapes_map, classifications, _ = plan
 
     # ── 1b. Pre-sync snapshot ─────────────────────────────────────────────────
+    db_path = _cfg.get_manifest_db_path()
     try:
         snap_rows: list[dict] = []
         for it in items:
@@ -362,31 +414,6 @@ def execute_logic(params: dict) -> dict:
             _mdb.save_snapshots_bulk(db_path, manifest_id, snap_rows)
     except Exception:
         pass  # snapshot failure must not block sync
-
-    # ── 2. 驗證 ───────────────────────────────────────────────────────────────
-    validation_issues = validate_pre_sync(items, shapes_map, classifications)
-    _base["validation_issues"] = [
-        {"severity": vi.severity, "code": vi.code, "item_id": vi.item_id, "message": vi.message}
-        for vi in validation_issues
-    ]
-    if any(vi.severity == "error" for vi in validation_issues):
-        err_n = sum(1 for vi in validation_issues if vi.severity == "error")
-        return {**_base, "mode": "validation_error",
-                "error": f"發現 {err_n} 個錯誤，請修正後再送出"}
-
-    # ── 3. scope 篩選 ─────────────────────────────────────────────────────────
-    if scope == "partial":
-        send_items = [
-            it for it in items
-            if shapes_map.get(it["item_id"]) or classifications.get(it["item_id"], "")
-        ]
-    else:
-        send_items = list(items)
-
-    if not send_items:
-        return {**_base, "mode": "error", "error": "沒有可送出的項目（scope=partial 但無已標注項）"}
-
-    _base["scope_count"] = len(send_items)
 
     # ── 4. 送出 (chunks) ──────────────────────────────────────────────────────
     submit_id = str(uuid.uuid4())

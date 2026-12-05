@@ -1,0 +1,167 @@
+.canvas-panel .canvas-viewport {
+  display: flex;
+  overflow: hidden;
+}
+
+.canvas-viewport > :is(.annotation-canvas, .image-loading) {
+  flex: none;
+  margin: auto;
+}
+
+.canvas-viewport:has(.annotation-canvas:focus-visible) {
+  outline: 2px solid var(--focus-ring, #42c5a0);
+  outline-offset: -2px;
+}
+
+.canvas-inspection-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 27px;
+  padding: 4px 12px;
+  background: #192a2b;
+  border-top: 1px solid #344b4a;
+  color: #c9d8d7;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.canvas-inspection-status output {
+  display: inline-block;
+  min-width: 9ch;
+  padding-inline: 2px;
+  color: #f1f8f7;
+  font-family: ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.annotation-object-empty {
+  margin: 3px 12px 12px;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  color: var(--studio-subtle);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.annotation-object-geometry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 2px 12px 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--studio-accent-light);
+}
+
+.annotation-object-geometry > span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font: 600 11px/1.4 ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--studio-ink);
+}
+
+.annotation-object-geometry small {
+  color: var(--studio-subtle);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.annotation-object-geometry .text-action {
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.annotation-studio .canvas-view-menu > div {
+  width: min(208px, 75vw);
+  max-height: min(58vh, 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.canvas-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  padding-block-end: 4px;
+  border-block-end: 1px solid var(--line);
+}
+
+.canvas-menu-wide { grid-column: 1 / -1; }
+
+.canvas-class-visibility {
+  margin: 2px 12px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--studio-ink);
+  font-size: 12px;
+}
+
+.canvas-class-visibility summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 29px;
+  padding: 3px 8px;
+  list-style: none;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.canvas-class-visibility summary::-webkit-details-marker { display: none; }
+.canvas-class-visibility summary::after { content: "⌄"; }
+.canvas-class-visibility[open] summary::after { transform: rotate(180deg); }
+.canvas-class-visibility summary:focus-visible { outline-offset: -2px; }
+.canvas-class-visibility summary > span {
+  margin-inline-start: auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--studio-subtle);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-class-visibility ul {
+  display: grid;
+  gap: 2px;
+  max-height: 144px;
+  margin: 0;
+  padding: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  border-block-start: 1px solid var(--line);
+}
+
+.canvas-class-visibility li, .canvas-class-visibility label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.canvas-class-visibility label { flex: 1; min-height: 27px; }
+.canvas-class-visibility input { flex: none; margin: 0 1px 0 3px; accent-color: var(--studio-accent); }
+.canvas-class-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.canvas-class-count { margin-inline-start: auto; color: var(--studio-subtle); font-variant-numeric: tabular-nums; }
+.canvas-class-visibility .quiet-button { flex-shrink: 0; min-height: 27px; padding: 2px 5px; }
+.canvas-class-visibility .quiet-button[aria-pressed="true"] { background: var(--studio-accent-light); color: var(--studio-accent); }
+.annotation-object-list .box-row[data-hidden="true"] { opacity: .62; }
+
+.canvas-touch-help { display: none; }
+
+@media (hover: none) and (pointer: coarse) {
+  .canvas-touch-help { display: inline; }
+  .canvas-pointer-help, .canvas-inspection-status > [aria-hidden="true"] { display: none; }
+  .canvas-class-visibility summary, .canvas-class-visibility label, .canvas-class-visibility .quiet-button { min-height: 44px; }
+  .annotation-studio .canvas-view-menu button.quiet-button { min-height: 44px; }
+}

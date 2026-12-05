@@ -4,6 +4,7 @@ import importlib
 import json
 import math
 import os
+import pickle
 import re
 import shutil
 import signal
@@ -52,6 +53,7 @@ class PreviewItem:
     revision: ImageRevision | None = None
     classification: dict[str, Any] | None = None
     previous_classification: str = ""
+    overwrites_approved: bool = False
 
     def labels(self) -> list[str]:
         if self.classification is not None:
@@ -67,6 +69,7 @@ class PreviewItem:
             **({"message": self.message} if self.message else {}),
             **({"classification": self.classification} if self.classification is not None else {}),
             **({"previous_classification": self.previous_classification} if self.previous_classification else {}),
+            **({"overwrites_approved": True} if self.overwrites_approved else {}),
         }
 
 
@@ -248,8 +251,23 @@ def _nearby_class_names(model_path: Path) -> list[str]:
     return []
 
 
+def _load_resnet_checkpoint(torch: Any, networks: Any, model_path: Path) -> Any:
+    try:
+        return torch.load(str(model_path), map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError:
+        # Module 016 also accepted torchvision's serialized ResNet50 model.
+        nn = torch.nn
+        classes = [
+            set, networks.resnet.ResNet, networks.resnet.Bottleneck, nn.Conv2d,
+            nn.BatchNorm2d, nn.ReLU, nn.MaxPool2d, nn.Sequential,
+            nn.AdaptiveAvgPool2d, nn.Linear,
+        ]
+        with torch.serialization.safe_globals(classes):
+            return torch.load(str(model_path), map_location="cpu", weights_only=True)
+
+
 def torch_classifier(model_path: Path) -> Callable[[Path], dict[str, Any]]:
-    """Load a trusted TorchScript classifier or a torchvision ResNet50 weight dictionary."""
+    """Load a trusted TorchScript classifier or a torchvision ResNet50 checkpoint."""
     model = transform = torch = None
     labels: list[str] = []
 
@@ -268,23 +286,27 @@ def torch_classifier(model_path: Path) -> Callable[[Path], dict[str, Any]]:
                 loaded = torch.jit.load(str(model_path), map_location="cpu", _extra_files=extras)
             except (OSError, RuntimeError, ValueError):
                 try:
-                    checkpoint = torch.load(str(model_path), map_location="cpu", weights_only=True)
+                    networks = importlib.import_module("torchvision.models")
+                    checkpoint = _load_resnet_checkpoint(torch, networks, model_path)
+                    if type(checkpoint) is networks.resnet.ResNet:
+                        checkpoint = checkpoint.state_dict()
                     if not isinstance(checkpoint, dict):
                         raise ValueError
                     configured_labels = checkpoint.get("class_names", checkpoint.get("labels"))
                     if not labels and configured_labels is not None:
                         labels = _class_names(configured_labels)
                     weights = next((checkpoint[key] for key in ("state_dict", "model_state_dict", "model") if key in checkpoint), checkpoint)
+                    if type(weights) is networks.resnet.ResNet:
+                        weights = weights.state_dict()
                     if not isinstance(weights, dict) or "fc.weight" not in weights:
                         raise ValueError
                     classes = int(weights["fc.weight"].shape[0])
                     if classes < 1 or classes > 10000:
                         raise ValueError
-                    networks = importlib.import_module("torchvision.models")
                     loaded = networks.resnet50(weights=None, num_classes=classes)
                     loaded.load_state_dict(weights, strict=True)
                 except Exception as exc:
-                    raise PrelabelError("無法載入 PyTorch 分類模型。請使用 TorchScript 或 torchvision ResNet50 的 state_dict；其他模型可透過自訂 Python 接入。") from exc
+                    raise PrelabelError("無法載入 PyTorch 分類模型。請使用 TorchScript 或 torchvision ResNet50 模型檔；其他模型可透過自訂 Python 接入。") from exc
             else:
                 if not labels and extras["class_names.json"]:
                     try:

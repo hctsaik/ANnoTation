@@ -53,7 +53,7 @@ describe("external annotation tool controls", () => {
     const onRefresh = vi.fn();
     const { rerender } = render(<Fixture onRefresh={onRefresh} />);
     await act(async () => {});
-    fireEvent.change(screen.getByLabelText("掃描間隔"), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText("掃描間隔（秒）"), { target: { value: "5" } });
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(mocks.request).toHaveBeenLastCalledWith("/api/manifests/dataset/external-tool-session", {
       method: "POST", body: JSON.stringify({ action: "sync" }),

@@ -99,6 +99,10 @@
 
 .cim-attempts :is(p, small) { color: var(--studio-subtle); }
 .cim-attempts :is(p, small) + p { margin-top: 4px; }
+.cim-attempt-details { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; font-size: 12px; }
+.cim-attempt-details > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; }
+.cim-attempt-details dt { color: var(--studio-subtle); }
+.cim-attempt-details dd { margin: 0; overflow-wrap: anywhere; }
 
 .cim-attempts > .cim-submission {
   grid-template-columns: minmax(0, 1fr) auto;
@@ -137,6 +141,9 @@
 
 .cim-notice.error { color: #88243a; background: #fdf0f4; border-color: #ae4560; }
 .cim-notice ul { margin: 0; padding-inline-start: 20px; }
+.cim-preflight { justify-self: stretch; }
+.cim-preflight li[data-severity="warning"] { color: #725117; }
+.cim-sync-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .cim-paging { color: var(--studio-subtle); font-size: 12px; }
 
 @media (max-width: 500px) {

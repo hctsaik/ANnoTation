@@ -37,7 +37,7 @@ type Props = {
   onFiltersChange: (filters: AnalysisFilters) => void;
   selectedId: string;
   onInspect: (itemId: string) => void;
-  onReview: (itemId?: string) => void;
+  onReview: (itemId?: string, showDetail?: boolean) => void;
   onExport: () => void;
   onReleaseSlice: () => void;
   onOpenData?: () => void;
@@ -345,7 +345,7 @@ export function DatasetAnalysis({
         onInspect(itemId);
       }} onReview={(itemId) => {
         setPreviewOpen(false);
-        onReview(itemId);
+        onReview(itemId, true);
       }} />}
   </>;
 }

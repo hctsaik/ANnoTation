@@ -94,12 +94,18 @@ npm run e2e
 
 The repository-wide default pytest collection still encounters two legacy
 module tests that import a Windows-only sibling path; the focused commands above
-avoid those unrelated legacy modules. These steps cover source development in a
-browser only. The NSIS package below is Windows-specific, and macOS packaging or
-NativeApp host integration has not been verified.
+avoid those unrelated legacy modules. These steps run the source app in a
+browser. The NSIS package below targets Windows. The acceptance matrix records
+the separate NativeApp Host and installer checks.
 
-Vite proxies API requests to the local Python service. Browser mode accepts paths
-as text.
+Vite proxies API requests to the local Python service. When the service can open
+a system folder dialog, use **選擇影像資料夾** or **選擇匯出資料夾** in the browser.
+You can also type the directory path directly.
+
+Existing `config/external_systems.yaml` declarations can be loaded from
+`CIM_LOG_DIR` or the app data directory. For the iWISC Label Server, set the
+result path to `/tasks/{ant_id}/result`, select `POST`, and select
+`platform_task_id` as the result's platform ID field.
 
 ### Windows Tauri and NativeApp development
 
@@ -205,19 +211,23 @@ ANNOTATION_E2E_XANYLABELING=/absolute/path/to/bin/xanylabeling npm run e2e -- xa
 
 ## Additional workspaces
 
-- **資料集 → 資料來源** offers extension selection, an image preview before
-  creating a dataset, and pending VisualLatent handoffs where available.
+- **資料集 → 資料來源** offers extension selection, a folder scan preview
+  before import, a preview of the first 20 images in the current imported
+  dataset, and pending VisualLatent handoffs where available.
 - **審核 → 縮圖網格** offers overlays and individual approval and rejection
   actions without opening the editor.
-- **分析 → 資料集健康度** shows classification distribution, annotation file
-  health, reviewer activity, and export records. **匯出** shows actual split
-  counts and can open a recorded output folder.
+- **分析 → 資料集健康度** shows annotation and classification progress, review
+  counts, annotation file health, and CIM sync and export records. **匯出** shows
+  actual split counts and can open a recorded output folder.
 - **資料集 → CIM Service** offers Sync Back, submission history, and local
   re-ingestion of downloaded batches. It uses the configured target Service.
 - **資料集 → 影片追蹤** takes a local video, propagates manual boxes across a
   selected frame range, and exports X-AnyLabeling, LabelMe, or ISAT files.
   Video tracking requires OpenCV in the local Python service environment.
-  DINO tracking additionally needs a compatible local model and runtime.
+  DINO tracking also requires PyTorch, Transformers, and a local model folder
+  with the model configuration, image processor configuration, and weights.
+- **資料集 → 匯入舊版紀錄** can restore the saved anchor and tracked frames from
+  a selected Streamlit 008 workspace into the app's video workspace.
 
 ## Local model support
 
@@ -245,7 +255,8 @@ segmentation polygons can use the same preview. For a YOLO classification
 checkpoint, select **推論類型 → 整張圖片分類**.
 
 **PyTorch 分類器** runs trusted `.pt` or `.pth` TorchScript classifiers and
-torchvision ResNet50 state dictionaries on CPU. The classifier receives a single
+torchvision ResNet50 checkpoints on CPU, including saved ResNet50 model objects
+from the Streamlit workflow. The classifier receives a single
 RGB image resized and center cropped to 224 px with ImageNet normalization. A
 TorchScript model should return logits shaped `[1, classes]` or `[classes]`.
 ResNet50 checkpoints can include `class_names` or `labels`. TorchScript models
@@ -352,5 +363,7 @@ CPU YOLO browser test with a trusted detection checkpoint and a sample image.
 The existing process modules are reused behind the local service boundary, and
 the connector contracts are owned by this repository so it can run independently
 of a NativeApp checkout. The React runtime supports local folders, remote Service
-dataset downloads, and synthetic iWISC listing and claim. Verification against a
-target iWISC service and a packaged native desktop host remain pending.
+dataset downloads, and iWISC task ingestion and result delivery. An isolated
+iWISC Label Server instance verified task claim, annotation delivery, and
+platform ID readback. Target deployment and desktop release checks are recorded
+in the [migration acceptance matrix](docs/react-migration-test-cases.md).

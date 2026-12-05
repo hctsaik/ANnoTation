@@ -50,9 +50,11 @@ class AnnotationMCPHandlers:
         target_format: str,
         api_token: str | None = None,
     ) -> str:
-        return call_service(
-            lambda: self.service.register_tenant(system_name, server_host_name, target_format, api_token)
-        )
+        def register() -> dict:
+            tenant = self.service.register_tenant(system_name, server_host_name, target_format, api_token)
+            return {key: value for key, value in tenant.items() if key != "api_token"}
+
+        return call_service(register)
 
     def list_tenants(self) -> str:
         return call_service(self.service.list_tenants)

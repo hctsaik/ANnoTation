@@ -9,7 +9,7 @@ _RESULT_PLACEHOLDERS = {"ant_id", "task_id"}
 
 
 def normalize_result_delivery_config(
-    path: object, method: object = "POST"
+    path: object, method: object = "POST", task_id_field: object = None,
 ) -> dict[str, str] | None:
     """Return a constrained opt-in REST result endpoint configuration.
 
@@ -46,7 +46,12 @@ def normalize_result_delivery_config(
     normalized_method = str(method or "POST").strip().upper()
     if normalized_method not in {"POST", "PUT", "PATCH"}:
         raise ValueError("Result delivery method must be POST, PUT, or PATCH")
-    return {"result_path": endpoint, "result_method": normalized_method}
+    config = {"result_path": endpoint, "result_method": normalized_method}
+    if task_id_field == "platform_task_id":
+        config["result_task_id_field"] = task_id_field
+    elif task_id_field is not None and task_id_field != "task_id":
+        raise ValueError("Result task ID field must be task_id or platform_task_id")
+    return config
 
 
 __all__ = ["normalize_result_delivery_config"]

@@ -1,4 +1,5 @@
-import type { ExportHistoryEntry, ExportResult, Item } from "./types";
+import { CimSyncHistory } from "./CimSyncHistory";
+import type { ExportHistoryEntry, ExportResult, Item, Manifest } from "./types";
 import "./dataset-report.css";
 
 function count(value: number) {
@@ -58,16 +59,27 @@ export function ExportReport({ result }: { result: ExportResult }) {
   </div>;
 }
 
-export function DatasetReport({ items, ...history }: HistoryProps & { items: readonly Item[] }) {
+export function DatasetReport({ items, manifestId, manifest, active, ...history }: HistoryProps & {
+  items: readonly Item[]; manifestId: string; manifest?: Manifest; active: boolean;
+}) {
   const classifications: Record<string, number> = Object.create(null);
+  const labels: Record<string, number> = Object.create(null);
   const reviewers: Record<string, number> = Object.create(null);
+  const reviews = { approved: 0, rejected: 0, pending: 0 };
   const rejected: Item[] = [];
   let lastAnnotation = "";
-  let missing = 0, empty = 0, withObjects = 0, noClass = 0, objects = 0, min = Infinity, max = 0;
+  let missing = 0, empty = 0, withObjects = 0, classified = 0, noClass = 0, objects = 0, min = Infinity, max = 0;
   for (const item of items) {
     const shapes = item.shape_count ?? item.shapes?.length ?? 0;
-    if (item.classification) classifications[item.classification] = (classifications[item.classification] ?? 0) + 1;
-    if (item.reviewer && item.review_status !== "pending") reviewers[item.reviewer] = (reviewers[item.reviewer] ?? 0) + 1;
+    if (item.classification) {
+      classified++;
+      classifications[item.classification] = (classifications[item.classification] ?? 0) + 1;
+    }
+    for (const shape of item.shapes ?? []) {
+      if (shape.label) labels[shape.label] = (labels[shape.label] ?? 0) + 1;
+    }
+    reviews[item.review_status ?? "pending"]++;
+    if (item.reviewer) reviewers[item.reviewer] = (reviewers[item.reviewer] ?? 0) + 1;
     if (item.review_status === "rejected" && item.review_comment?.trim()) rejected.push(item);
     if (item.annotation_modified_at && item.annotation_modified_at > lastAnnotation) lastAnnotation = item.annotation_modified_at;
     if (item.annotation_file_state === "missing") missing++;
@@ -81,12 +93,21 @@ export function DatasetReport({ items, ...history }: HistoryProps & { items: rea
     }
   }
   return <section className="dataset-report page-section" aria-labelledby="dataset-report-title">
-    <h1 id="dataset-report-title">資料集健康度</h1>
-    <dl className="card report-metrics">
-      <div><dt>含物件標注</dt><dd>{count(withObjects)} / {count(items.length)}</dd></div>
-      <div><dt>有物件但未分類</dt><dd>{count(noClass)}</dd></div>
-      <div><dt>缺少標注檔</dt><dd>{count(missing)}</dd></div>
-      <div><dt>空標注檔</dt><dd>{count(empty)}</dd></div>
+    <header>
+      <h1 id="dataset-report-title">資料集健康度</h1>
+      {manifest && <p className="report-meta">{manifest.name}
+        {manifest.created_at && <> · 建立於 <time dateTime={manifest.created_at}>{time(manifest.created_at)}</time></>}
+      </p>}
+    </header>
+    <dl className="card report-metrics" aria-label="資料集進度">
+      <div><dt>總圖數</dt><dd>{count(items.length)}</dd></div>
+      <div><dt>含物件標注</dt><dd>{count(withObjects)} / {count(items.length)}
+        {items.length > 0 && <progress value={withObjects} max={items.length} aria-label="標注完成度" />}
+      </dd></div>
+      <div><dt>已分類</dt><dd>{count(classified)} / {count(items.length)}
+        {items.length > 0 && <progress value={classified} max={items.length} aria-label="分類完成度" />}
+      </dd></div>
+      <div><dt>匯出次數</dt><dd>{count(history.entries.length)}</dd></div>
     </dl>
     <div className="report-columns">
       <section className="card report-panel">
@@ -95,20 +116,31 @@ export function DatasetReport({ items, ...history }: HistoryProps & { items: rea
           <div><dt>最後標注時間</dt><dd>{time(lastAnnotation)}</dd></div>
           <div><dt>每張已標注影像的平均物件數</dt><dd>{withObjects ? (objects / withObjects).toFixed(1) : "—"}</dd></div>
           <div><dt>已標注影像的物件數範圍</dt><dd>{withObjects ? `${count(min)}–${count(max)}` : "—"}</dd></div>
+          <div><dt>有物件但未分類</dt><dd>{count(noClass)}</dd></div>
+          <div><dt>缺少標注檔</dt><dd>{count(missing)}</dd></div>
+          <div><dt>空標注檔</dt><dd>{count(empty)}</dd></div>
         </dl>
+        <Distribution title="物件標籤分布" values={labels} />
         <Distribution title="整圖分類分布" values={classifications} />
       </section>
-      <section className="card report-panel">
-        <h2>審核紀錄</h2>
+      <section className="card report-panel" aria-labelledby="dataset-review-title">
+        <h2 id="dataset-review-title">審核紀錄</h2>
+        <dl className="report-rows" aria-label="審核狀態統計">
+          <div><dt>核准</dt><dd>{count(reviews.approved)}</dd></div>
+          <div><dt>退回</dt><dd>{count(reviews.rejected)}</dd></div>
+          <div><dt>待審</dt><dd>{count(reviews.pending)}</dd></div>
+        </dl>
         <Distribution title="依審核者統計" values={reviewers} />
         {rejected.length > 0 && <details><summary>退回備註（{count(rejected.length)} 筆）</summary>
           <ul className="report-notes">{rejected.map((item) => <li key={item.item_id}>
             <strong>{item.relative_folder ? `${item.relative_folder}/` : ""}{item.name}</strong>
+            {item.reviewed_at && <> · <time dateTime={item.reviewed_at}>{time(item.reviewed_at)}</time></>}
             <p>{item.review_comment}</p>
           </li>)}</ul>
         </details>}
       </section>
     </div>
     <div className="card report-panel"><ExportHistory {...history} /></div>
+    <CimSyncHistory manifestId={manifestId} active={active} summary />
   </section>;
 }

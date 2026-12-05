@@ -71,6 +71,8 @@ test("restores the selected dataset and supports reversible pending filters", as
 
 test("records an approval decision in the review workflow", async ({ page }) => {
   await page.getByRole("button", { name: /審核$/ }).click();
+  await expect(page.getByRole("heading", { name: "審核圖庫" })).toBeVisible();
+  await page.getByRole("button", { name: "逐張審核" }).click();
   await expect(page.getByRole("heading", { name: "審核決策" })).toBeVisible();
   await page.getByRole("button", { name: /核准標注/ }).click();
   await expect(page.getByText("已核准這張圖片")).toBeVisible();

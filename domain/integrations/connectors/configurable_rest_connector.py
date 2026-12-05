@@ -71,7 +71,7 @@ def resolve_paths(mapping: dict | None) -> dict:
             m["fields"] = {**_DEFAULTS["fields"], **mapping["fields"]}
         if mapping.get("result_path"):
             result = normalize_result_delivery_config(
-                mapping.get("result_path"), mapping.get("result_method", "POST")
+                mapping.get("result_path"), mapping.get("result_method", "POST"), mapping.get("result_task_id_field"),
             )
             if result is None:
                 raise ValueError("Result endpoint path is required")
@@ -230,7 +230,7 @@ class ConfigurableRestConnector(ExternalSystemConnector):
         url = self._url(url_path)
         payload = {
             "ant_id": ant_id,
-            "task_id": platform_task_id,
+            self._m.get("result_task_id_field", "task_id"): platform_task_id,
             "annotation_json": annotation_json,
             "new_classification": new_classification,
             "annotated_by": annotated_by,

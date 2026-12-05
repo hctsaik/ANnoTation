@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -13,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 from uuid import uuid4
 import zipfile
+
+from annotation_runtime import _manifest_db as manifest_db
 
 if TYPE_CHECKING:
     from .service import AnnotationService
@@ -45,8 +48,28 @@ def sync_history(service: AnnotationService, manifest_id: str) -> dict[str, Any]
     return {"attempts": [entry for entry in reversed(attempts) if isinstance(entry, dict)]}
 
 
-def sync_submit(service: AnnotationService, manifest_id: str, params: dict[str, Any]) -> dict[str, Any]:
-    service._manifest(manifest_id)
+def connection_settings(service: AnnotationService) -> dict[str, str]:
+    from .service import ServiceError
+
+    try:
+        saved = service._process("013")._cfg.load_config().get("service_url")
+        return {"service_url": service._remote_service_url(saved) if saved else ""}
+    except (OSError, ValueError, ServiceError):
+        return {"service_url": ""}
+
+
+def _remember_service_url(service: AnnotationService, service_url: str) -> None:
+    with service._annotation_lock:
+        try:
+            config = service._process("013")._cfg
+            settings = config.load_config()
+            if settings.get("service_url") != service_url:
+                config.save_config({**settings, "service_url": service_url})
+        except (OSError, ValueError):
+            pass  # A settings write shouldn't prevent validation or a history query.
+
+
+def _sync_options(service: AnnotationService, params: dict[str, Any]) -> dict[str, str]:
     service_url = service._remote_service_url(_text(params, "service_url", 2048))
     dataset_id = _text(params, "dataset_id", 128)
     scope = _text(params, "scope", 8)
@@ -61,22 +84,58 @@ def sync_submit(service: AnnotationService, manifest_id: str, params: dict[str, 
         raise _error(400, "請選擇送出範圍和訓練格式。")
     if system_name not in _SYSTEMS or data_type not in _DATA_TYPES or not nt_account or any(ord(char) < 32 for char in nt_account):
         raise _error(400, "請填寫系統、資料類型和有效的 NT Account。")
+    return {
+        "service_url": service_url, "dataset_id": dataset_id, "scope": scope, "export_format": export_format,
+        "system_name": system_name, "data_type": data_type, "nt_account": nt_account, "description": description,
+    }
 
+
+def _preview_id(manifest_id: str, options: dict[str, str], plan: tuple) -> str:
+    data = json.dumps([manifest_id, options, plan], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def _prepare_sync(service: AnnotationService, manifest_id: str, scope: str):
+    rows = manifest_db.get_manifest_items(service.db_path, manifest_id)
+    return service._process("013").prepare_sync(
+        manifest_id, scope, classification_lookup=service._resolved_classifications(manifest_id, rows),
+    )
+
+
+def sync_preview(service: AnnotationService, manifest_id: str, params: dict[str, Any]) -> dict[str, Any]:
+    service._manifest(manifest_id)
+    options = _sync_options(service, params)
+    with service._annotation_lock:
+        plan = _prepare_sync(service, manifest_id, options["scope"])
+        if plan is None:
+            raise _error(404, "找不到要同步的資料集。")
+        _remember_service_url(service, options["service_url"])
+        summary = plan.summary()
+        return {**summary, "preview_id": _preview_id(manifest_id, options, plan) if summary["can_submit"] else None}
+
+
+def sync_submit(service: AnnotationService, manifest_id: str, params: dict[str, Any]) -> dict[str, Any]:
+    service._manifest(manifest_id)
+    options = _sync_options(service, params)
+    preview_id = _text(params, "preview_id", 64)
+    if not preview_id:
+        raise _error(409, "請先驗證送出範圍。")
     start = datetime.now(timezone.utc)
     metadata = {
-        "system_name": system_name,
-        "data_type": data_type,
-        "nt_account": nt_account,
+        **{key: options[key] for key in ("system_name", "data_type", "nt_account", "description")},
         "timestamp": start.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-        "description": description,
     }
     process = service._process("013")
     with service._annotation_lock:
+        plan = _prepare_sync(service, manifest_id, options["scope"])
+        if plan is None:
+            raise _error(404, "找不到要同步的資料集。")
+        if not plan.summary()["can_submit"] or preview_id != _preview_id(manifest_id, options, plan):
+            raise _error(409, "資料集或送出設定已變更。請重新驗證後再送出。")
         try:
             result = process.execute_logic({
-                "manifest_id": manifest_id, "dataset_id": dataset_id, "service_url": service_url,
-                "scope": scope, "export_format": export_format, "record_history": False, **metadata,
-            })
+                **options, "manifest_id": manifest_id, "record_history": False, **metadata,
+            }, plan)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             result = {"mode": "error", "error": f"同步中斷：{exc}"}
         export_status = str(result.get("export_upload_status") or "")
@@ -87,13 +146,13 @@ def sync_submit(service: AnnotationService, manifest_id: str, params: dict[str, 
         attempt = {
             "attempt_id": uuid4().hex,
             "submit_id": result.get("submit_id", ""),
-            "dataset_id": dataset_id,
-            "service_url": service_url,
-            "scope": scope,
+            "dataset_id": options["dataset_id"],
+            "service_url": options["service_url"],
+            "scope": options["scope"],
             "scope_count": result.get("scope_count", 0),
             "ok_count": result.get("ok_count", 0),
             "failed_count": result.get("failed_count", 0),
-            "formats": [export_format] if export_format != "none" else [],
+            "formats": [options["export_format"]] if options["export_format"] != "none" else [],
             "export_upload_status": export_status,
             "error": result.get("error"),
             "status": "ok" if mode == "done" else mode,
@@ -121,8 +180,9 @@ def query_submissions(service: AnnotationService, params: dict[str, Any]) -> dic
     page = params.get("page", 1)
     if type(page) is not int or not 1 <= page <= 100_000:
         raise _error(400, "頁碼無效。")
+    service_url = service._remote_service_url(_text(params, "service_url", 2048))
     result = service._process("020").list_submissions({
-        "service_url": service._remote_service_url(_text(params, "service_url", 2048)),
+        "service_url": service_url,
         "nt_account": _text(params, "nt_account", 128),
         "system_name": _text(params, "system_name", 32),
         "data_type": _text(params, "data_type", 32),
@@ -138,6 +198,7 @@ def query_submissions(service: AnnotationService, params: dict[str, Any]) -> dic
     ):
         raise _error(502, "Service 回傳的上傳批次格式不正確。")
     result["items"] = [item for item in result["items"] if isinstance(item, dict) and isinstance(item.get("submit_id"), str)]
+    _remember_service_url(service, service_url)
     return result
 
 

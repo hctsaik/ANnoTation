@@ -1,23 +1,30 @@
-import type { Annotation, ExportHistoryEntry, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, LocalSourcePreview, Manifest, PendingLvHandoff, RemoteDataset, Workspace } from "./types";
+import type { Annotation, ExportHistoryEntry, ExportPolicy, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, LocalSourcePreview, Manifest, PendingLvHandoff, RemoteDataset, Workspace } from "./types";
 import { getApiBase } from "./host";
 import type { ModelApplyRequest, ModelApplyResult, ModelPreview, ModelPreviewRequest, ModelSetup } from "./modelPreview";
 
-let tokenPromise: Promise<string> | undefined;
+type LocalSession = { token: string; capabilities?: { pick_directory?: boolean; pick_video?: boolean } };
+export type DirectoryPurpose = "dataset" | "export" | "model";
+type LocalFilePurpose = "model" | "classifier" | "script" | "interpreter" | "executable";
+let sessionPromise: Promise<LocalSession> | undefined;
 
-async function sessionToken(): Promise<string> {
-  tokenPromise ??= getApiBase()
+function localSession(): Promise<LocalSession> {
+  sessionPromise ??= getApiBase()
     .then((base) => fetch(`${base}/api/session`))
     .then(async (response) => {
       if (!response.ok) throw new Error("無法連線到本機 ANnoTation 服務");
-      const value = (await response.json()) as { token?: string };
+      const value = (await response.json()) as LocalSession;
       if (!value.token) throw new Error("本機工作階段未準備完成");
-      return value.token;
+      return value;
     })
     .catch((error: unknown) => {
-      tokenPromise = undefined;
+      sessionPromise = undefined;
       throw error;
     });
-  return tokenPromise;
+  return sessionPromise;
+}
+
+async function sessionToken(): Promise<string> {
+  return (await localSession()).token;
 }
 
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -53,8 +60,17 @@ export const loadThumbnailUrl = (manifestId: string, itemId: string, signal: Abo
   loadItemImageUrl(manifestId, itemId, "thumbnail", signal);
 
 export const api = {
+  directoryPickerAvailable: async () => (await localSession()).capabilities?.pick_directory === true,
+  pickLocalDirectory: (purpose: DirectoryPurpose, defaultPath?: string) => request<{ path: string | null }>(
+    "/api/pick-directory", { method: "POST", body: JSON.stringify({ purpose, default_path: defaultPath }) },
+  ),
+  videoPickerAvailable: async () => (await localSession()).capabilities?.pick_video === true,
+  pickLocalVideo: () => request<{ path: string | null }>("/api/pick-video", { method: "POST" }),
+  pickLocalFile: async (purpose: LocalFilePurpose, defaultPath?: string) => (await request<{ path: string | null }>(
+    "/api/pick-file", { method: "POST", body: JSON.stringify({ purpose, default_path: defaultPath }) },
+  )).path,
   manifests: () => request<{ manifests: Manifest[] }>("/api/manifests"),
-  previewLocalSource: (body: { folder_path: string; recursive: boolean; extensions: string[] }) =>
+  previewLocalSource: (body: { folder_path?: string; folder_grant_id?: string; lv_handoff_id?: string; recursive: boolean; extensions: string[] }) =>
     request<LocalSourcePreview>("/api/sources/local/preview", { method: "POST", body: JSON.stringify(body) }),
   pendingLvHandoffs: () => request<{ handoffs: PendingLvHandoff[] }>("/api/sources/lv/pending"),
   remoteDatasets: (serviceUrl: string) =>
@@ -67,10 +83,10 @@ export const api = {
     }),
   iwiscTasks: (tenantId: string) =>
     request<{ tasks: IwiscTask[] }>(`/api/sources/iwisc/tasks?${new URLSearchParams({ tenant_id: tenantId })}`),
-  completeIwiscTask: (manifestId: string, annotatedBy: string) =>
+  completeIwiscTask: (manifestId: string, annotatedBy: string, finalClassification: string) =>
     request<{ task: LinkedIwiscTask; delivery: { status: string; error: boolean } }>(
       `/api/manifests/${encodeURIComponent(manifestId)}/iwisc/complete`,
-      { method: "POST", body: JSON.stringify({ annotated_by: annotatedBy }) },
+      { method: "POST", body: JSON.stringify({ annotated_by: annotatedBy, new_classification: finalClassification || undefined }) },
     ),
   createDataset: (body: Record<string, unknown>) =>
     request<{ manifest_id: string; name: string; item_count: number; source_type?: string; iwisc_ant_id?: string | null; iwisc_task_id?: string | null }>("/api/manifests", {
@@ -104,7 +120,7 @@ export const api = {
     request<{ status: Item["review_status"]; comment: string; review_negative?: boolean; reviewer?: string; timestamp?: string }>(
       `/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/review`, {
       method: "PUT",
-      body: JSON.stringify({ status, comment, negative }),
+      body: JSON.stringify({ status, comment, negative, ...(status === "pending" ? { clear_record: true } : {}) }),
     }),
   labels: (manifestId: string) =>
     request<LabelAnalysis>(`/api/manifests/${encodeURIComponent(manifestId)}/labels`),
@@ -113,8 +129,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  exportPreview: (manifestId: string, formats: string[]) =>
-    request<ExportScope>(`/api/manifests/${encodeURIComponent(manifestId)}/exports/preview?${new URLSearchParams({ formats: formats.join(",") })}`),
+  exportPreview: (manifestId: string, formats: string[], policy: ExportPolicy) =>
+    request<ExportScope>(`/api/manifests/${encodeURIComponent(manifestId)}/exports/preview?${new URLSearchParams({ formats: formats.join(","), policy })}`),
   export: (manifestId: string, body: Record<string, unknown>) =>
     request<ExportResult>(`/api/manifests/${encodeURIComponent(manifestId)}/exports`, {
       method: "POST",
@@ -163,7 +179,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   launchTool: (manifestId: string, itemId: string, tool: string, executableOverride = "") =>
-    request(`/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/launch`, {
+    request<{ launched: boolean; managed_folder?: boolean }>(`/api/manifests/${encodeURIComponent(manifestId)}/items/${encodeURIComponent(itemId)}/launch`, {
       method: "POST",
       body: JSON.stringify({ tool, executable_override: executableOverride }),
     }),

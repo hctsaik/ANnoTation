@@ -13,6 +13,14 @@ mcp = FastMCP("annotation-mcp")
 _handlers = AnnotationMCPHandlers(AnnotationService(AnnotationWorkspace(WORKSPACE_ROOT)))
 
 
+@mcp.tool()
+def register_tenant(
+    system_name: str, server_host_name: str, target_format: str, api_token: str | None = None,
+) -> str:
+    """Register an external annotation system for this local workspace."""
+    return _handlers.register_tenant(system_name, server_host_name, target_format, api_token)
+
+
 @mcp.resource("annotation://datasets")
 def annotation_datasets() -> str:
     return _handlers.list_datasets()

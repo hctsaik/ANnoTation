@@ -1,4 +1,5 @@
 import { request } from "./api";
+import { isNativeAppHost } from "./host";
 import type { AnalysisFilters } from "./datasetAnalysisModel";
 
 type SavedAnalysisSliceDraft = Readonly<{
@@ -35,5 +36,7 @@ export async function saveAnalysisSlice(datasetId: string, draft: SavedAnalysisS
 }
 
 export function deleteSavedAnalysisSlice(datasetId: string, sliceId: string): Promise<void> {
-  return request<void>(`${slicesPath(datasetId)}/${encodeURIComponent(sliceId)}`, { method: "DELETE" });
+  const path = `${slicesPath(datasetId)}/${encodeURIComponent(sliceId)}`;
+  if (isNativeAppHost()) return request<void>(`${path}/delete`, { method: "POST" });
+  return request<void>(path, { method: "DELETE" });
 }

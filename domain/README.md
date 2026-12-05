@@ -26,7 +26,7 @@ docs/ANNOTATION_XANYLABELING.md
 - YOLO segmentation import/export.
 - Conversion reports for import/export operations.
 - Application services for dataset/schema/annotation/review/export workflows.
-- Annotation MCP handler support through the repo-level `mcp/annotation_mcp`
+- Annotation MCP handler support through the repo-level `annotation_mcp`
   package.
 
 ## Package Layout
@@ -76,11 +76,19 @@ dataset = service.create_dataset("animals", "file:///data/animals")
 
 ## MCP Entry Point
 
-The MCP server lives in `mcp/annotation_mcp` and exposes common
-`annotation_*` tools. It uses `ANNOTATION_WORKSPACE` to choose the local
-workspace root.
+Run the MCP stdio server from the repository root.
 
-Important multi-format tools:
+```sh
+python -m pip install -r requirements-mcp.txt
+python -m annotation_mcp.server
+```
+
+By default, MCP shares the React iWISC workspace in
+`${APP_DATA_DIR}/annotation_workspace`. Set `ANNOTATION_WORKSPACE` to use a
+different workspace. MCP clients can call `register_tenant` to register an
+external system.
+
+The multi-format tools include the following.
 
 - `annotation_supported_annotation_formats`
 - `annotation_prepare_labeling_project`

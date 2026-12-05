@@ -73,7 +73,8 @@ def load_classifications(manifest_id: str) -> dict[str, str]:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {key: value for key, value in data.items() if isinstance(value, str)} if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -115,7 +116,8 @@ def load_classifications_by_path() -> dict[str, str]:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {key: value for key, value in data.items() if isinstance(value, str)} if isinstance(data, dict) else {}
     except Exception:
         return {}
 

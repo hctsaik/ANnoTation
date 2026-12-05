@@ -79,15 +79,28 @@ describe("desktop host bridge", () => {
     expect(mocks.open).not.toHaveBeenCalled();
   });
 
-  it("selects Python source or a custom environment in native hosts", async () => {
+  it("keeps a managed NativeApp folder selection opaque", async () => {
     const chooseFile = vi.fn()
-      .mockResolvedValueOnce({ paths: ["D:\\model\\adapter.py"] })
-      .mockResolvedValueOnce({ canceled: true, paths: ["D:\\not-selected"] });
+      .mockResolvedValueOnce({ grant_id: "hostgrant_fixture", display_name: "Inspection", path: "/not-exposed" })
+      .mockResolvedValueOnce({ canceled: true, grant_id: "hostgrant_canceled" });
     setNativeAppHost(chooseFile);
-    expect(await pickPythonScript()).toBe("D:\\model\\adapter.py");
+
+    expect(await pickDirectory()).toEqual({ grantId: "hostgrant_fixture", displayName: "Inspection" });
+    expect(await pickDirectory()).toBeNull();
+  });
+
+  it("does not treat the NativeApp folder bridge as a file picker", async () => {
+    const chooseFile = vi.fn();
+    setNativeAppHost(chooseFile);
+    expect(await pickPythonScript()).toBeNull();
     expect(await pickPythonInterpreter()).toBeNull();
-    expect(chooseFile).toHaveBeenNthCalledWith(1, { properties: ["openFile"], filters: [{ name: "Python script", extensions: ["py"] }] });
-    expect(chooseFile).toHaveBeenNthCalledWith(2, { properties: ["openFile"] });
+    expect(await pickModelFile()).toBeNull();
+    expect(await pickExecutable()).toBeNull();
+    expect(chooseFile).not.toHaveBeenCalled();
+    expect(mocks.open).not.toHaveBeenCalled();
+  });
+
+  it("chooses a custom Python environment through the Tauri dialog", async () => {
     setNativeAppHost();
     setDesktopHost(true);
     mocks.open.mockResolvedValueOnce("/models/.venv/bin/python");

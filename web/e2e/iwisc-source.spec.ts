@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const E2E_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(E2E_DIR, "../..");
-const WEB_DIST = resolve(REPO_ROOT, "web/dist");
+const WEB_DIST = process.env.ANNOTATION_E2E_WEB_DIST ?? resolve(REPO_ROOT, "web/dist");
 const TASK_ARCHIVE = Buffer.from(
   "UEsDBBQAAAAIAFMLYl3u178LZgAAAJsAAAASAAAAaW1hZ2VzL3BhbmVsLWEucG5n6wzwc+flkuJiYGDg9fRwCWJgYHBgYGAw4GBiYGDQ03ztwcDAkOHp4hhSMefqOUdBBgWeAxuCvmY4ci8S2Mh+XePEredBaoVC6hSg5+8PXGFmNWSKK/105R4DAwODp6ufyzqnhCYAUEsBAhQAFAAAAAgAUwtiXe7XvwtmAAAAmwAAABIAAAAAAAAAAAAAAIABAAAAAGltYWdlcy9wYW5lbC1hLnBuZ1BLBQYAAAAAAQABAEAAAACWAAAAAAA=",
   "base64",
@@ -149,7 +149,7 @@ async function startSyntheticIwisc(): Promise<void> {
   externalPort = (externalServer.address() as AddressInfo).port;
 }
 
-test("registers an iWISC service, lists tasks, claims one, and opens its local image", async ({ page }) => {
+test("claims an iWISC task and returns its annotation and final classification", async ({ page }) => {
   test.setTimeout(60_000);
   temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-iwisc-e2e-"));
   appDataDir = join(temporaryRoot, "app-data");
@@ -199,8 +199,11 @@ test("registers an iWISC service, lists tasks, claims one, and opens its local i
   await expect(page.getByText("已同步")).toBeVisible();
 
   await page.getByLabel("完成任務作業員工號").fill("worker-e2e");
+  await page.getByLabel(/最終分類結果/).fill("NG");
   await page.getByRole("button", { name: /保存並完成任務/ }).click();
-  await expect(page.getByRole("region", { name: "iWISC 任務狀態" }).getByText(/回傳狀態：ok/)).toBeVisible();
+  const taskStatus = page.getByRole("region", { name: "iWISC 任務狀態" });
+  await expect(taskStatus.getByText(/回傳狀態：ok/)).toBeVisible();
+  await expect(taskStatus.getByText("任務最終分類 NG")).toBeVisible();
   await expect(page.getByText("iWISC 任務已完成，外部系統已回應成功。")).toBeVisible();
   await expect(page.getByText("此外部任務已完成，標注內容為唯讀。")).toBeVisible();
   await expect(page.getByRole("button", { name: /保存標注/ })).toBeDisabled();
@@ -214,7 +217,7 @@ test("registers an iWISC service, lists tasks, claims one, and opens its local i
   expect(externalDeliveries[0].body).toMatchObject({
     ant_id: "ant-e2e-01",
     annotated_by: "worker-e2e",
-    new_classification: null,
+    new_classification: "NG",
   });
   const annotationJson = externalDeliveries[0].body.annotation_json as {
     react_sidecars: { items: Record<string, { annotation: { shapes: unknown[] } }> };

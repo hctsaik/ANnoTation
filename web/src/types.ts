@@ -52,6 +52,7 @@ export type LinkedIwiscTask = {
   ant_active: number;
   annotated_by: string;
   delivery_status: string;
+  new_classification?: string | null;
 };
 
 export type Shape = {
@@ -93,6 +94,7 @@ export type Item = {
   annotation_modified_at?: string;
   annotation_file_state?: "present" | "empty" | "missing";
   labels?: string[];
+  class_source_labels?: string[];
   review_status?: "pending" | "approved" | "rejected";
   review_comment?: string;
   review_negative?: boolean;
@@ -139,12 +141,14 @@ export type LabelAnalysis = {
   manifest_id: string;
   label_map: Record<string, number>;
   label_counts: Record<string, number>;
-  near_dupes: string[][];
+  near_dupes: [string, string, number?][];
   classification_counts: Record<string, number>;
   total_items: number;
   annotated_xany: number;
   export_count: number;
 };
+
+export type ExportPolicy = "streamlit" | "qualified";
 
 export type ExportScope = {
   total_items: number;
@@ -155,6 +159,7 @@ export type ExportScope = {
   excluded_items: number;
   excluded_by_reason: Record<string, number>;
   excluded_examples: Array<{ name: string; reason: string }>;
+  confirmation_items?: number;
   revision: string;
 };
 

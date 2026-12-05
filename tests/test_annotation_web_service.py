@@ -20,6 +20,7 @@ from PIL import Image
 from annotation_runtime import _manifest_db as manifest_db
 from annotation_web.server import make_handler
 from annotation_web.service import AnnotationService, ServiceError
+from domain.core.models import AnnotationTask
 
 
 @pytest.fixture
@@ -55,6 +56,35 @@ def test_local_source_preview_only_scans_selected_extensions(service_and_dataset
     assert [row["manifest_id"] for row in service.list_manifests()] == [created["manifest_id"]]
     with pytest.raises(ServiceError, match="至少選擇一種"):
         service.create_dataset({**params, "extensions": []})
+
+
+def test_canvas_class_source_works_without_boxes_and_stays_within_manifest_root(tmp_path):
+    source = tmp_path / "authorized-dataset"
+    images = source / "train" / "images"
+    images.mkdir(parents=True)
+    Image.new("RGB", (36, 24)).save(images / "target.png")
+    outside = tmp_path / "classes.txt"
+    outside.write_text("outside-grant\n", encoding="utf-8")
+    service = AnnotationService(tmp_path / "state")
+    manifest_id = service.create_dataset({"folder_path": str(source)})["manifest_id"]
+    workspace = service.workspace(manifest_id, {})
+    item_id = workspace["items"][0]["item_id"]
+    assert workspace["labels"] == []
+
+    def class_names():
+        return service.item_detail(manifest_id, item_id)["item"]["class_source_labels"]
+
+    assert class_names() == []
+    (source / "data.yaml").write_text("names: {1: dent, 0: scratch}\n", encoding="utf-8")
+    assert class_names() == ["scratch", "dent"]
+    inside = source / "classes.txt"
+    inside.write_text("stain\ncrack\n", encoding="utf-8")
+    assert class_names() == ["stain", "crack"]
+    if sys.platform != "win32":
+        inside.unlink()
+        inside.symlink_to(outside)
+        assert class_names() == ["scratch", "dent"]
+    assert service.workspace(manifest_id, {})["labels"] == []
 
 
 def test_export_history_reveals_only_saved_output_paths(service_and_dataset, tmp_path, monkeypatch):
@@ -386,6 +416,88 @@ def test_tiff_browser_preview_is_png_and_preserves_source(tmp_path: Path):
     assert hashlib.sha256(tiff_path.read_bytes()).hexdigest() == source_hash
 
 
+def test_rotated_jpeg_uses_display_coordinates_for_read_save_prediction_and_export(tmp_path, monkeypatch):
+    source = tmp_path / "rotated-source"
+    source.mkdir()
+    original_bytes = {}
+    for name in ("legacy", "raw", "ambiguous", "new"):
+        path = source / f"{name}.jpg"
+        image = Image.new("RGB", (80, 40), "#335577")
+        exif = image.getexif()
+        exif[274] = 6
+        image.save(path, exif=exif)
+        original_bytes[name] = path.read_bytes()
+    sidecar_bytes = {}
+    for name, dimensions, points in (
+        ("legacy", (40, 80), [[5, 50], [20, 60]]),
+        ("raw", (80, 40), [[50, 5], [60, 20]]),
+        ("ambiguous", (80, 40), [[5, 8], [20, 30]]),
+    ):
+        path = source / f"{name}.json"
+        path.write_text(json.dumps({
+            "imagePath": f"{name}.jpg", "imageWidth": dimensions[0], "imageHeight": dimensions[1],
+            "shapes": [{"shape_type": "rectangle", "label": "defect", "points": points}],
+        }), encoding="utf-8")
+        sidecar_bytes[name] = path.read_bytes()
+
+    service = AnnotationService(tmp_path / "rotated-app-data")
+    manifest = service.create_dataset({"folder_path": str(source)})["manifest_id"]
+    assert {(row["width"], row["height"]) for row in service.preview_local_source({"folder_path": str(source)})["samples"]} == {(40, 80)}
+    items = {row["name"]: row for row in service.workspace(manifest, {})["items"]}
+    assert {(row["width"], row["height"]) for row in items.values()} == {(40, 80)}
+    expected = {"legacy": [[5, 50], [20, 60]], "raw": [[20, 50], [35, 60]], "ambiguous": [[5, 8], [20, 30]]}
+    for name, points in expected.items():
+        item_id = items[f"{name}.jpg"]["item_id"]
+        detail = service.item_detail(manifest, item_id)["annotation"]
+        assert (detail["imageWidth"], detail["imageHeight"]) == (40, 80)
+        assert detail["shapes"][0]["points"] == points
+        assert items[f"{name}.jpg"]["shapes"][0]["points"] == points
+        assert (source / f"{name}.json").read_bytes() == sidecar_bytes[name]
+
+    def predict(path):
+        with Image.open(path) as image:
+            assert image.size == (40, 80) and image.getexif().get(274, 1) == 1
+        assert path.name == "new.jpg"
+        return [{"shape_type": "rectangle", "label": "defect", "points": [[5, 50], [20, 60]], "score": 0.95}]
+
+    monkeypatch.setattr(service, "_prediction_provider", lambda *_args: ("python", "fixture", predict))
+    new_item = items["new.jpg"]["item_id"]
+    predicted = service.preview_model(manifest, {"item_ids": [new_item]})
+    assert predicted["items"][0]["status"] == "ready"
+    assert service.apply_model(manifest, {"preview_id": predicted["preview_id"]})["applied"] == 1
+    assert json.loads((source / "new.json").read_bytes())["imageHeight"] == 80
+
+    legacy_id = items["legacy.jpg"]["item_id"]
+    original_detail = service.item_detail(manifest, legacy_id)["annotation"]
+    original_detail["shapes"][0]["points"] = [[6, 50], [21, 60]]
+    assert service.save_annotation(manifest, legacy_id, original_detail)["saved"]
+    saved = json.loads((source / "legacy.json").read_bytes())
+    assert (saved["imageWidth"], saved["imageHeight"], saved["shapes"][0]["points"]) == (40, 80, [[6, 50], [21, 60]])
+
+    output = tmp_path / "export"
+    formats = ["coco_json", "yolo_txt", "pascal_voc"]
+    scope = service.export_preview(manifest, formats)
+    assert scope["included_items"] == 4
+    result = service.export(manifest, {"export_formats": formats, "export_dir": str(output), "scope_revision": scope["revision"]})
+    assert result["mode"] == "done"
+    coco = json.loads((output / "coco_json" / "all.json").read_bytes())
+    coco_image = next(item for item in coco["images"] if item["file_name"].endswith("/legacy.jpg"))
+    assert (coco_image["width"], coco_image["height"]) == (40, 80)
+    coco_bbox = next(annotation["bbox"] for annotation in coco["annotations"] if annotation["image_id"] == coco_image["id"])
+    assert coco_bbox == [6, 50, 15, 10]
+    assert (output / "yolo_txt" / "labels" / "all" / "legacy.txt").read_text().split() == ["0", "0.337500", "0.687500", "0.375000", "0.125000"]
+    for path in (
+        output / "coco_json" / coco_image["file_name"],
+        output / "yolo_txt" / "images" / "all" / "legacy.jpg",
+        output / "pascal_voc" / "JPEGImages" / "legacy.jpg",
+    ):
+        with Image.open(path) as exported:
+            assert exported.size == (40, 80) and exported.getexif().get(274, 1) == 1
+    assert {name: (source / f"{name}.jpg").read_bytes() for name in original_bytes} == original_bytes
+    assert (source / "raw.json").read_bytes() == sidecar_bytes["raw"]
+    assert (source / "ambiguous.json").read_bytes() == sidecar_bytes["ambiguous"]
+
+
 def test_iwisc_result_delivery_registration_is_opt_in_and_redacted(service_and_dataset):
     service, _source, _created = service_and_dataset
     connection = service.register_iwisc_tenant({
@@ -415,6 +527,57 @@ def test_iwisc_result_delivery_registration_is_opt_in_and_redacted(service_and_d
     assert error.value.status == 400
 
 
+@pytest.mark.parametrize(("new_classification", "expected"), [(None, "先前已存"), ("  待確認  ", "待確認")])
+def test_iwisc_completion_delivers_task_classification_separately(
+    service_and_dataset, monkeypatch, new_classification, expected,
+):
+    service, _, created = service_and_dataset
+    connection = service.register_iwisc_tenant({
+        "system_name": "Synthetic iWISC",
+        "server_host_name": "https://configured.example",
+        "result_path": "/tasks/{ant_id}/results",
+    })
+    task = AnnotationTask(
+        task_id="fixture-task", tenant_id=connection["tenant_id"], ant_id="fixture-ant",
+        ant_active=1, new_classification="先前已存",
+    )
+    service._iwisc_domain_service().workspace.metadata.save_task(task)
+    manifest_id = "fixture-iwisc-manifest"
+    manifest_db.create_manifest(service.db_path, manifest_id, "Synthetic task", "iwsc", {
+        "task_id": task.task_id, "tenant_id": task.tenant_id, "ant_id": task.ant_id,
+    })
+    item_id = "fixture-iwisc-image"
+    original = manifest_db.get_manifest_items(service.db_path, created["manifest_id"])[0]
+    manifest_db.add_manifest_items(service.db_path, manifest_id, [{**original, "item_id": item_id}])
+    service.save_classification(manifest_id, item_id, "OK")
+    deliveries = []
+
+    def deliver(method, url, *, json, **_kwargs):
+        deliveries.append((method, url, json))
+        return SimpleNamespace(status_code=202)
+
+    monkeypatch.setattr("domain.integrations.connectors.configurable_rest_connector.httpx.request", deliver)
+    with pytest.raises(ServiceError) as invalid:
+        service.complete_iwisc_task(manifest_id, "worker", {"label": "OK"})
+    assert invalid.value.status == 400
+    assert service.workspace(manifest_id)["iwisc_task"]["ant_active"] == 1
+    assert deliveries == []
+
+    done = service.complete_iwisc_task(manifest_id, "worker", new_classification)
+    assert done["delivery"] == {"status": "ok", "error": False}
+    assert done["task"]["new_classification"] == expected
+    assert service.workspace(manifest_id)["iwisc_task"]["new_classification"] == expected
+    assert service.exports(manifest_id) == []
+    (method, url, payload), = deliveries
+    assert (method, url) == ("POST", "https://configured.example/tasks/fixture-ant/results")
+    assert payload["new_classification"] == expected
+    assert payload["annotation_json"]["react_sidecars"]["items"][item_id]["classification"] == "OK"
+    with pytest.raises(ServiceError) as duplicate:
+        service.complete_iwisc_task(manifest_id, "worker", "NG")
+    assert duplicate.value.status == 409
+    assert len(deliveries) == 1
+
+
 def test_classification_and_review_round_trip(service_and_dataset):
     service, _source, created = service_and_dataset
     item_id = manifest_db.get_manifest_items(service.db_path, created["manifest_id"])[0]["item_id"]
@@ -430,6 +593,32 @@ def test_classification_and_review_round_trip(service_and_dataset):
     assert review_items[0]["review_status"] == "approved"
     assert review_items[0]["review_comment"] == "checked"
     assert str(service.data_dir) not in json.dumps(review_items)
+
+
+def test_reimport_recovers_classifications_without_reviving_explicit_clears(service_and_dataset):
+    service, source, created = service_and_dataset
+    original = created["manifest_id"]
+    original_item = service.workspace(original)["items"][0]["item_id"]
+    portable = {"imagePath": "panel-a.png", "shapes": [], "flags": {"classification": "舊分類", "confidence": 0.83}}
+    sidecar = source / "panel-a.json"
+    sidecar.write_text(json.dumps(portable), encoding="utf-8")
+    assert service.workspace(original)["items"][0]["classification"] == "舊分類"
+
+    service.save_classification(original, original_item, "人工確認")
+    reopened = service.create_dataset({"folder_path": str(source)})["manifest_id"]
+    item = service.workspace(reopened)["items"][0]
+    assert item["item_id"] != original_item
+    assert item["classification"] == "人工確認"
+    assert service.item_detail(reopened, item["item_id"])["item"]["classification"] == "人工確認"
+    assert [row["classification"] for row in service.items(reopened, "review", {"filter": "已分類"})] == ["人工確認"]
+
+    service.save_classification(reopened, item["item_id"], "")
+    assert service.workspace(original)["items"][0]["classification"] == "人工確認"
+    assert service.items(reopened, "review", {"filter": "已分類"}) == []
+    again = service.create_dataset({"folder_path": str(source)})["manifest_id"]
+    assert not service.workspace(again)["items"][0]["has_classification"]
+    assert [row["classification"] for row in service.items(again, "review", {"filter": "未分類"})] == [""]
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == portable
 
 
 def test_react_tool_launch_api_passes_granted_item_to_registered_adapter(
@@ -1028,6 +1217,26 @@ def test_loopback_server_requires_session_token_and_rejects_other_origins(servic
         response = connection.getresponse()
         assert response.read() == b""
         assert response.status == 204
+        assert service.list_analysis_slices(manifest_id) == {"slices": [], "unreadableCount": 0}
+
+        post_record = service.save_analysis_slice(manifest_id, _slice_draft([item_id]))
+        post_delete_path = f"{slices_path}/{post_record['id']}/delete"
+        connection.request("POST", post_delete_path, headers={"Origin": origin})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 401
+        assert service.list_analysis_slices(manifest_id)["slices"] == [post_record]
+
+        connection.request("POST", f"{slices_path}/invalid-id/delete", headers=headers)
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 400
+
+        for _ in range(2):
+            connection.request("POST", post_delete_path, headers=headers)
+            response = connection.getresponse()
+            assert response.status == 204
+            assert response.read() == b""
         assert service.list_analysis_slices(manifest_id) == {"slices": [], "unreadableCount": 0}
 
         remote_query = urlencode({"service_url": "file:///not-a-service"})

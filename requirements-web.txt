@@ -5,3 +5,5 @@ Pillow>=10.0
 requests>=2.31
 # The configurable REST/iWISC connector uses HTTPX at runtime.
 httpx>=0.27
+# Load the existing CIM external-system YAML in standalone mode.
+PyYAML>=6.0.2

@@ -27,6 +27,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import NamedTuple
 
+from domain.image_coordinates import jpeg_coordinates, oriented_annotation, write_oriented_jpeg
+
 _HERE = Path(__file__).parent
 
 _cfg_spec = _ilu.spec_from_file_location("_014_config", _HERE / "_config.py")
@@ -193,9 +195,30 @@ def _load_xany_annotation(file_path: str) -> dict:
     if not ann_path.exists():
         return {}
     try:
-        return json.loads(ann_path.read_text(encoding="utf-8"))
+        value = json.loads(ann_path.read_text(encoding="utf-8"))
+        return oriented_annotation(Path(file_path), value) if isinstance(value, dict) else value
     except Exception:
         return {}
+
+
+def _export_image_item(item: dict) -> dict:
+    coordinates = jpeg_coordinates(Path(item.get("file_path") or ""))
+    if coordinates is None:
+        return item
+    width, height = coordinates.displayed
+    return {**item, "width": width, "height": height, "jpeg_orientation": coordinates.orientation}
+
+
+def _copy_export_image(item: dict, target: Path) -> bool:
+    source = Path(item["file_path"])
+    if item.get("jpeg_orientation"):
+        write_oriented_jpeg(source, target)
+        return True
+    try:
+        shutil.copy2(source, target)
+        return True
+    except OSError:
+        return False
 
 
 def _parse_shapes(shapes: list[dict]) -> list[dict]:
@@ -337,7 +360,7 @@ def plan_react_export(items: list[dict], classifications: dict[str, str], format
             reason = "unfinished"
         scope_hash.update(json.dumps(
             [item_id, review.get("status"), classification, reason, revision if verified_negative else "",
-             shapes if has_shapes else []],
+             shapes if has_shapes else [], item.get("width"), item.get("height"), item.get("jpeg_orientation")],
             ensure_ascii=False,
         ).encode("utf-8"))
         if reason:
@@ -364,9 +387,58 @@ def plan_react_export(items: list[dict], classifications: dict[str, str], format
     }, shapes_map
 
 
-def preview_react_export(manifest_id: str, formats: list[str]) -> dict:
-    items = _mdb.get_manifest_items(_cfg.get_manifest_db_path(), manifest_id)
-    return plan_react_export(items, _cfg.load_classifications(manifest_id), formats)[0]
+def plan_streamlit_export(items: list[dict], classifications: dict[str, str], formats: list[str]) -> tuple[dict, dict]:
+    """Keep the legacy dataset membership and CSV rows, including empty annotations."""
+    shapes_map = {}
+    scope_hash = hashlib.sha256(json.dumps(["streamlit", formats]).encode("utf-8"))
+    annotated = negative = classified = 0
+    malformed = []
+    for item in items:
+        item_id = item["item_id"]
+        path = item.get("file_path", "")
+        annotation = _load_xany_annotation(path)
+        raw = annotation.get("shapes", []) if isinstance(annotation, dict) else None
+        parse_error = False
+        try:
+            shapes = _parse_shapes(raw)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            shapes = []
+            malformed.append(item_id)
+            parse_error = True
+        shapes_map[item_id] = shapes
+        classification = classifications.get(item_id, "")
+        review = _read_export_review(path) if path else {}
+        annotated += bool(raw)
+        classified += bool(classification)
+        negative += bool(review.get("status") == "approved" and review.get("negative_sample_revision") and
+                         review["negative_sample_revision"] == negative_sample_revision(path))
+        scope_hash.update(json.dumps([
+            item_id, classification, raw, review.get("status"), parse_error,
+            item.get("width"), item.get("height"), item.get("jpeg_orientation"),
+        ]).encode("utf-8"))
+    return {
+        "total_items": len(items),
+        "included_items": len(items),
+        "annotated_items": annotated,
+        "negative_items": negative,
+        "classified_items": classified,
+        "excluded_items": 0,
+        "excluded_by_reason": {},
+        "excluded_examples": [],
+        "confirmation_items": len(items) - annotated,
+        "malformed_items": malformed,
+        "revision": scope_hash.hexdigest(),
+    }, shapes_map
+
+
+def preview_react_export(
+    manifest_id: str, formats: list[str], *, classifications: dict[str, str] | None = None, policy: str = "qualified",
+) -> dict:
+    items = [_export_image_item(item) for item in _mdb.get_manifest_items(_cfg.get_manifest_db_path(), manifest_id)]
+    planner = plan_streamlit_export if policy == "streamlit" else plan_react_export
+    if classifications is None:
+        classifications = _cfg.load_classifications(manifest_id)
+    return planner(items, classifications, formats)[0]
 
 
 # ─── Split 邏輯 ────────────────────────────────────────────────────────────────
@@ -470,9 +542,16 @@ def export_coco_json(
             fp = it.get("file_path", "")
             w = it.get("width") or 0
             h = it.get("height") or 0
+            filename = Path(fp).name if fp else item_id
+            if it.get("jpeg_orientation"):
+                relative = Path("images") / split_name / str(img_id) / filename
+                destination = output_dir / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                _copy_export_image(it, destination)
+                filename = relative.as_posix()
             images_list.append({
                 "id": img_id,
-                "file_name": Path(fp).name if fp else item_id,
+                "file_name": filename,
                 "width": w,
                 "height": h,
             })
@@ -564,10 +643,7 @@ def export_yolo_txt(
             ih = it.get("height") or 0
 
             if fp and Path(fp).exists():
-                try:
-                    shutil.copy2(fp, str(img_dir / Path(fp).name))
-                except Exception:
-                    pass
+                _copy_export_image(it, img_dir / Path(fp).name)
 
             shapes = shapes_map.get(item_id, [])
             if not shapes:
@@ -662,10 +738,7 @@ def export_pascal_voc(
 
             # 複製圖片
             if fp and Path(fp).exists():
-                try:
-                    shutil.copy2(fp, str(img_dir / fname))
-                except Exception:
-                    pass
+                _copy_export_image(it, img_dir / fname)
 
             # 產生 XML
             annotation = ET.Element("annotation")
@@ -746,12 +819,8 @@ def export_imagefolder(
             class_dir = split_dir / safe_label
             class_dir.mkdir(parents=True, exist_ok=True)
             src = Path(fp)
-            if src.exists():
-                try:
-                    shutil.copy2(str(src), str(class_dir / fname))
-                    copied += 1
-                except Exception:
-                    skipped += 1
+            if src.exists() and _copy_export_image(it, class_dir / fname):
+                copied += 1
             else:
                 skipped += 1
 
@@ -838,7 +907,7 @@ def _fill_csv_split(csv_path: str, split_groups: dict[str, list[str]]) -> None:
 
 # ─── 主流程 ───────────────────────────────────────────────────────────────────
 
-def execute_logic(params: dict) -> dict:
+def execute_logic(params: dict, *, classification_lookup: dict[str, str] | None = None) -> dict:
     """
     params:
         manifest_id: str
@@ -896,21 +965,26 @@ def execute_logic(params: dict) -> dict:
         return {**_base, "mode": "error", "error": f"找不到 Manifest：{manifest_id}"}
 
     # ── 1. 取得 manifest items ──────────────────────────────────────────────
-    items = _mdb.get_manifest_items(db_path, manifest_id)
-    classifications = _cfg.load_classifications(manifest_id)
+    items = [_export_image_item(item) for item in _mdb.get_manifest_items(db_path, manifest_id)]
+    classifications = _cfg.load_classifications(manifest_id) if classification_lookup is None else classification_lookup
     react_scope = params.get("react_scope")
     scoped_shapes: dict[str, list[dict]] | None = None
+    legacy_policy = react_scope is not None and react_scope.get("policy") == "streamlit"
     if react_scope is not None:
-        plan, scoped_shapes = plan_react_export(items, classifications, export_formats)
+        planner = plan_streamlit_export if legacy_policy else plan_react_export
+        plan, scoped_shapes = planner(items, classifications, export_formats)
         _base["scope"] = plan
         if react_scope.get("revision") and react_scope["revision"] != plan["revision"]:
             return {**_base, "mode": "scope_changed",
                     "error": "資料集內容已變更。請重新確認匯出範圍。"}
         if not plan["included_items"]:
             return {**_base, "mode": "scope_blocked", "error": "所選格式目前沒有可匯出的影像。"}
-        if plan["excluded_items"] and not react_scope.get("allow_partial"):
+        if plan.get("malformed_items"):
+            return {**_base, "mode": "validation_error", "error": "請修正無法讀取的物件標注後再匯出。"}
+        if plan.get("confirmation_items", plan["excluded_items"]) and not react_scope.get("allow_partial"):
             return {**_base, "mode": "scope_blocked",
-                    "error": "仍有影像未符合匯出條件。請先處理，或確認僅匯出符合條件的影像。"}
+                    "error": ("仍有待標注的影像，請先完成標注或確認依 Streamlit 規則匯出。"
+                              if legacy_policy else "仍有影像未符合匯出條件。請先處理，或確認僅匯出符合條件的影像。")}
         items = [item for item in items if item["item_id"] in scoped_shapes]
     total_items = len(items)
     _base["total_items"] = total_items
@@ -970,7 +1044,7 @@ def execute_logic(params: dict) -> dict:
 
     # ── 5. 驗證 ─────────────────────────────────────────────────────────────
     validation_issues = validate_pre_export(items, shapes_map, classifications, export_formats)
-    if scoped_shapes is not None:
+    if scoped_shapes is not None and not legacy_policy:
         validation_issues = [
             issue for issue in validation_issues if issue.code not in {"no_json_file", "empty_shapes"}
         ]
@@ -1026,7 +1100,7 @@ def execute_logic(params: dict) -> dict:
                 _mdb.create_export_record(
                     db_path, str(uuid.uuid4()), manifest_id,
                     "coco_json", str(export_base / "coco_json"),
-                    total_items if scoped_shapes is not None else annotated_items,
+                    total_items if scoped_shapes is not None and not legacy_policy else annotated_items,
                 )
 
             elif fmt == "yolo_txt":
@@ -1036,7 +1110,7 @@ def execute_logic(params: dict) -> dict:
                 _mdb.create_export_record(
                     db_path, str(uuid.uuid4()), manifest_id,
                     "yolo_txt", str(export_base / "yolo_txt"),
-                    total_items if scoped_shapes is not None else annotated_items,
+                    total_items if scoped_shapes is not None and not legacy_policy else annotated_items,
                 )
 
             elif fmt == "pascal_voc":
@@ -1046,7 +1120,7 @@ def execute_logic(params: dict) -> dict:
                 _mdb.create_export_record(
                     db_path, str(uuid.uuid4()), manifest_id,
                     "pascal_voc", str(export_base / "pascal_voc"),
-                    total_items if scoped_shapes is not None else annotated_items,
+                    total_items if scoped_shapes is not None and not legacy_policy else annotated_items,
                 )
 
             elif fmt == "imagefolder":
@@ -1076,7 +1150,7 @@ def execute_logic(params: dict) -> dict:
     # 只關這次匯出真正來源的 handoff——用本 manifest 的 item 路徑比對各 handoff 的 images_dir，
     # 不再一次關掉所有 open batch（那會誤關其他仍在標的 LV 批次）。
     lv_closed = None
-    if scoped_shapes is None or not _base["scope"]["excluded_items"]:
+    if scoped_shapes is None or not _base["scope"].get("confirmation_items", _base["scope"]["excluded_items"]):
         lv_closed = _retire_lv_handoffs([it.get("file_path", "") for it in items])
     return {**_base, "mode": "done", "error": None, "export_paths": export_paths,
             "lv_handoff_closed": lv_closed}

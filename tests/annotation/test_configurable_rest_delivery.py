@@ -63,6 +63,23 @@ def test_result_delivery_is_unsupported_when_no_endpoint_is_configured():
     }
 
 
+def test_iwisc_delivery_uses_the_platform_id_field_when_configured():
+    config = normalize_result_delivery_config("/tasks/{ant_id}/result", "POST", "platform_task_id")
+    with respx.mock:
+        route = respx.post(f"{BASE}/tasks/ant-1/result").mock(return_value=httpx.Response(200))
+        ConfigurableRestConnector(tenant(config)).deliver_result("ant-1", "local-uuid", {}, "OK", "fixture-user")
+
+    assert json.loads(route.calls[0].request.content) == {
+        "ant_id": "ant-1",
+        "platform_task_id": "local-uuid",
+        "annotation_json": {},
+        "new_classification": "OK",
+        "annotated_by": "fixture-user",
+    }
+    with pytest.raises(ValueError, match="Result task ID field"):
+        normalize_result_delivery_config("/tasks/{ant_id}/result", "POST", "annotation_json")
+
+
 def test_result_delivery_reports_http_failure_without_response_body():
     connector = ConfigurableRestConnector(tenant({"result_path": "/results"}))
     with respx.mock:

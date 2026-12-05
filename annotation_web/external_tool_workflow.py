@@ -96,13 +96,17 @@ def _enhance_image(source: Path, target: Path) -> None:
 
 
 class ExternalToolWorkflow:
-    def __init__(self, data_dir: Path, repo_root: Path):
+    def __init__(
+        self, data_dir: Path, repo_root: Path,
+        on_exit: Callable[[str, subprocess.Popen], None] | None = None,
+    ):
         self._data_dir = data_dir
         self._repo_root = repo_root
         self._preferences = data_dir / "config" / "external-tools.json"
         self._sessions = data_dir / "external-tool-sessions"
         self._processes: dict[str, subprocess.Popen] = {}
         self._lock = threading.RLock()
+        self._on_exit = on_exit
 
     def paths(self) -> dict[str, str]:
         with self._lock:
@@ -190,6 +194,14 @@ class ExternalToolWorkflow:
                 options["classes_path"] = str(path)
         return options
 
+    def xany_executable(self, executable_override: str = "") -> str:
+        override = self._resolve_override("x-anylabeling", executable_override)
+        _, adapter = get_tool_registry().get("x-anylabeling")
+        executable = override or adapter.get_executable()
+        if not (Path(executable).is_file() or shutil.which(executable)):
+            raise ExternalToolWorkflowError(404, "找不到 X-AnyLabeling。請先指定已安裝的執行檔或應用程式。")
+        return executable
+
     @staticmethod
     def _write_classes(path: Path, labels: list[str]) -> None:
         names = list(dict.fromkeys(" ".join(str(label).splitlines()).strip() for label in labels))
@@ -229,6 +241,7 @@ class ExternalToolWorkflow:
             "synced": 0,
             "conflicts": 0,
             "errors": 0,
+            "sync_pending": bool(state and not active and self._has_unsynced_rows(directory, state)),
             "working_folder": str(directory / "images") if state else "",
             **counts,
         }
@@ -237,6 +250,85 @@ class ExternalToolWorkflow:
         with self._lock:
             directory = self._directory(manifest_id)
             return self._status(manifest_id, directory, self._read_state(directory))
+
+    def _open_session(self, manifest_id: str, directory: Path, executable: str, image: Path | None = None) -> bool:
+        copies = directory / "images"
+        work_dir = directory / "tool"
+        classes = directory / "classes.txt"
+        command = _wdac_safe_command(executable) + xany_annotation_args(
+            str(image or copies), str(copies), str(classes) if classes.is_file() else None, str(work_dir),
+        )
+        process = subprocess.Popen(command, cwd=copies, close_fds=True)
+        self._processes[manifest_id] = process
+        # Catch immediate exits from invalid launch arguments or a broken installation.
+        try:
+            process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        active = process.poll() is None
+        if active and self._on_exit is not None:
+            threading.Thread(target=self._wait_for_exit, args=(manifest_id, process), daemon=True).start()
+        return active
+
+    def _wait_for_exit(self, manifest_id: str, process: subprocess.Popen) -> None:
+        # Never hold the workflow lock while waiting or calling the service.
+        try:
+            process.wait()
+        except OSError:
+            return
+        if self._on_exit is not None:
+            self._on_exit(manifest_id, process)
+
+    def _close_process(self, manifest_id: str) -> None:
+        process = self._processes.get(manifest_id)
+        if process is not None and process.poll() is None:
+            try:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ExternalToolWorkflowError(409, "請先在 X-AnyLabeling 儲存並關閉視窗，再繼續。") from exc
+        self._processes.pop(manifest_id, None)
+
+    def open_staged_image(self, manifest_id: str, item_id: str, executable_override: str = "") -> bool:
+        with self._lock:
+            directory = self._directory(manifest_id)
+            state = self._read_state(directory)
+            if state is None:
+                return False
+            row = next((entry for entry in state["items"] if isinstance(entry, dict) and entry.get("id") == item_id), {})
+            name = row.get("name")
+            if not isinstance(name, str) or name != Path(name).name or not Path(name).suffix:
+                raise ExternalToolWorkflowError(409, "目前影像沒有工作副本。請先同步並結束資料夾標注，再重新開啟。")
+            image = directory / "images" / name
+            if image.is_symlink() or not image.is_file():
+                raise ExternalToolWorkflowError(409, "找不到目前影像的工作副本。其他工作副本仍可同步。")
+            self._reopen_session(manifest_id, directory, image, executable_override)
+            return True
+
+    def browse(self, manifest_id: str) -> dict:
+        with self._lock:
+            directory = self._directory(manifest_id)
+            state = self._read_state(directory)
+            if state is None:
+                raise ExternalToolWorkflowError(409, "目前沒有工作副本。請先開啟資料夾標注。")
+            self._reopen_session(manifest_id, directory)
+            return self._status(manifest_id, directory, state)
+
+    def _reopen_session(self, manifest_id: str, directory: Path, image: Path | None = None, executable_override: str = "") -> None:
+        for folder in (directory / "images", directory / "tool"):
+            if folder.is_symlink() or not folder.is_dir():
+                raise ExternalToolWorkflowError(409, "找不到標注工作目錄。其他工作副本仍可保留。")
+        executable = self.xany_executable(executable_override)
+        self._close_process(manifest_id)
+        try:
+            active = self._open_session(manifest_id, directory, executable, image)
+        except OSError as exc:
+            raise ExternalToolWorkflowError(503, "無法在 X-AnyLabeling 開啟工作副本。工作副本仍可同步。") from exc
+        if not active:
+            raise ExternalToolWorkflowError(503, "X-AnyLabeling 已關閉。請檢查工具版本與設定，工作副本仍可同步。")
 
     def start(self, manifest_id: str, items: list[tuple[str, Path]], labels: list[str], enhanced: bool = False) -> dict:
         if not items:
@@ -248,11 +340,7 @@ class ExternalToolWorkflow:
             directory = self._directory(manifest_id)
             if directory.exists():
                 raise ExternalToolWorkflowError(409, "已有標注工作副本。請先同步並結束該工作。")
-            override = self._resolve_override("x-anylabeling")
-            _, adapter = get_tool_registry().get("x-anylabeling")
-            executable = override or adapter.get_executable()
-            if not (Path(executable).is_file() or shutil.which(executable)):
-                raise ExternalToolWorkflowError(404, "找不到 X-AnyLabeling。請先指定已安裝的執行檔或應用程式。")
+            executable = self.xany_executable()
             copies = directory / "images"
             work_dir = directory / "tool"
             classes = directory / "classes.txt"
@@ -282,33 +370,40 @@ class ExternalToolWorkflow:
                     })
                 state = {"enhanced": enhanced, "items": rows}
                 _write_json(directory / "session.json", state)
-                command = _wdac_safe_command(executable) + xany_annotation_args(
-                    str(copies), str(copies), str(classes) if classes.is_file() else None, str(work_dir),
-                )
-                self._processes[manifest_id] = subprocess.Popen(command, cwd=copies, close_fds=True)
+                self._open_session(manifest_id, directory, executable)
             except (OSError, UnicodeError, ValueError, Image.DecompressionBombError) as exc:
                 shutil.rmtree(directory, ignore_errors=True)
                 raise ExternalToolWorkflowError(503, "無法準備工作副本或啟動 X-AnyLabeling。請檢查影像、存放空間和工具設定。") from exc
             return self._status(manifest_id, directory, state)
 
+    @staticmethod
+    def _staged_sidecar(directory: Path, row: dict) -> tuple[Path, list[int]]:
+        item_id, name = row["id"], row["name"]
+        if not _ID.fullmatch(item_id) or name != Path(name).name or not Path(name).suffix:
+            raise ValueError("Invalid staged asset")
+        staged = (directory / "images" / name).with_suffix(".json")
+        if staged.parent.is_symlink() or staged.is_symlink():
+            raise ValueError("Invalid staged sidecar")
+        return staged, _signature(staged) if staged.is_file() else []
+
+    def _has_unsynced_rows(self, directory: Path, state: dict) -> bool:
+        try:
+            return any(self._staged_sidecar(directory, row)[1] != row["staged_signature"] for row in state["items"])
+        except (OSError, ValueError, LookupError, TypeError):
+            return True
+
     def _sync_rows(self, directory: Path, state: dict, locate: Callable[[str], Path], write: Callable[[str, dict], None]) -> dict:
         counts = {"synced": 0, "conflicts": 0, "errors": 0}
         for row in state["items"]:
             try:
-                item_id, name = row["id"], row["name"]
-                if not _ID.fullmatch(item_id) or name != Path(name).name or Path(name).suffix == "":
-                    raise ValueError
-                image = directory / "images" / name
-                if image.parent.is_symlink():
-                    raise ValueError
-                staged = image.with_suffix(".json")
-                if staged.is_symlink():
-                    raise ValueError
-                if not staged.is_file():
-                    continue
-                signature = _signature(staged)
+                staged, signature = self._staged_sidecar(directory, row)
                 if signature == row["staged_signature"]:
                     continue
+                # A deleted staged file cannot prove that no shapes were intended.
+                # Preserve the source and require the working copy to be saved explicitly.
+                if not signature:
+                    raise ValueError("Missing staged annotation")
+                item_id = row["id"]
                 original = locate(item_id)
                 if _signature(original) != row["image_signature"]:
                     counts["conflicts"] += 1
@@ -343,17 +438,23 @@ class ExternalToolWorkflow:
             counts = self._sync_rows(directory, state, locate, write) if state else {}
             return self._status(manifest_id, directory, state, **counts)
 
+    def sync_exited(
+        self, manifest_id: str, process: subprocess.Popen,
+        locate: Callable[[str], Path], write: Callable[[str, dict], None],
+    ) -> None:
+        with self._lock:
+            # Reopening or stopping a session owns any copies left by the
+            # previous process. Its watcher must not race the replacement.
+            if self._processes.get(manifest_id) is not process or process.poll() is None:
+                return
+            del self._processes[manifest_id]
+            self.sync(manifest_id, locate, write)
+
     def stop(self, manifest_id: str, locate: Callable[[str], Path], write: Callable[[str, dict], None]) -> dict:
         with self._lock:
             directory = self._directory(manifest_id)
             state = self._read_state(directory)
-            process = self._processes.get(manifest_id)
-            if process is not None and process.poll() is None:
-                try:
-                    process.terminate()
-                    process.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise ExternalToolWorkflowError(409, "請先在 X-AnyLabeling 儲存並關閉視窗，再結束工作。") from exc
+            self._close_process(manifest_id)
             if not state:
                 return self._status(manifest_id, directory, None)
             counts = self._sync_rows(directory, state, locate, write)
@@ -361,7 +462,6 @@ class ExternalToolWorkflow:
                 try:
                     shutil.rmtree(directory)
                     state = None
-                    self._processes.pop(manifest_id, None)
                 except OSError:
                     counts["errors"] += 1
             return self._status(manifest_id, directory, state, **counts)

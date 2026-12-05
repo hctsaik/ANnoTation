@@ -1,0 +1,30 @@
+.directory-path-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.directory-path-field > input {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  font-size: 13px;
+}
+
+.directory-path-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  color: var(--control-text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.directory-path-heading > button { min-height: 34px; }
+.destination-card .directory-path-field { margin-block: 10px; }
