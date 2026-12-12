@@ -118,7 +118,8 @@
   background: var(--paper);
   flex: 0 0 auto;
 }
-.image-navigator button.quiet-button { justify-content: center; width: 29px; min-width: 0; padding: 0; border: 0; font: 700 19px/1 system-ui, sans-serif; }
+.image-navigator button.quiet-button { justify-content: center; gap: 3px; width: 29px; min-width: 0; padding: 0; border: 0; font: 700 19px/1 system-ui, sans-serif; }
+.image-navigator kbd { color: var(--hint-text); font: 650 11px/1 ui-monospace, monospace; }
 .image-navigator span { min-width: 38px; padding: 0 3px; white-space: nowrap; text-align: center; color: var(--hint-text); font: 600 11px/1 ui-monospace, monospace; }
 .annotation-studio .image-header { min-height: 63px; padding: 9px 13px; margin: 0; border-bottom: 1px solid var(--line); border-radius: 9px 9px 0 0; background: var(--paper); }
 .annotation-studio .image-header .crumbs { min-width: 0; gap: 5px; }
@@ -348,6 +349,7 @@
   .annotation-studio .image-header-actions { flex-direction: row; justify-content: flex-start; gap: 4px; }
   .annotation-studio .image-header-actions button { min-height: 44px; padding-inline: 6px; }
   .annotation-studio .image-navigator button { width: 44px; padding: 0; }
+  .annotation-studio .image-navigator kbd { display: none; }
   .annotation-studio .canvas-toolbar { gap: 4px; padding: 5px 6px; }
   .annotation-studio .canvas-edit-controls, .annotation-studio .canvas-view-controls { gap: 3px; }
   .annotation-studio .canvas-edit-controls { flex: 1 1 100%; }

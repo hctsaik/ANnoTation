@@ -70,6 +70,7 @@ describe("ANnoTation workflow shell", () => {
       showModal(this: HTMLDialogElement) { this.setAttribute("open", ""); },
       close(this: HTMLDialogElement) { this.removeAttribute("open"); },
     });
+    Element.prototype.scrollIntoView = vi.fn();
     mocks.desktopHost = false;
     mocks.nativeAppHost = false;
     mocks.api.directoryPickerAvailable.mockResolvedValue(false);
@@ -853,6 +854,7 @@ describe("ANnoTation workflow shell", () => {
     await user.click(opener);
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "開啟完整編輯器" }));
     expect(screen.getByRole("heading", { name: "審核決策" })).toBeInTheDocument();
+    await waitFor(() => expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ block: "start" }));
     expect(labels).toHaveValue("scratch");
   });
 
@@ -935,7 +937,7 @@ describe("ANnoTation workflow shell", () => {
     expect(screen.getByRole("button", { name: /panel-c\.png/ })).toHaveAttribute("aria-current", "true");
   });
 
-  it("waits for the selected image details before saving its classification", async () => {
+  it("starts the next image request while its details are still pending and gates classification", async () => {
     let resolveItemBDetail!: (value: { item: typeof itemB; annotation: { version: string; shapes: never[] } }) => void;
     const itemBDetail = new Promise<{ item: typeof itemB; annotation: { version: string; shapes: never[] } }>((resolve) => {
       resolveItemBDetail = resolve;
@@ -948,6 +950,7 @@ describe("ANnoTation workflow shell", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /panel-b\.png/ }));
     await waitFor(() => expect(mocks.api.detail).toHaveBeenCalledWith("demo", "img-b"));
+    expect(mocks.loadImageUrl).toHaveBeenCalledWith("demo", "img-b");
 
     const classification = screen.getByRole("combobox", { name: "分類結果" });
     expect(classification).toBeDisabled();
@@ -962,6 +965,29 @@ describe("ANnoTation workflow shell", () => {
     await user.selectOptions(classification, "NG");
     await waitFor(() => expect(mocks.api.saveClassification).toHaveBeenCalledWith("demo", "img-b", "NG"));
     expect(classification).toHaveValue("NG");
+  });
+
+  it("releases a prepared image and reports the detail error if its annotation cannot load", async () => {
+    let rejectItemBDetail!: (reason: Error) => void;
+    const itemBDetail = new Promise<never>((_resolve, reject) => {
+      rejectItemBDetail = reject;
+    });
+    mocks.api.detail.mockImplementation((_manifestId: string, itemId: string) => itemId === "img-b"
+      ? itemBDetail
+      : Promise.resolve({ item: itemA, annotation: { version: "2.4.0", shapes: [] } }));
+    mocks.loadImageUrl.mockImplementation((_manifestId: string, itemId: string) => Promise.resolve(`blob:${itemId}`));
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+
+    try {
+      render(<App />);
+      await userEvent.setup().click(await screen.findByRole("button", { name: /panel-b\.png/ }));
+      expect(mocks.loadImageUrl).toHaveBeenCalledWith("demo", "img-b");
+      await act(async () => { rejectItemBDetail(new Error("無法讀取這張影像的標注資料")); });
+      expect(screen.getByRole("alert")).toHaveTextContent("無法讀取這張影像的標注資料");
+      expect(revoke).toHaveBeenCalledWith("blob:img-b");
+    } finally {
+      revoke.mockRestore();
+    }
   });
 
   it("gates partial export on both explicit opt-in and review confirmation", async () => {

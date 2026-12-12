@@ -132,6 +132,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
   const classResultsId = useId();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const classSearchRef = useRef<HTMLInputElement>(null);
+  const classResultsRef = useRef<HTMLDivElement>(null);
   const coordinateRef = useRef<HTMLOutputElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
@@ -158,6 +159,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
   const [undoCount, setUndoCount] = useState(0);
   const [redoCount, setRedoCount] = useState(0);
   const [classQuery, setClassQuery] = useState("");
+  const [classResultIndex, setClassResultIndex] = useState(0);
   const [showLabels, setShowLabels] = useState(true);
   const [crosshair, setCrosshair] = useState(false);
   const [hiddenLabels, setHiddenLabels] = useState<ReadonlySet<string>>(() => new Set());
@@ -172,6 +174,7 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
   const matchingLabels = literalQuery
     ? availableLabels.filter((label) => label.toLocaleLowerCase().includes(literalQuery))
     : [];
+  const activeClassResult = Math.min(classResultIndex, matchingLabels.length - 1);
   const labelCounts = new Map<string, number>();
   if (studio) {
     for (const { label } of boxes) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
@@ -182,6 +185,16 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
   }
   const activeSoloLabel = studio && soloLabel !== null && labelCounts.has(soloLabel) ? soloLabel : null;
   const isVisibleLabel = (label: string) => activeSoloLabel !== null ? activeSoloLabel === label : !hiddenLabels.has(label);
+  useEffect(() => {
+    const results = classResultsRef.current;
+    const option = results?.children[activeClassResult];
+    if (!results || !(option instanceof HTMLElement)) return;
+    const top = option.offsetTop - results.clientTop;
+    const bottom = top + option.offsetHeight;
+    if (top < results.scrollTop) results.scrollTop = top;
+    else if (bottom > results.scrollTop + results.clientHeight) results.scrollTop = bottom - results.clientHeight;
+  }, [activeClassResult, literalQuery]);
+
   useEffect(() => {
     if (!studio || originalOnly || !imageUrl) return;
     function onContrastShortcut(event: WindowEventMap["keydown"]) {
@@ -909,10 +922,31 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
     onActiveLabelChange?.(label);
   }
 
+  function updateClassQuery(value: string) {
+    setClassQuery(value);
+    setClassResultIndex(0);
+  }
+
   function finishClassSearch(label?: string) {
     if (label) assignLabel(label);
-    setClassQuery("");
+    updateClassQuery("");
     canvasRef.current?.focus({ preventScroll: true });
+  }
+
+  function onClassSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      finishClassSearch();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (activeClassResult >= 0) finishClassSearch(matchingLabels[activeClassResult]);
+    } else if (activeClassResult >= 0 && (event.key === "ArrowUp" || event.key === "ArrowDown")
+      && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      event.preventDefault();
+      setClassResultIndex((activeClassResult + step + matchingLabels.length) % matchingLabels.length);
+    }
   }
 
   function toggleCrosshair() {
@@ -1043,26 +1077,20 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
               {availableLabels.map((label) => <option key={label}>{label}</option>)}
             </select>
           </label>
-          <div className="canvas-class-search"
-            onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setClassQuery(""); }}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-              if (event.key === "Escape") {
-                event.preventDefault();
-                finishClassSearch();
-              } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
-                event.preventDefault();
-                if (matchingLabels[0]) finishClassSearch(matchingLabels[0]);
-              }
-            }}>
-            <input ref={classSearchRef} type="search" aria-label="搜尋框選類別" aria-keyshortcuts="/" aria-controls={literalQuery ? classResultsId : undefined}
-              placeholder="搜尋類別…" value={classQuery} onChange={(event) => setClassQuery(event.target.value)} disabled={editingDisabled} />
-            {literalQuery && <div className="canvas-class-results" id={classResultsId} role="group" aria-label="符合的框選類別">
-              {matchingLabels.length
-                ? matchingLabels.map((label) => <button type="button" key={label} disabled={editingDisabled}
-                    onMouseDown={(event) => event.preventDefault()} onClick={() => finishClassSearch(label)}>{label}</button>)
-                : <p role="status">找不到符合的類別</p>}
-            </div>}
+          <div className="canvas-class-search" onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) updateClassQuery("");
+          }}>
+            <input ref={classSearchRef} type="search" role="combobox" aria-label="搜尋框選類別" aria-keyshortcuts="/"
+              aria-autocomplete="list" aria-expanded={activeClassResult >= 0} aria-controls={activeClassResult >= 0 ? classResultsId : undefined}
+              aria-activedescendant={activeClassResult >= 0 ? `${classResultsId}-${activeClassResult}` : undefined}
+              placeholder="搜尋類別…" value={classQuery} onChange={(event) => updateClassQuery(event.target.value)}
+              onKeyDown={onClassSearchKeyDown} disabled={editingDisabled} />
+            {activeClassResult >= 0 ? <div ref={classResultsRef} className="canvas-class-results" id={classResultsId}
+              role="listbox" aria-label="符合的框選類別">
+              {matchingLabels.map((label, index) => <button type="button" role="option" tabIndex={-1} id={`${classResultsId}-${index}`}
+                key={label} aria-selected={index === activeClassResult} disabled={editingDisabled}
+                onMouseDown={(event) => event.preventDefault()} onClick={() => finishClassSearch(label)}>{label}</button>)}
+            </div> : literalQuery && <div className="canvas-class-results"><p role="status">找不到符合的類別</p></div>}
           </div>
           {!studio && <>{centerAction}{cleanupAction}</>}
         </div>
@@ -1142,7 +1170,21 @@ export function AnnotationCanvas({ itemKey, imageUrl, annotation, labels, initia
         <span className="canvas-pointer-help">拖曳框選，按住 Shift 可框選重疊物件。Ctrl／⌘＋滾輪縮放。</span>
         <span className="canvas-touch-help">拖曳框選。切換到平移可拖動影像。</span>
       </>}</p>
-      <details className="canvas-shortcuts"><summary>畫布快捷鍵</summary><p>B 框選，V 選取，H 平移，1–9 指派框選類別，/ 搜尋類別，L 切換標籤，X 切換十字輔助線。{studio && "C 切換對比強化，P 切換到上一張，N 切換到下一張。[ 和 ] 切換選框，Ctrl／⌘＋[ 或 ] 移到最底層或最上層。在同一位置重複點擊可切換重疊框。"}＋／− 縮放，F 顯示全圖，Z 放大選取框。按住空白鍵拖曳可平移。選取後用方向鍵移動，Alt＋方向鍵調整大小。Shift 加速微調，Esc 取消拖曳，Delete 刪除，Ctrl／⌘＋Z 復原，Ctrl／⌘＋Shift＋Z 重做。Alt 拖曳把手可對稱縮放。</p></details>
+      <details className="canvas-shortcuts">
+        <summary>畫布快捷鍵</summary>
+        <dl>
+          {studio && <>
+            <div><dt>換圖與保存</dt><dd><kbd>P</kbd>／<kbd>N</kbd> 上一張／下一張 · <kbd>Shift＋N</kbd> 下一張待標注 · <kbd>Ctrl／⌘＋S</kbd> 保存</dd></div>
+            <div><dt>整張影像分類</dt><dd><kbd>Shift＋1–9</kbd> 套用影像分類</dd></div>
+          </>}
+          <div><dt>框選類別</dt><dd><kbd>1–9</kbd> 指派類別 · <kbd>/</kbd> 搜尋 · <kbd>↑</kbd>／<kbd>↓</kbd> 選擇 · <kbd>Enter</kbd> 套用 · <kbd>Esc</kbd> 回到畫布</dd></div>
+          <div><dt>工具與顯示</dt><dd><kbd>B</kbd> 框選 · <kbd>V</kbd> 選取 · <kbd>H</kbd> 平移 · <kbd>L</kbd> 標籤 · <kbd>X</kbd> 十字輔助線{studio && <> · <kbd>C</kbd> 對比強化</>}</dd></div>
+          <div><dt>縮放與平移</dt><dd><kbd>＋</kbd>／<kbd>−</kbd> 縮放 · <kbd>F</kbd> 顯示全圖 · <kbd>Z</kbd> 放大選取框 · 按住<kbd>空白鍵</kbd>拖曳平移</dd></div>
+          {studio && <div><dt>重疊框</dt><dd><kbd>[</kbd> 或 <kbd>]</kbd> 切換選框 · <kbd>Ctrl／⌘＋[</kbd> 或 <kbd>]</kbd> 移到最底層或最上層 · 重複點擊同一處可輪選</dd></div>}
+          <div><dt>微調框選</dt><dd>方向鍵移動 · <kbd>Alt</kbd>＋方向鍵調整大小 · 按住 <kbd>Shift</kbd> 加速 · <kbd>Alt</kbd> 拖曳把手可對稱縮放</dd></div>
+          <div><dt>編輯</dt><dd><kbd>Esc</kbd> 取消拖曳 · <kbd>Delete</kbd> 刪除 · <kbd>Ctrl／⌘＋Z</kbd> 復原 · <kbd>Ctrl／⌘＋Shift＋Z</kbd> 重做</dd></div>
+        </dl>
+      </details>
     </section>
   );
 }

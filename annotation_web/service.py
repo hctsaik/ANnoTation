@@ -1569,13 +1569,16 @@ class AnnotationService:
             raise ServiceError(400, "請選擇支援的匯出規則。")
         return policy
 
-    def export_preview(self, manifest_id: str, formats: list[str], policy: str = "qualified") -> dict[str, Any]:
+    def export_preview(
+        self, manifest_id: str, formats: list[str], policy: str = "qualified", *, approved_only: bool = False,
+    ) -> dict[str, Any]:
         self._manifest(manifest_id)
         with self._annotation_lock:
             items = manifest_db.get_manifest_items(self.db_path, manifest_id)
             classifications = self._resolved_classifications(manifest_id, items)
             return self._process("014").preview_react_export(
                 manifest_id, self._export_formats(formats), classifications=classifications, policy=self._export_policy(policy),
+                approved_only=approved_only,
             )
 
     def export(self, manifest_id: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1588,8 +1591,11 @@ class AnnotationService:
             params = {**params, "export_dir": directory}
         formats = self._export_formats(params.get("export_formats", ["coco_json"]))
         policy = self._export_policy(params.get("scope_policy", "qualified"))
+        approved_only = params.get("approved_only", False)
+        if not isinstance(approved_only, bool):
+            raise ServiceError(400, "請選擇有效的核准匯出範圍。")
         revision = params.get("scope_revision", "")
-        if not isinstance(revision, str) or (revision and not re.fullmatch(r"[0-9a-f]{64}", revision)):
+        if not isinstance(revision, str) or ((approved_only or revision) and not re.fullmatch(r"[0-9a-f]{64}", revision)):
             raise ServiceError(400, "請重新確認匯出範圍。")
         with self._annotation_lock:
             items = manifest_db.get_manifest_items(self.db_path, manifest_id)
@@ -1597,7 +1603,12 @@ class AnnotationService:
                 **params,
                 "manifest_id": manifest_id,
                 "export_formats": formats,
-                "react_scope": {"allow_partial": params.get("allow_partial") is True, "revision": revision, "policy": policy},
+                "react_scope": {
+                    "allow_partial": params.get("allow_partial") is True,
+                    "revision": revision,
+                    "policy": policy,
+                    "approved_only": approved_only,
+                },
             }, classification_lookup=self._resolved_classifications(manifest_id, items))
         result.pop("export_dir", None)
         result.pop("export_paths", None)

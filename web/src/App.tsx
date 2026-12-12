@@ -229,6 +229,7 @@ export default function App() {
   const [exportOptions] = useState(readExportOptions);
   const [exportFormats, setExportFormats] = useState(exportOptions.formats);
   const [exportPolicy, setExportPolicy] = useState<ExportPolicy>(exportOptions.policy);
+  const [exportApprovedOnly, setExportApprovedOnly] = useState(false);
   const [exportFolder, setExportDir] = useState<DirectorySelection>("");
   const exportDir = directoryName(exportFolder);
   const [allowPartial, setAllowPartial] = useState(false);
@@ -368,21 +369,33 @@ export default function App() {
     setDetail(null);
     setImageUrl("");
     setReviewComment("");
-    api.detail(manifestId, selectedId).then(async (value) => {
+    const imageRequest = loadImageUrl(manifestId, selectedId).then((url) => {
+      if (active) objectUrl = url;
+      else URL.revokeObjectURL(url);
+      return { url };
+    }, (reason: unknown) => ({ reason }));
+
+    function dispose() {
+      if (!active) return;
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+
+    void api.detail(manifestId, selectedId).then(async (value) => {
       if (!active) return;
       setDetail(value);
       setClassification(value.item.classification ?? "");
       setReviewComment(reviewDrafts.current.get(`${manifestId}:${selectedId}`) ?? value.item.review_comment ?? "");
-      objectUrl = await loadImageUrl(manifestId, selectedId);
-      if (active) setImageUrl(objectUrl);
-      else URL.revokeObjectURL(objectUrl);
+      const image = await imageRequest;
+      if (!active) return;
+      if ("reason" in image) setError(shortError(image.reason));
+      else setImageUrl(image.url);
     }).catch((reason: unknown) => {
-      if (active) setError(shortError(reason));
+      if (!active) return;
+      dispose();
+      setError(shortError(reason));
     });
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
+    return dispose;
   }, [manifestId, selectedId, reviewDetailReload]);
 
   useEffect(() => {
@@ -404,7 +417,7 @@ export default function App() {
     setExportScopeError("");
     if (stage !== "export" || !manifestId || !exportFormats.length) return;
     let active = true;
-    api.exportPreview(manifestId, exportFormats, exportPolicy).then((scope) => {
+    api.exportPreview(manifestId, exportFormats, exportPolicy, exportApprovedOnly).then((scope) => {
       if (!active) return;
       if (checkedExportRevision.current && checkedExportRevision.current !== scope.revision) {
         setAllowPartial(false);
@@ -415,7 +428,7 @@ export default function App() {
       if (active) setExportScopeError(shortError(reason));
     });
     return () => { active = false; };
-  }, [stage, manifestId, exportFormats, exportPolicy, exportScopeRefresh]);
+  }, [stage, manifestId, exportFormats, exportPolicy, exportApprovedOnly, exportScopeRefresh]);
 
   useEffect(() => {
     if (stage !== "data" || panel !== "labels" || !manifestId) return;
@@ -575,13 +588,32 @@ export default function App() {
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [role='textbox'], dialog[open]"))) return;
       const key = event.key.toLowerCase();
       const focusedCanvas = target instanceof HTMLCanvasElement;
+      if (event.shiftKey && key === "n" && selectedId) {
+        event.preventDefault();
+        const following = selectedQueueIndex >= 0 ? filteredItems.slice(selectedQueueIndex + 1)
+          : scopedItems.slice(selectedItemIndex + 1).filter((item) => queueIds.has(item.item_id));
+        const pending = following.find((item) => !item.has_annotation);
+        if (pending) chooseItem(pending.item_id, true);
+        else setNotice("目前篩選沒有下一張待標注影像");
+        return;
+      }
+      const digit = event.shiftKey ? /^(?:Digit|Numpad)([1-9])$/.exec(event.code)?.[1] : key;
+      const inClassification = target instanceof Node && classificationCard.current?.contains(target);
+      if (digit && /^[1-9]$/.test(digit) && selectedDetailReady && (event.shiftKey || inClassification)) {
+        const label = workspace?.classification_labels[Number(digit) - 1];
+        if (label) {
+          event.preventDefault();
+          void saveClassification(label, focusedCanvas);
+        }
+      }
+      if (event.shiftKey) return;
       if (key === "a" && selectedId) {
         event.preventDefault();
         void launchTool();
         return;
       }
       const legacyNavigation = ["j", "k", "arrowdown", "arrowup"].includes(key);
-      if (legacyNavigation || (!event.shiftKey && ["n", "pagedown", "p", "pageup"].includes(key))) {
+      if (legacyNavigation || ["n", "pagedown", "p", "pageup"].includes(key)) {
         if ((key.startsWith("page") && !focusedCanvas) || (key.startsWith("arrow") && focusedCanvas)) return;
         const forward = ["n", "j", "pagedown", "arrowdown"].includes(key);
         const item = forward ? nextItem ?? (legacyNavigation ? filteredItems[0] : undefined)
@@ -590,12 +622,6 @@ export default function App() {
           event.preventDefault();
           chooseItem(item.item_id, focusedCanvas);
         }
-        return;
-      }
-      const label = /^[1-9]$/.test(key) ? workspace?.classification_labels[Number(key) - 1] : undefined;
-      if (label && selectedDetailReady && !focusedCanvas && !event.shiftKey) {
-        event.preventDefault();
-        void saveClassification(label);
       }
     };
     window.addEventListener("keydown", annotationShortcut);
@@ -961,7 +987,7 @@ export default function App() {
     }
   }
 
-  async function saveClassification(label: string) {
+  async function saveClassification(label: string, resumeCanvas = false) {
     if (!manifestId || !selectedId || !selectedDetailReady || linkedTaskCompleted || busy || annotationSaveInFlight.current || classificationWriteInFlight.current) return;
     const nextItems = label && classificationAutoAdvance
       ? [...filteredItems.slice(selectedQueueIndex + 1), ...filteredItems.slice(0, Math.max(0, selectedQueueIndex))]
@@ -980,8 +1006,8 @@ export default function App() {
       } : current);
       markReviewConfirmed(false);
       if (target) {
-        selectItem(target.item_id, filteredItems.indexOf(target));
-        classificationCard.current?.focus({ preventScroll: true });
+        selectItem(target.item_id, filteredItems.indexOf(target), resumeCanvas);
+        if (!resumeCanvas) classificationCard.current?.focus({ preventScroll: true });
         setNotice(`已設定分類「${label}」，已開啟 ${imageDisplayName(target)}`);
       }
     } catch (reason) {
@@ -1220,6 +1246,7 @@ export default function App() {
         ...directoryParams(exportFolder, "export_dir", "output_grant_id"),
         allow_partial: allowPartial,
         scope_policy: exportPolicy,
+        ...(exportApprovedOnly ? { approved_only: true } : {}),
         scope_revision: exportScope.revision,
         enable_split: enableSplit,
         split_train: split.train,
@@ -1633,6 +1660,7 @@ export default function App() {
                   const rowNameId = `queue-image-${encodeURIComponent(item.item_id)}`;
                   const rowDescription = item.relative_folder ? `${rowNameId}-folder ${rowNameId}` : rowNameId;
                   const toolName = TOOL_NAMES[tool] ?? "標注工具";
+                  const filename = Array.from(item.name);
                   return <div className="item-entry" key={item.item_id}>
                     <button className={`item-row ${item.item_id === selectedId ? "selected" : ""}`} aria-current={item.item_id === selectedId ? "true" : undefined} onClick={() => {
                       const narrow = stage === "workspace" && window.matchMedia?.("(max-width: 1023px)").matches;
@@ -1640,7 +1668,17 @@ export default function App() {
                     }} disabled={busy} type="button">
                       <ItemThumbnail key={`${manifestId}:${item.item_id}:${thumbnailRevision}`} manifestId={manifestId} itemId={item.item_id} annotated={item.has_annotation}
                         comparison={stage === "workspace" && workbenchLayout !== "image" ? item : undefined} />
-                      <span className="item-meta"><strong id={rowNameId} title={item.name}>{item.name}</strong>{item.relative_folder && <small className="item-relative-folder" id={`${rowNameId}-folder`} title={item.relative_folder}>{item.relative_folder}/</small>}<small>{item.shape_count ?? 0} 個圖形{item.classification ? ` · ${item.classification}` : ""}</small></span><span className={`review-chip ${item.review_status ?? "pending"}`}>{item.review_negative ? "負樣本" : stage === "review" ? REVIEW_STATUS_LABELS[item.review_status ?? "pending"] : item.review_status === "approved" ? "已核准" : item.review_status === "rejected" ? "已退回" : item.has_annotation ? "已標注" : "待標注"}</span>
+                      <span className="item-meta">
+                        <strong className="queue-filename" id={rowNameId} title={item.name}>
+                          {filename.length <= 10 ? item.name : <>
+                            <span className="visually-hidden">{item.name}</span>
+                            <span className="queue-filename-prefix" aria-hidden="true">{filename.slice(0, -10).join("")}</span>
+                            <span className="queue-filename-suffix" aria-hidden="true">{filename.slice(-10).join("")}</span>
+                          </>}
+                        </strong>
+                        {item.relative_folder && <small className="item-relative-folder" id={`${rowNameId}-folder`} title={item.relative_folder}>{item.relative_folder}/</small>}
+                        <small>{item.shape_count ?? 0} 個圖形{item.classification ? ` · ${item.classification}` : ""}</small>
+                      </span><span className={`review-chip ${item.review_status ?? "pending"}`}>{item.review_negative ? "負樣本" : stage === "review" ? REVIEW_STATUS_LABELS[item.review_status ?? "pending"] : item.review_status === "approved" ? "已核准" : item.review_status === "rejected" ? "已退回" : item.has_annotation ? "已標注" : "待標注"}</span>
                     </button>
                     {stage === "workspace" && <div className="item-entry-actions">
                       <button className="item-native-open" aria-label={`在 ${toolName} 開啟`} aria-describedby={rowDescription} title={`在 ${toolName} 開啟 ${imageDisplayName(item)}`}
@@ -1677,12 +1715,12 @@ export default function App() {
                     <div className="image-header-actions">
                       <div className="image-navigator" role="group" aria-label="切換影像">
                         <button className="quiet-button" aria-label="上一張影像" aria-keyshortcuts={stage === "workspace" ? "P PageUp" : undefined} title={stage === "workspace" ? "上一張 · P" : "上一張"} disabled={busy || !previousItem}
-                          onClick={() => chooseItem(previousItem?.item_id ?? "")} type="button">‹</button>
+                          onClick={() => chooseItem(previousItem?.item_id ?? "")} type="button">‹{stage === "workspace" && <kbd aria-hidden="true">P</kbd>}</button>
                         <span aria-live="polite" title={selectedQueueIndex < 0 ? "目前圖片不在篩選結果中" : undefined}>
                           {selectedQueueIndex < 0 ? "篩選之外" : `${selectedQueueIndex + 1} / ${filteredItems.length}`}
                         </span>
-                        <button className="quiet-button" aria-label="下一張影像" aria-keyshortcuts={stage === "workspace" ? "N PageDown" : undefined} title={stage === "workspace" ? dirty ? "保存後開啟下一張 · N" : "下一張 · N" : "下一張"} disabled={busy || !nextItem}
-                          onClick={() => chooseItem(nextItem?.item_id ?? "")} type="button">›</button>
+                        <button className="quiet-button" aria-label="下一張影像" aria-keyshortcuts={stage === "workspace" ? "N PageDown" : undefined} title={stage === "workspace" ? `${dirty ? "保存後開啟下一張" : "下一張"} · N\n下一張待標注 · Shift+N` : "下一張"} disabled={busy || !nextItem}
+                          onClick={() => chooseItem(nextItem?.item_id ?? "")} type="button">{stage === "workspace" && <kbd aria-hidden="true">N</kbd>}›</button>
                       </div>
                       <button className="quiet-button" aria-label={`外部工具 · ${TOOL_NAMES[tool] ?? tool} 開啟目前影像`} onClick={() => void launchTool()} disabled={busy || linkedTaskCompleted} type="button">↗ {TOOL_NAMES[tool] ?? "外部工具"}</button>
                       <button className="primary-button compact-button" aria-keyshortcuts="Control+S Meta+S" title="保存標注 · Ctrl／⌘＋S" onClick={saveFromEditor} disabled={!dirty || busy || linkedTaskCompleted} type="button">保存標注</button>
@@ -1722,9 +1760,9 @@ export default function App() {
                     <div className="annotation-inspector-objects" ref={setObjectListTarget} />
                     {!selectedDetailReady && <p className="inspector-empty">選擇影像後檢視物件。</p>}
                     <section className="inspector-card classification-card" ref={classificationCard} aria-labelledby="classification-title" tabIndex={0}>
-                      <div className="inspector-title"><h2 id="classification-title">影像分類</h2>{Boolean(workspace?.classification_labels.length) && <span title="聚焦此區可用數字鍵分類">1–9</span>}</div>
+                      <div className="inspector-title"><h2 id="classification-title">影像分類</h2>{Boolean(workspace?.classification_labels.length) && <span title="在畫布上按 Shift 加數字鍵可分類整張影像。聚焦此區時也可直接按數字鍵。">Shift + 1–9</span>}</div>
                       <label className="field-label"><span className="visually-hidden">分類結果</span><select value={classification} onChange={(event) => void saveClassification(event.target.value)} disabled={!selectedDetailReady || busy || linkedTaskCompleted}><option value="">尚未分類</option>{(workspace?.classification_labels ?? []).map((label) => <option key={label}>{label}</option>)}{classification && !workspace?.classification_labels.includes(classification) && <option>{classification}</option>}</select></label>
-                      <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 9).map((label, index) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} title={`聚焦此區時按 ${index + 1} 分類`} aria-keyshortcuts={String(index + 1)} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}<kbd aria-hidden="true">{index + 1}</kbd></button>)}</div>
+                      <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 9).map((label, index) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} title={`Shift+${index + 1} 分類整張影像`} aria-keyshortcuts={`${index + 1} Shift+${index + 1}`} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}<kbd aria-hidden="true">{index + 1}</kbd></button>)}</div>
                       {Boolean(workspace?.classification_labels.length) && <label className="checkbox-row classification-advance"><input type="checkbox" checked={classificationAutoAdvance} disabled={busy || linkedTaskCompleted} onChange={(event) => {
                         setClassificationAutoAdvance(event.target.checked);
                         localStorage.setItem(CLASSIFICATION_ADVANCE_KEY, String(event.target.checked));
@@ -1799,27 +1837,42 @@ export default function App() {
                 <div className="section-title"><div><h2>匯出前檢查</h2><p>目前資料集：{currentManifest?.name}</p></div>
                   <button className="quiet-button" type="button" disabled={busy || !exportFormats.length} onClick={() => setExportScopeRefresh((value) => value + 1)}>重新檢查</button>
                 </div>
-                <label className="field-label export-policy">匯出規則<select value={exportPolicy} disabled={busy}
-                  onChange={(event) => {
-                    setExportScope(null);
-                    setAllowPartial(false);
-                    checkedExportRevision.current = "";
-                    setExportPolicy(event.target.value === "qualified" ? "qualified" : "streamlit");
-                  }}>
-                  <option value="streamlit">Streamlit 相容</option>
-                  <option value="qualified">僅匯出符合格式的影像</option>
-                </select></label>
+                <div className="export-scope-controls">
+                  <label className="field-label">匯出對象<select value={exportApprovedOnly ? "approved" : "all"} disabled={busy}
+                    onChange={(event) => {
+                      setExportScope(null);
+                      setExportResult(null);
+                      setAllowPartial(false);
+                      checkedExportRevision.current = "";
+                      setExportApprovedOnly(event.target.value === "approved");
+                    }}>
+                    <option value="all">整個資料集</option>
+                    <option value="approved">只匯出已核准影像</option>
+                  </select></label>
+                  <label className="field-label">匯出規則<select value={exportPolicy} disabled={busy}
+                    onChange={(event) => {
+                      setExportScope(null);
+                      setAllowPartial(false);
+                      checkedExportRevision.current = "";
+                      setExportPolicy(event.target.value === "qualified" ? "qualified" : "streamlit");
+                    }}>
+                    <option value="streamlit">Streamlit 相容</option>
+                    <option value="qualified">僅匯出符合格式的影像</option>
+                  </select></label>
+                </div>
                 {!exportFormats.length ? <p role="status">請先選擇至少一種匯出格式。</p> : exportScopeError
                   ? <p className="inline-warning" role="alert">{exportScopeError} 請重新檢查。</p>
                   : !exportScope ? <p role="status">正在檢查匯出範圍…</p>
                   : <>
                     <div className="preflight-grid" role="status">
-                      <div className="preflight-metric"><span className="metric-icon blue" aria-hidden="true">▧</span><div><small>總圖片</small><strong>{exportScope.total_items}</strong></div></div>
+                      <div className="preflight-metric"><span className="metric-icon blue" aria-hidden="true">▧</span><div><small>{exportApprovedOnly ? "已核准影像" : "總圖片"}</small><strong>{exportScope.total_items}</strong></div></div>
                       <div className="preflight-metric"><span className="metric-icon mint" aria-hidden="true">✓</span><div><small>{exportPolicy === "streamlit" ? "來源範圍" : "符合所選格式"}</small><strong>{exportScope.included_items}</strong></div></div>
                       <div className="preflight-metric"><span className="metric-icon amber" aria-hidden="true">◷</span><div><small>{exportPolicy === "streamlit" ? "待標注" : "未納入"}</small><strong>{exportPolicy === "streamlit" ? exportConfirmationCount : exportScope.excluded_items}</strong></div></div>
                       <div className="preflight-metric"><span className="metric-icon violet" aria-hidden="true">◇</span><div><small>已審核負樣本</small><strong>{exportScope.negative_items}</strong></div></div>
                     </div>
-                    {!exportScope.included_items && <p className="inline-warning">所選格式目前沒有可匯出的影像。完成標注、分類或審核後，請重新檢查。</p>}
+                    {!exportScope.included_items && <p className="inline-warning">{exportApprovedOnly && !exportScope.total_items
+                      ? "目前沒有已核准的影像。完成審核後，請重新檢查。"
+                      : "所選格式目前沒有可匯出的影像。完成標注、分類或審核後，請重新檢查。"}</p>}
                     {exportScope.excluded_items > 0 &&
                       <details className="export-exclusions">
                         <summary>查看排除原因</summary>

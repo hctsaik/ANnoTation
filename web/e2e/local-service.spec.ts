@@ -489,7 +489,7 @@ test("recovers from empty imports and supports keyboard editing at desktop and n
   await page.keyboard.press("b");
   await expect(tools.getByRole("button", { name: "框選" })).toHaveAttribute("aria-pressed", "true");
   await page.keyboard.press("/");
-  await expect(page.getByRole("searchbox", { name: "搜尋框選類別" })).toBeFocused();
+  await expect(page.getByRole("combobox", { name: "搜尋框選類別" })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(canvas).toBeFocused();
   await page.keyboard.press("Control+s");

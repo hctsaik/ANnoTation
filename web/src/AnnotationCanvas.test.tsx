@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
@@ -141,9 +141,9 @@ describe("AnnotationCanvas", () => {
     fireEvent.keyDown(canvas, { key: "2", ctrlKey: true });
     expect(onChange).toHaveBeenCalledTimes(1);
 
-    const search = screen.getByRole("searchbox", { name: "搜尋框選類別" });
+    const search = screen.getByRole("combobox", { name: "搜尋框選類別" });
     fireEvent.change(search, { target: { value: "<BR" } });
-    expect(screen.getByRole("button", { name: "<bright>" })).toBeVisible();
+    expect(within(screen.getByRole("listbox")).getByRole("option", { name: "<bright>" })).toBeVisible();
     fireEvent.keyDown(search, { key: "Enter" });
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({
       shapes: [expect.objectContaining({ ...original, label: "<bright>" }), polygon],
@@ -152,11 +152,66 @@ describe("AnnotationCanvas", () => {
     expect(search).toHaveValue("");
 
     fireEvent.change(search, { target: { value: "[" } });
-    expect(screen.getByRole("button", { name: "dent[2]" })).toBeVisible();
+    expect(within(screen.getByRole("listbox")).getByRole("option", { name: "dent[2]" })).toBeVisible();
     fireEvent.keyDown(search, { key: "Escape" });
     expect(onChange).toHaveBeenCalledTimes(2);
     fireEvent.keyDown(canvas, { key: "z", ctrlKey: true });
     expect(screen.getByLabelText("第 1 個框選類別")).toHaveValue("dent[2]");
+  });
+
+  it("navigates long class search results without leaving the input or consuming IME keys", async () => {
+    const original = { label: "scratch", shape_type: "rectangle", points: [[10, 10], [40, 40]] };
+    const classes = Array.from({ length: 80 }, (_, index) => `設備異常-${String(index + 1).padStart(2, "0")}`);
+    const onChange = setup({ imageWidth: 100, imageHeight: 80, shapes: [original] }, vi.fn(), { labels: [original.label, ...classes] });
+    const canvas = await screen.findByLabelText("圖片與標注框");
+    fireEvent.click(screen.getByRole("button", { name: "選取第 1 個框選" }));
+    fireEvent.keyDown(canvas, { key: "/" });
+    const search = screen.getByRole("combobox", { name: "搜尋框選類別" });
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "設備異常" } });
+    const results = screen.getByRole("listbox", { name: "符合的框選類別" });
+    const options = within(results);
+    const first = options.getByRole("option", { name: classes[0] });
+    const second = options.getByRole("option", { name: classes[1] });
+    const last = options.getByRole("option", { name: classes[79] });
+    Object.defineProperty(results, "clientHeight", { value: 120 });
+    Object.defineProperties(last, { offsetTop: { value: 1580 }, offsetHeight: { value: 20 } });
+    expect(search).toHaveAttribute("aria-activedescendant", first.id);
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(second).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(search, { key: "ArrowUp", isComposing: true });
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(search, { key: "Escape", keyCode: 229 });
+    expect(search).toHaveFocus();
+    expect(search).toHaveAttribute("aria-activedescendant", second.id);
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(search).toHaveAttribute("aria-activedescendant", last.id);
+    expect(last).toHaveAttribute("aria-selected", "true");
+    expect(results.scrollTop).toBe(1480);
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      shapes: [expect.objectContaining({ ...original, label: classes[79] })],
+    }));
+    expect(canvas).toHaveFocus();
+    expect(search).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.keyDown(canvas, { key: "/" });
+    fireEvent.change(search, { target: { value: "設備異常-0" } });
+    expect(within(screen.getByRole("listbox")).getByRole("option", { name: classes[0] })).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(canvas).toHaveFocus();
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(canvas, { key: "/" });
+    fireEvent.change(search, { target: { value: "設備異常-0" } });
+    fireEvent.click(within(screen.getByRole("listbox")).getByRole("option", { name: classes[2] }));
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      shapes: [expect.objectContaining({ ...original, label: classes[2] })],
+    }));
+    expect(canvas).toHaveFocus();
   });
 
   it("hides both caption types without hiding outlines and clears the pointer guide on leave", async () => {
@@ -212,7 +267,7 @@ describe("AnnotationCanvas", () => {
     fireEvent.click(screen.getByRole("button", { name: "選取第 1 個框選" }));
     fireEvent.keyDown(canvas, { key: "2" });
     expect(screen.getByRole("button", { name: "清理小框" })).toBeDisabled();
-    expect(screen.getByRole("searchbox", { name: "搜尋框選類別" })).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "搜尋框選類別" })).toBeDisabled();
     expect(onChange).not.toHaveBeenCalled();
   });
 

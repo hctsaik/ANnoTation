@@ -214,6 +214,9 @@ input:focus, select:focus, textarea:focus { border-color: #9eb3e5; box-shadow: 0
 .item-thumb i { position: absolute; right: 3px; top: 3px; width: 8px; height: 8px; border: 1px solid white; border-radius: 50%; background: #14836a; }
 .item-meta { min-width: 0; flex: 1; }
 .item-meta strong { display: block; color: var(--ink); font-size: 9px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-meta .queue-filename { display: flex; }
+.queue-filename-prefix, .queue-filename-suffix { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.queue-filename-suffix { flex-shrink: 0; max-width: 100%; }
 .item-meta small { display: block; margin-top: 4px; color: #a2aca6; font-size: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-meta .item-relative-folder { margin-top: 1px; color: #426054; font-size: 11px; }
 .review-chip { flex: 0 0 auto; font-size: 7px; border-radius: 4px; padding: 4px 5px; background: #f4f6f5; color: #919d96; }
@@ -339,7 +342,7 @@ input:focus, select:focus, textarea:focus { border-color: #9eb3e5; box-shadow: 0
 .preflight-status { border-radius: 20px; padding: 6px 10px; font-size: 9px; font-weight: 650; }
 .preflight-status.needs-attention { color: #ad7831; background: #fbf4e6; }
 .preflight-status.ready { color: #368365; background: #eaf6ef; }
-.export-policy { max-width: 310px; margin-bottom: 12px; }
+.export-scope-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; max-width: 632px; margin-bottom: 12px; }
 .legacy-import { max-width: 750px; padding: 20px; }
 .legacy-import .form-stack { gap: 12px; }
 .legacy-import details label { display: grid; gap: 5px; margin-top: 9px; }
@@ -512,8 +515,12 @@ summary:focus-visible, .annotation-canvas:focus-visible { outline: 2px solid var
 .box-list { max-height: 170px; }
 .canvas-hint { margin: 6px 0 0; padding-bottom: 6px; }
 .canvas-shortcuts { margin: 0 14px 12px; color: var(--hint-text); font-size: 12px; line-height: 1.45; }
-.canvas-shortcuts p { margin: 5px 0 0; }
 .canvas-shortcuts summary, .model-contract summary { cursor: pointer; font-weight: 650; }
+.canvas-shortcuts dl { margin: 5px 0 0; }
+.canvas-shortcuts dl > div { display: flex; flex-wrap: wrap; gap: 3px 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.canvas-shortcuts dt { flex: 0 0 7em; font-weight: 650; }
+.canvas-shortcuts dd { flex: 1 1 20em; min-width: 0; margin: 0; }
+.canvas-shortcuts kbd { color: var(--control-text); font-weight: 650; white-space: nowrap; }
 .canvas-suggestions { margin: 0 12px 8px; border-left: 3px solid #7750ac; padding: 8px 10px; background: #f6f0fd; color: #51377a; font-size: 12px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .model-fields { min-width: 0; padding: 0; border: 0; margin: 0; }

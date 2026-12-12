@@ -44,7 +44,7 @@
   overflow-wrap: anywhere;
 }
 
-.canvas-panel .canvas-class-results button:is(:hover, :focus-visible) {
+.canvas-panel .canvas-class-results button:is(:hover, :focus-visible, [aria-selected="true"]) {
   background: var(--studio-accent-light);
   color: var(--studio-accent);
 }

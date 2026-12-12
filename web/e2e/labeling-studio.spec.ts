@@ -1,9 +1,9 @@
 import { expect, test as base, type CDPSession, type Page } from "@playwright/test";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -241,8 +241,9 @@ test("labels six images without losing the canvas or its active class, and retri
     const filenames = page.locator(".item-list .item-meta strong");
     await expect(filenames).toHaveCount(7);
     await expect.poll(() => filenames.evaluateAll((names) => names
-      .filter((name) => name.scrollWidth > name.clientWidth)
-      .map((name) => name.textContent))).toEqual([]);
+      .filter((name) => [name, ...name.querySelectorAll("[aria-hidden='true']")]
+        .some((part) => part.scrollWidth > part.clientWidth))
+      .map((name) => name.getAttribute("title")))).toEqual([]);
     const path = testInfo.outputPath(`studio-${width}.png`);
     await page.screenshot({ path, animations: "disabled" });
     await testInfo.attach(`Studio at ${width}px`, { path, contentType: "image/png" });
@@ -264,8 +265,126 @@ test("labels six images without losing the canvas or its active class, and retri
   expect(browserErrors).toEqual([]);
 });
 
-test("compares original and annotated thumbnails in desktop list layouts", async ({ page, studio }) => {
+test("switches object labels, skips completed images and classifies without leaving the canvas", async ({ page, studio }) => {
+  await writeFile(join(studio.source, "part-02.json"), JSON.stringify({
+    imagePath: "part-02.png", imageWidth: imageSize.width, imageHeight: imageSize.height, shapes: [
+      { label: "scratch", shape_type: "rectangle", points: boxPoints },
+    ],
+  }));
   await openStudio(page, studio.origin, studio.source);
+  const canvas = await paintedCanvas(page, "part-01.png");
+  const activeClass = page.getByLabel("目前類別");
+  const classification = page.getByLabel("分類結果");
+  await page.getByRole("tab", { name: "物件", exact: true }).focus();
+  await page.keyboard.press("2");
+  await expect(classification).toHaveValue("");
+  await expect(page.locator(".image-header")).toContainText("part-01.png");
+
+  await canvas.focus();
+  await page.keyboard.press("2");
+  await expect(activeClass).toHaveValue("dent");
+  await expect(classification).toHaveValue("");
+  await page.keyboard.press("/");
+  const classSearch = page.getByRole("combobox", { name: "搜尋框選類別" });
+  await expect(classSearch).toBeFocused();
+  await classSearch.fill("a");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(activeClass).toHaveValue("stain");
+  await expect(canvas).toBeFocused();
+  const [start, end] = await imageToScreen(page, boxPoints);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 4 });
+  await page.mouse.up();
+  await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("stain");
+
+  await page.keyboard.press("Shift+N");
+  await paintedCanvas(page, "part-03.png");
+  await expect(canvas).toBeFocused();
+  await expect(activeClass).toHaveValue("stain");
+  await expectSavedBox(join(studio.source, "part-01.json"), "part-01.png", "stain", 3);
+
+  await page.keyboard.press("Shift+Digit2");
+  await paintedCanvas(page, "part-04.png");
+  await expect(canvas).toBeFocused();
+  await expect(page.getByRole("button", { name: /part-03\.png/ })).toContainText("NG");
+  await page.keyboard.press("Shift+Digit1");
+  await paintedCanvas(page, "part-05.png");
+  await expect(canvas).toBeFocused();
+  await expect(page.getByRole("button", { name: /part-04\.png/ })).toContainText("OK");
+  await page.keyboard.press("P");
+  await paintedCanvas(page, "part-04.png");
+  await expect(classification).toHaveValue("OK");
+  await expect(canvas).toBeFocused();
+  await page.keyboard.press("N");
+  await paintedCanvas(page, "part-05.png");
+  await expect(canvas).toBeFocused();
+  const filenameSearch = page.getByRole("textbox", { name: "搜尋影像名稱或資料夾" });
+  await filenameSearch.focus();
+  await page.keyboard.press("Shift+Digit1");
+  await expect(classification).toHaveValue("");
+  await expect(page.locator(".image-header")).toContainText("part-05.png");
+});
+
+test("exports only approved images when completed annotations include rejected and pending images", async ({ page, studio }) => {
+  for (const image of ["part-01", "part-02"]) {
+    await writeFile(join(studio.source, `${image}.json`), JSON.stringify({
+      imagePath: `${image}.png`, imageWidth: imageSize.width, imageHeight: imageSize.height,
+      shapes: [{ label: "scratch", shape_type: "rectangle", points: boxPoints }],
+    }));
+  }
+  await openStudio(page, studio.origin, studio.source);
+  const navigation = page.getByRole("navigation", { name: "工作流程" });
+  const exportTab = navigation.getByRole("button", { name: "匯出", exact: true });
+  const reviewTab = navigation.getByRole("button", { name: "審核", exact: true });
+  const exportTarget = page.getByLabel("匯出對象");
+  const startExport = page.getByRole("button", { name: /檢查並開始匯出/ });
+
+  await exportTab.click();
+  await expect(exportTarget).toHaveValue("all");
+  await exportTarget.selectOption("approved");
+  await expect(page.getByText("目前沒有已核准的影像。完成審核後，請重新檢查。", { exact: true })).toBeVisible();
+  await expect(startExport).toBeDisabled();
+
+  await reviewTab.click();
+  for (const [filename, decision, feedback] of [
+    ["part-01.png", "核准標注", "已核准這張圖片"],
+    ["part-02.png", "退回修正", "已退回這張圖片"],
+  ]) {
+    await page.getByRole("button", { name: `詳細檢視 ${filename}`, exact: true }).click();
+    const detail = page.getByRole("dialog", { name: `詳細檢視 · ${filename}` });
+    if (decision === "退回修正") await detail.getByLabel("審核備註").fill("需重畫邊界");
+    await detail.getByRole("button", { name: decision, exact: true }).click();
+    await expect(detail.getByText(feedback, { exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+  }
+  await page.getByLabel("我已完成必要抽查與異常處理").check();
+
+  await exportTab.click();
+  await expect(exportTarget).toHaveValue("approved");
+  await expect(page.locator(".preflight-metric").filter({ hasText: "已核准影像" }).locator("strong")).toHaveText("1");
+  await expect(page.getByLabel("允許部分匯出")).toHaveCount(0);
+  const output = join(dirname(studio.source), "approved export");
+  await page.getByLabel("資料夾路徑").fill(output);
+  await startExport.click();
+  await expect(page.getByRole("heading", { name: "匯出完成" })).toBeVisible();
+  const coco = JSON.parse(await readFile(join(output, "coco_json", "all.json"), "utf8")) as {
+    images: Array<{ file_name: string }>;
+  };
+  expect(coco.images.map((image) => basename(image.file_name))).toEqual(["part-01.png"]);
+});
+
+test("compares original and annotated thumbnails in desktop list layouts", async ({ page, studio }) => {
+  const longName = "surface-check-000000485317.png";
+  await copyFile(join(studio.source, "part-06.png"), join(studio.source, longName));
+  await openStudio(page, studio.origin, studio.source);
+  await page.setViewportSize({ width: 1024, height: 900 });
+  const longFilename = page.getByRole("button", { name: new RegExp(longName.replace(".", "\\.")) });
+  const suffix = longFilename.locator(".queue-filename-suffix");
+  await expect(suffix).toHaveText("485317.png");
+  await expect.poll(() => suffix.evaluate((element) => element.clientWidth >= element.scrollWidth)).toBe(true);
+  await page.setViewportSize({ width: 1440, height: 900 });
   const selectImage = page.getByRole("button", { name: /part-07\.png/ });
   const row = page.locator(".item-entry").filter({ has: selectImage });
   await selectImage.scrollIntoViewIfNeeded();
@@ -285,8 +404,8 @@ test("compares original and annotated thumbnails in desktop list layouts", async
     await expect(preview.locator("svg")).toHaveAttribute("viewBox", "0 0 960 640");
     await expect(preview.locator("rect")).toHaveCount(3);
     await expect(row.getByTitle("原圖縮圖").locator("svg")).toHaveCount(0);
-    await expect.poll(() => row.getByText("part-07.png", { exact: true })
-      .evaluate((name) => name.scrollWidth <= name.clientWidth)).toBe(true);
+    await expect.poll(() => row.locator(".queue-filename > [aria-hidden='true']")
+      .evaluateAll((parts) => parts.every((part) => part.scrollWidth <= part.clientWidth))).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
   }
   await expect(row.getByRole("button", { name: "在 X-AnyLabeling 開啟" })).toBeVisible();

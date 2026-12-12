@@ -281,7 +281,14 @@ def make_handler(
                     if parts[3:] == ["exports", "preview"]:
                         formats = query.get("formats", ["coco_json"])[0].split(",")
                         policy = query.get("policy", ["qualified"])[0]
-                        self._json(200, service.export_preview(manifest_id, formats, policy))
+                        approval = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get(
+                            "approved_only", ["false"],
+                        )
+                        if approval not in (["false"], ["true"]):
+                            raise ServiceError(400, "請選擇有效的核准匯出範圍。")
+                        self._json(200, service.export_preview(
+                            manifest_id, formats, policy, approved_only=approval == ["true"],
+                        ))
                         return
                 self._json(404, {"error": "Not found"})
             except ServiceError as exc:

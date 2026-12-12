@@ -129,8 +129,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  exportPreview: (manifestId: string, formats: string[], policy: ExportPolicy) =>
-    request<ExportScope>(`/api/manifests/${encodeURIComponent(manifestId)}/exports/preview?${new URLSearchParams({ formats: formats.join(","), policy })}`),
+  exportPreview: (manifestId: string, formats: string[], policy: ExportPolicy, approvedOnly = false) =>
+    request<ExportScope>(`/api/manifests/${encodeURIComponent(manifestId)}/exports/preview?${new URLSearchParams({
+      formats: formats.join(","), policy, ...(approvedOnly ? { approved_only: "true" } : {}),
+    })}`),
   export: (manifestId: string, body: Record<string, unknown>) =>
     request<ExportResult>(`/api/manifests/${encodeURIComponent(manifestId)}/exports`, {
       method: "POST",

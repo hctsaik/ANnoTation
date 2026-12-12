@@ -119,3 +119,76 @@ def test_streamlit_export_keeps_unfinished_rows_and_uses_legacy_format_membershi
     assert {Path(image["file_name"]).stem for image in coco["images"]} == set(ids)
     assert len(coco["annotations"]) == 2
     assert {item.name for item in (destination / "imagefolder" / "all" / "normal").iterdir()} == {"unmarked.png"}
+
+
+@pytest.mark.parametrize("policy", ["qualified", "streamlit"])
+def test_approved_export_uses_one_cohort_for_all_formats_and_splits(dataset, tmp_path, policy):
+    service, manifest_id, ids, _ = dataset
+    for name in ("boxed", "unmarked", "rejected"):
+        service.save_annotation(manifest_id, ids[name], {"shapes": [BOX]})
+    for item_id in ids.values():
+        service.save_classification(manifest_id, item_id, "inspected")
+    service.review(manifest_id, ids["boxed"], "approved")
+    service.review(manifest_id, ids["negative"], "approved", negative=True)
+    service.review(manifest_id, ids["rejected"], "rejected")
+
+    formats = ["coco_json", "yolo_txt", "pascal_voc", "imagefolder", "csv"]
+    scope = service.export_preview(manifest_id, formats, policy, approved_only=True)
+    assert scope["approved_only"] is True
+    assert (scope["source_total_items"], scope["total_items"], scope["included_items"]) == (4, 2, 2)
+    assert (scope["annotated_items"], scope["negative_items"], scope["excluded_items"]) == (1, 1, 0)
+    assert scope.get("confirmation_items", 0) == 0
+
+    destination = tmp_path / "approved-release"
+    result = service.export(manifest_id, {
+        "export_dir": str(destination), "export_formats": formats, "scope_policy": policy,
+        "approved_only": True, "scope_revision": scope["revision"],
+        "enable_split": True, "split_train": 50, "split_val": 50, "split_test": 0,
+    })
+    assert (result["mode"], result["total_items"], result["split_counts"]) == (
+        "done", 2, {"train": 1, "val": 1, "test": 0},
+    )
+    expected = {"boxed", "negative"}
+    coco_images = set()
+    for path in (destination / "coco_json").glob("*.json"):
+        coco_images.update(Path(item["file_name"]).stem for item in json.loads(path.read_text())["images"])
+    assert coco_images == expected
+    assert {p.stem for p in (destination / "yolo_txt" / "images").rglob("*.png")} == expected
+    assert {p.stem for p in (destination / "yolo_txt" / "labels").rglob("*.txt")} == {"boxed"}
+    assert {p.stem for p in (destination / "pascal_voc" / "Annotations").glob("*.xml")} == expected
+    assert {p.stem for p in (destination / "imagefolder").rglob("*.png")} == expected
+    with (destination / "csv" / "annotations.csv").open(newline="", encoding="utf-8") as file:
+        by_name = {Path(row["file_path"]).stem: row for row in csv.DictReader(file)}
+    assert set(by_name) == expected
+    assert {row["split"] for row in by_name.values()} == {"train", "val"}
+
+
+def test_approved_export_preflight_refuses_empty_stale_and_unconfirmed_scopes(dataset, tmp_path):
+    service, manifest_id, ids, source = dataset
+    service.save_annotation(manifest_id, ids["boxed"], {"shapes": [BOX]})
+    formats = ["coco_json"]
+    destination = tmp_path / "must-not-write"
+    options = {"export_dir": str(destination), "export_formats": formats, "approved_only": True}
+
+    with pytest.raises(ServiceError, match="重新確認"):
+        service.export(manifest_id, options)
+    with pytest.raises(ServiceError, match="核准匯出範圍"):
+        service.export(manifest_id, {**options, "approved_only": "true"})
+    empty_scope = service.export_preview(manifest_id, formats, approved_only=True)
+    assert empty_scope["included_items"] == empty_scope["total_items"] == 0
+    assert service.export(manifest_id, {**options, "scope_revision": empty_scope["revision"]})["mode"] == "scope_blocked"
+
+    service.review(manifest_id, ids["boxed"], "approved")
+    service.review(manifest_id, ids["negative"], "approved", negative=True)
+    scope = service.export_preview(manifest_id, formats, approved_only=True)
+    assert scope["included_items"] == 2
+    assert service.export(manifest_id, {**options, "scope_revision": empty_scope["revision"]})["mode"] == "scope_changed"
+    service.review(manifest_id, ids["boxed"], "pending", clear_record=True)
+    stale = service.export(manifest_id, {**options, "scope_revision": scope["revision"]})
+    assert (stale["mode"], stale["scope"]["included_items"]) == ("scope_changed", 1)
+
+    negative_scope = service.export_preview(manifest_id, formats, approved_only=True)
+    (source / "negative.json").write_text('{"shapes":[]}', encoding="utf-8")
+    stale = service.export(manifest_id, {**options, "scope_revision": negative_scope["revision"]})
+    assert (stale["mode"], stale["scope"]["total_items"]) == ("scope_changed", 0)
+    assert not destination.exists()

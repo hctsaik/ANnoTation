@@ -168,15 +168,20 @@ and the optional model runtime remain unverified.
 Search the image list by filename or relative folder. Thumbnails load as their
 rows become visible, and the selected image keeps its relative path in the
 editor. **專注畫布** expands the editor. **Ctrl/⌘+K** restores the list and focuses
-search. On the canvas, **B** switches to box drawing, **V** switches to select,
-and **Ctrl/⌘+S** saves the current draft.
+search. **P / N** moves between images and **Shift+N** opens the next unannotated
+image in the filtered queue. Moving to another image saves the current draft.
+On the canvas, **B** switches to box drawing, **V** switches to select, and
+**1–9** sets the box label. Press **/** to search all box labels, use **↑ / ↓**
+to pick a result, and press **Enter** to apply it and return to the canvas.
+**Shift+1–9** classifies the entire image. **Ctrl/⌘+S** saves the current draft.
 
 In **審核**, select the count for pending, approved, or returned images to open
 that queue. Use **Shift+A** to approve and **Shift+R** to return an image. With
 **保存後自動開啟下一張** enabled, a successful decision moves to the next image.
 The all-status queue skips items with a saved decision. **回到上次審核** opens the
 last saved decision for correction. Unsubmitted notes survive navigation during
-the current session.
+the current session. In **匯出**, select **只匯出已核准影像** under **匯出對象**
+to use the approved images as the input for the selected formats and splits.
 
 ## X-AnyLabeling and other external tools
 

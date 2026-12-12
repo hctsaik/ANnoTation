@@ -285,7 +285,9 @@ def negative_sample_revision(file_path: str) -> str:
     return f"{image_stat.st_size}:{image_stat.st_mtime_ns}:{sidecar_digest}"
 
 
-def _read_export_review(file_path: str) -> dict:
+def _read_export_review(file_path: str | None) -> dict:
+    if not file_path:
+        return {}
     path = Path(file_path)
     try:
         review = json.loads(path.with_name(path.name + ".review.json").read_bytes())
@@ -316,7 +318,9 @@ def _exportable_shapes(raw: list[dict], parsed: list[dict], item: dict) -> bool:
     return True
 
 
-def plan_react_export(items: list[dict], classifications: dict[str, str], formats: list[str]) -> tuple[dict, dict]:
+def plan_react_export(
+    items: list[dict], classifications: dict[str, str], formats: list[str], *, reviews: dict[str, dict] | None = None,
+) -> tuple[dict, dict]:
     """Plan and snapshot the exact rows and annotation shapes used by each selected format."""
     includes_detection = any(fmt in {"coco_json", "yolo_txt", "pascal_voc"} for fmt in formats)
     requires_classification = "imagefolder" in formats
@@ -329,7 +333,7 @@ def plan_react_export(items: list[dict], classifications: dict[str, str], format
     for item in items:
         item_id = item["item_id"]
         file_path = item.get("file_path", "")
-        review = _read_export_review(file_path) if file_path else {}
+        review = reviews[item_id] if reviews is not None else _read_export_review(file_path)
         classification = str(classifications.get(item_id) or "").strip()
         annotation = _load_xany_annotation(file_path)
         raw = annotation.get("shapes", []) if isinstance(annotation, dict) else None
@@ -387,7 +391,9 @@ def plan_react_export(items: list[dict], classifications: dict[str, str], format
     }, shapes_map
 
 
-def plan_streamlit_export(items: list[dict], classifications: dict[str, str], formats: list[str]) -> tuple[dict, dict]:
+def plan_streamlit_export(
+    items: list[dict], classifications: dict[str, str], formats: list[str], *, reviews: dict[str, dict] | None = None,
+) -> tuple[dict, dict]:
     """Keep the legacy dataset membership and CSV rows, including empty annotations."""
     shapes_map = {}
     scope_hash = hashlib.sha256(json.dumps(["streamlit", formats]).encode("utf-8"))
@@ -407,7 +413,7 @@ def plan_streamlit_export(items: list[dict], classifications: dict[str, str], fo
             parse_error = True
         shapes_map[item_id] = shapes
         classification = classifications.get(item_id, "")
-        review = _read_export_review(path) if path else {}
+        review = reviews[item_id] if reviews is not None else _read_export_review(path)
         annotated += bool(raw)
         classified += bool(classification)
         negative += bool(review.get("status") == "approved" and review.get("negative_sample_revision") and
@@ -431,14 +437,46 @@ def plan_streamlit_export(items: list[dict], classifications: dict[str, str], fo
     }, shapes_map
 
 
+def _plan_react_export_scope(
+    items: list[dict], classifications: dict[str, str], formats: list[str], policy: str, approved_only: bool,
+) -> tuple[dict, dict]:
+    planner = plan_streamlit_export if policy == "streamlit" else plan_react_export
+    if not approved_only:
+        return planner(items, classifications, formats)
+
+    approved_items = []
+    reviews = {}
+    for item in items:
+        path = item.get("file_path")
+        if not path:
+            continue
+        review = _read_export_review(path)
+        if review.get("status") != "approved":
+            continue
+        negative_revision = review.get("negative_sample_revision")
+        if negative_revision and negative_revision != negative_sample_revision(path):
+            continue
+        approved_items.append(item)
+        reviews[item["item_id"]] = review
+
+    scope, shapes = planner(approved_items, classifications, formats, reviews=reviews)
+    if policy == "streamlit":
+        scope["confirmation_items"] -= scope["negative_items"]
+    revision = hashlib.sha256(json.dumps([
+        "approved_only", scope["revision"],
+        [(item_id, review.get("negative_sample_revision")) for item_id, review in reviews.items()],
+    ]).encode("utf-8")).hexdigest()
+    return {**scope, "approved_only": True, "source_total_items": len(items), "revision": revision}, shapes
+
+
 def preview_react_export(
-    manifest_id: str, formats: list[str], *, classifications: dict[str, str] | None = None, policy: str = "qualified",
+    manifest_id: str, formats: list[str], *, classifications: dict[str, str] | None = None,
+    policy: str = "qualified", approved_only: bool = False,
 ) -> dict:
     items = [_export_image_item(item) for item in _mdb.get_manifest_items(_cfg.get_manifest_db_path(), manifest_id)]
-    planner = plan_streamlit_export if policy == "streamlit" else plan_react_export
     if classifications is None:
         classifications = _cfg.load_classifications(manifest_id)
-    return planner(items, classifications, formats)[0]
+    return _plan_react_export_scope(items, classifications, formats, policy, approved_only)[0]
 
 
 # ─── Split 邏輯 ────────────────────────────────────────────────────────────────
@@ -971,8 +1009,10 @@ def execute_logic(params: dict, *, classification_lookup: dict[str, str] | None 
     scoped_shapes: dict[str, list[dict]] | None = None
     legacy_policy = react_scope is not None and react_scope.get("policy") == "streamlit"
     if react_scope is not None:
-        planner = plan_streamlit_export if legacy_policy else plan_react_export
-        plan, scoped_shapes = planner(items, classifications, export_formats)
+        plan, scoped_shapes = _plan_react_export_scope(
+            items, classifications, export_formats, react_scope.get("policy", "qualified"),
+            react_scope.get("approved_only") is True,
+        )
         _base["scope"] = plan
         if react_scope.get("revision") and react_scope["revision"] != plan["revision"]:
             return {**_base, "mode": "scope_changed",
