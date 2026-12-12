@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -95,20 +96,46 @@ class _LabelMeAdapter:
     def launch_file(self, file_path: str, options: dict) -> str | None:
         exe = self.get_executable(options.get("executable_override"))
         exe_path = Path(exe)
-        args = [file_path, "--output", str(Path(file_path).with_suffix(".json")), "--nodata", "--autosave"]
-        if classes_path := options.get("classes_path"):
-            args.extend(["--labels", classes_path])
         # Use python -m labelme if python.exe exists alongside the exe
         if exe_path.suffix.lower() not in {"", ".py"}:
             py = exe_path.parent / "python.exe"
             cmd = [str(py), "-m", "labelme"] if py.exists() else [exe]
         else:
             cmd = [exe]
+
+        major_version = self._major_version(cmd)
+        image = Path(file_path)
+        # LabelMe 6 expects a directory and enables autosave without embedded image data by default.
+        if major_version is not None and major_version >= 6:
+            args = [file_path, "--output", str(image.parent)]
+        else:
+            args = [file_path, "--output", str(image.with_suffix(".json")), "--nodata", "--autosave"]
+        if classes_path := options.get("classes_path"):
+            args.extend(["--labels", classes_path])
+
         try:
-            subprocess.Popen(cmd + args, close_fds=True)
+            process = subprocess.Popen(cmd + args, close_fds=True)
+            status = process.wait(timeout=0.75)
+        except subprocess.TimeoutExpired:
+            # The native window is still running and the user can annotate in it.
             return None
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             return str(exc)
+        return f"LabelMe exited during startup with status {status}." if status else None
+
+    @staticmethod
+    def _major_version(cmd: list[str]) -> int | None:
+        try:
+            result = subprocess.run(
+                cmd + ["--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                encoding="utf-8", errors="replace", timeout=4, check=False, close_fds=True,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode:
+            return None
+        version = re.search(r"(?im)^[ \t]*(?:labelme[ \t]+)?v?([0-9]{1,3})\.[0-9]+", result.stdout)
+        return int(version.group(1)) if version else None
 
 
 # ── ISAT adapter ─────────────────────────────────────────────────────────────

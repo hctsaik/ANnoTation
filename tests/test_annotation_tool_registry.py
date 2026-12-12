@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import subprocess
+from unittest.mock import Mock
+
 import pytest
 
 from domain.tools.contracts import RuntimeStatus, ToolDescriptor
@@ -104,23 +107,56 @@ def test_list_labeling_tools_via_service(tmp_path) -> None:
     assert any(t["id"] == "isat" for t in tools)
 
 
-def test_labelme_file_launch_targets_image_and_adjacent_sidecar(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("reported_version", "uses_folder"), [
+    ("Labelme 5.11.4\n", False),
+    ("Labelme 6.0.0\n", True),
+    ("Warning: optional model unavailable\nLabelme 7.11.1\n", True),
+    ("custom launcher\n", False),
+    (None, False),
+])
+def test_labelme_file_launch_targets_image_and_adjacent_sidecar(tmp_path, monkeypatch, reported_version, uses_folder):
     from domain.tools import builtins
 
     image = tmp_path / "panel 01.png"
     image.write_bytes(b"fixture")
     executable = tmp_path / "labelme.exe"
     executable.write_bytes(b"fixture executable")
-    launched = []
-    monkeypatch.setattr(builtins.subprocess, "Popen", lambda command, **kwargs: launched.append((command, kwargs)))
+    classes = tmp_path / "classes List.txt"
+    classes.write_text("scratch\n", encoding="utf-8")
+    version_command = [str(executable), "--version"]
+    probe = Mock(return_value=subprocess.CompletedProcess(version_command, 0, stdout=reported_version))
+    if reported_version is None:
+        probe.side_effect = subprocess.TimeoutExpired(version_command, 4)
+    launch = Mock()
+    launch.return_value.wait.side_effect = subprocess.TimeoutExpired(str(executable), 0.75)
+    monkeypatch.setattr(builtins.subprocess, "run", probe)
+    monkeypatch.setattr(builtins.subprocess, "Popen", launch)
     reset_tool_registry()
     _descriptor, adapter = get_tool_registry().get("labelme")
 
-    assert adapter.launch_file(str(image), {"executable_override": str(executable)}) is None
+    assert adapter.launch_file(str(image), {"executable_override": str(executable), "classes_path": str(classes)}) is None
 
-    assert len(launched) == 1
-    command, options = launched[0]
-    assert command == [
-        str(executable), str(image), "--output", str(image.with_suffix(".json")), "--nodata", "--autosave",
-    ]
-    assert options["close_fds"] is True
+    assert probe.call_args.args == (version_command,)
+    assert 0 < probe.call_args.kwargs["timeout"] <= 4
+    expected_output = [str(image.parent)] if uses_folder else [str(image.with_suffix(".json")), "--nodata", "--autosave"]
+    launch.assert_called_once_with(
+        [str(executable), str(image), "--output", *expected_output, "--labels", str(classes)], close_fds=True,
+    )
+    launch.return_value.wait.assert_called_once()
+
+
+@pytest.mark.parametrize(("status", "expected"), [(0, None), (2, "LabelMe exited during startup with status 2.")])
+def test_labelme_file_launch_reports_nonzero_early_exit(tmp_path, monkeypatch, status, expected):
+    from domain.tools import builtins
+
+    executable = tmp_path / "labelme"
+    executable.touch()
+    probe = Mock(return_value=subprocess.CompletedProcess([str(executable), "--version"], 0, stdout="Labelme 7.11.1"))
+    launch = Mock()
+    launch.return_value.wait.return_value = status
+    monkeypatch.setattr(builtins.subprocess, "run", probe)
+    monkeypatch.setattr(builtins.subprocess, "Popen", launch)
+    reset_tool_registry()
+    _descriptor, adapter = get_tool_registry().get("labelme")
+
+    assert adapter.launch_file(str(tmp_path / "panel.png"), {"executable_override": str(executable)}) == expected
