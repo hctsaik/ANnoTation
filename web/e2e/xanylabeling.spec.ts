@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { createHash } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -43,8 +44,7 @@ async function configureTool(page: Page, service: ChildProcess, source: string, 
   const nav = page.getByRole("navigation", { name: "工作流程" });
   await nav.getByRole("button", { name: "資料集", exact: true }).click();
   await page.getByLabel("資料夾路徑").fill(source);
-  await page.getByLabel("資料集名稱").fill("X-AnyLabeling Local");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await nav.getByRole("button", { name: "資料集", exact: true }).click();
   await page.getByRole("button", { name: "標籤管理", exact: true }).click();
@@ -117,7 +117,8 @@ if folder:
 
   try {
     await configureTool(page, service, source, launcher);
-    await page.getByRole("button", { name: /外部工具/ }).click();
+    await page.getByRole("button", { name: "工具", exact: true }).click();
+    await page.getByRole("menuitem", { name: /外部工具.*X-AnyLabeling/ }).click();
     await expect(page.getByText(/已要求本機標注工具/)).toBeVisible();
     await expect.poll(async () => readFile(sidecar, "utf-8").catch(() => "")).toContain("scratch");
     await page.getByRole("tab", { name: "物件", exact: true }).click();
@@ -263,6 +264,16 @@ image.save(sys.argv[1])`, image]);
     expect(JSON.parse(await readFile(secondSidecar, "utf-8"))).toMatchObject({ imagePath: "second.png", imageData: null, shapes: [singleShape] });
     expect(await readFile(image)).toEqual(imageBytes);
     expect(await readFile(secondImage)).toEqual(imageBytes);
+    const second = JSON.parse(await readFile(secondSidecar,"utf8"));
+    expect(second.shapes[0].points).toEqual(jump.annotation.shapes[0].points);
+    const evidence = {
+      version, platform: single.platform, input_sha256: createHash("sha256").update(imageBytes).digest("hex"),
+      first: saved.shapes.map(({label,points}:{label:string;points:number[][]})=>({label,points})),
+      second: second.shapes.map(({label,points}:{label:string;points:number[][]})=>({label,points})),
+    };
+    const coordinates = testInfo.outputPath("coordinates.json");
+    await writeFile(coordinates,JSON.stringify(evidence));
+    await testInfo.attach("X-AnyLabeling coordinates",{path:coordinates,contentType:"application/json"});
     await page.getByRole("tab", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "同步並結束", exact: true }).click();
     await expect(page.getByRole("button", { name: "以 X-AnyLabeling 開啟整個資料集" })).toBeVisible();

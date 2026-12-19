@@ -46,7 +46,7 @@
 
 .canvas-panel .canvas-class-results button:is(:hover, :focus-visible, [aria-selected="true"]) {
   background: var(--studio-accent-light);
-  color: var(--studio-accent);
+  color: var(--studio-accent-strong);
 }
 
 .canvas-panel .canvas-class-results button:focus-visible {
@@ -69,9 +69,32 @@
 
 .canvas-panel .canvas-overlay-controls .quiet-button[aria-pressed="true"] {
   background: var(--studio-accent-light);
-  color: var(--studio-accent);
+  color: var(--studio-accent-strong);
 }
 
 .analysis-preview .canvas-panel .canvas-overlay-controls {
   display: none;
+}
+
+.annotation-studio .mask-controls > div {
+  width: min(268px, 78vw);
+  padding: 10px;
+  gap: 8px;
+}
+.mask-controls label {
+  display: grid;
+  grid-template-columns: 3.5em minmax(60px, 1fr) 4em;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.mask-controls input[type="range"] { width: 100%; min-width: 0; margin: 0; padding: 0; }
+.mask-tools { display: flex; gap: 4px; }
+.annotation-studio .mask-tools button.quiet-button {
+  width: auto;
+  flex: 1 0 auto;
+  justify-content: center;
+  white-space: nowrap;
 }

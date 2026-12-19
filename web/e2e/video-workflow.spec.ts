@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -36,6 +36,26 @@ for index in range(9):
 writer.release()
 `;
 
+async function openAssetQueue(page: Page) {
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
+  await page.getByRole("button", { name: "統一標注佇列" }).click();
+  return page.getByRole("region", { name: "資產佇列" });
+}
+
+async function openVideoFromFolder(page: Page, input: string) {
+  const queue = await openAssetQueue(page);
+  await queue.getByLabel("資料夾路徑").fill(dirname(input));
+  await queue.getByRole("button", { name: "掃描資料夾" }).click();
+  await queue.getByRole("button", { name: `開啟 ${basename(input)}`, exact: true }).click();
+}
+
+async function annotationHeaders(page: Page, origin: string) {
+  const response = await page.request.get(`${origin}/api/session`);
+  await expect(response).toBeOK();
+  const { token } = await response.json();
+  return { "X-Annotation-Token": token };
+}
+
 test("tracks and repairs a local video, exports portable files, and fits a narrow screen", async ({ page }) => {
   test.setTimeout(60_000);
   page.setDefaultTimeout(12_000);
@@ -59,11 +79,8 @@ test("tracks and repairs a local video, exports portable files, and fits a narro
     const [line] = await once(lines, "line");
     const { port } = JSON.parse(line);
     await page.goto(`http://127.0.0.1:${port}`);
-    await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
-    await page.getByRole("button", { name: "影片追蹤", exact: true }).click();
+    await openVideoFromFolder(page, input);
     const panel = page.getByRole("region", { name: "影片追蹤" });
-    await panel.getByLabel("本機影片路徑").fill(input);
-    await panel.getByRole("button", { name: "開啟影片" }).click();
     await expect(panel.getByRole("heading", { name: "sample mover.avi" })).toBeVisible();
     await panel.getByRole("button", { name: "正向播放" }).click();
     await expect(panel.getByLabel("影格編號")).toHaveValue("9");
@@ -89,7 +106,9 @@ test("tracks and repairs a local video, exports portable files, and fits a narro
     await expect(panel.getByLabel("第 1 個框選類別")).toHaveValue("物件");
     await panel.getByLabel("向前格數").fill("2");
     await panel.getByLabel("向後格數").fill("2");
-    await expect(panel.getByLabel("追蹤完成後以 X-AnyLabeling 開啟整段")).not.toBeChecked();
+    const autoOpenClip = panel.getByLabel("追蹤完成後以 X-AnyLabeling 開啟整段");
+    await expect(autoOpenClip).toBeChecked();
+    await autoOpenClip.uncheck();
     await panel.getByRole("button", { name: "開始追蹤" }).click();
     await expect(panel.getByText(/追蹤完成 · 已處理 4 格/)).toBeVisible();
     await expect(panel.getByRole("heading", { name: "已標注影格 · 5 格" })).toBeVisible();
@@ -169,9 +188,6 @@ test("tracks and repairs a local video, exports portable files, and fits a narro
     await page.getByRole("button", { name: /保存標注/ }).click();
     await expect(page.getByText("已同步", { exact: true })).toBeVisible();
     await nav.getByRole("button", { name: "資料集", exact: true }).click();
-    await queue.getByLabel("資料夾路徑").fill(root);
-    await queue.getByRole("button", { name: "掃描資料夾" }).click();
-    await expect(queue.getByText("已掃描資料夾，新增 1 筆資產。")).toBeVisible();
     await queue.getByLabel("資產類型").selectOption("image");
     const imageRow = queue.getByRole("row").filter({ hasText: "still images" });
     await expect(queue.getByRole("row").filter({ hasText: "sample mover.avi" })).toHaveCount(0);
@@ -242,11 +258,7 @@ server.main()
       } } });
     });
     await page.goto(`http://127.0.0.1:${port}`);
-    const showVideo = async () => {
-      await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
-      await page.getByRole("button", { name: "影片追蹤", exact: true }).click();
-    };
-    await showVideo();
+    await openVideoFromFolder(page, input);
     const panel = page.getByRole("region", { name: "影片追蹤" });
     const choose = panel.getByRole("button", { name: "選擇影片…" });
     const picked = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/pick-video" && response.ok());
@@ -267,7 +279,8 @@ server.main()
       await route.fulfill({ response, json: { ...data, capabilities: { ...data.capabilities, pick_video: false } } });
     });
     await page.reload();
-    await showVideo();
+    const queue = await openAssetQueue(page);
+    await queue.getByRole("button", { name: `開啟 ${basename(input)}`, exact: true }).click();
     await expect(panel.getByRole("heading", { name: "chosen inspection.avi" })).toBeVisible();
     await expect(choose).toHaveCount(0);
     await path.fill(input);
@@ -312,24 +325,24 @@ test("imports a standalone Streamlit 008 workspace and opens its saved baseline 
     const lines = createInterface({ input: service.stdout! });
     const [line] = await once(lines, "line");
     const { port } = JSON.parse(line);
-    await page.route("**/api/session", async (route) => {
-      const response = await route.fetch();
-      const data = await response.json();
-      await route.fulfill({ response, json: { ...data, capabilities: { ...data.capabilities, pick_directory: true } } });
+    const origin = `http://127.0.0.1:${port}`;
+    const headers = await annotationHeaders(page, origin);
+    const data = { workspace_path: workspace, source_root: root };
+    const preview = await page.request.post(`${origin}/api/legacy/videos/preview`, { headers, data });
+    await expect(preview).toBeOK();
+    const { revision, sessions: [session] } = await preview.json();
+    expect(session).toMatchObject({ frame_count: 2, anchor_frame: 4 });
+    const applied = await page.request.post(`${origin}/api/legacy/videos/import`, {
+      headers, data: { ...data, revision, session_ids: [session.session_id] },
     });
-    await page.route("**/api/pick-directory", (route) => route.fulfill({ json: { path: workspace } }));
-    await page.goto(`http://127.0.0.1:${port}`);
-    await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
-    await page.getByRole("button", { name: "匯入舊版紀錄" }).click();
-    await page.getByLabel("紀錄類型").selectOption("videos");
-    await page.getByRole("button", { name: "選擇舊版影片工作區…" }).click();
-    await expect(page.getByLabel("舊版影片工作區")).toHaveValue(workspace);
-    await page.getByLabel("核准的媒體根資料夾").fill(root);
-    await page.getByRole("button", { name: "檢查舊版資料" }).click();
-    await expect(page.getByText(/2 筆標注 · 基準第 5 格/)).toBeVisible();
-    await page.getByRole("button", { name: "匯入已選紀錄" }).click();
-    await page.getByRole("button", { name: "開啟已匯入影片" }).click();
+    await expect(applied).toBeOK();
+    const { imported: [imported] } = await applied.json();
+    await page.goto(origin);
+    await openVideoFromFolder(page, input);
     const panel = page.getByRole("region", { name: "影片追蹤" });
+    const sessions = panel.getByLabel("影片工作區");
+    await expect(sessions).not.toHaveValue(imported.video_id);
+    await sessions.selectOption(imported.video_id);
     await expect(panel.getByRole("heading", { name: "legacy inspection.avi" })).toBeVisible();
     await expect(panel.getByRole("button", { name: "第 5 格 人工" })).toBeVisible();
     await expect(panel.getByLabel("第 1 個框選類別")).toHaveValue("dent");
@@ -378,14 +391,15 @@ test("uses the installed X-AnyLabeling to annotate a baseline frame and track it
     const [line] = await once(lines, "line");
     const { port } = JSON.parse(line);
     lines.close();
-    await page.goto(`http://127.0.0.1:${port}`);
-    await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
-    await page.getByRole("button", { name: "影片追蹤", exact: true }).click();
+    const origin = `http://127.0.0.1:${port}`;
+    const headers = await annotationHeaders(page, origin);
+    const setup = await page.request.post(`${origin}/api/videos`, {
+      headers, data: { video_path: input, labels: ["scratch", "dent"] },
+    });
+    await expect(setup).toBeOK();
+    await page.goto(origin);
+    await openVideoFromFolder(page, input);
     const panel = page.getByRole("region", { name: "影片追蹤" });
-    await panel.getByLabel("本機影片路徑").fill(input);
-    await panel.getByText("設定標籤").click();
-    await panel.getByLabel("影片框選標籤").fill("scratch\ndent");
-    await panel.getByRole("button", { name: "開啟影片" }).click();
     await panel.getByLabel("影格編號").fill("5");
     await panel.getByRole("button", { name: "前往" }).click();
     await panel.getByRole("button", { name: "X-AnyLabeling 標注", exact: true }).click();
@@ -431,6 +445,7 @@ test("uses the installed X-AnyLabeling to annotate a baseline frame and track it
     await mkdir(starterDir);
     await writeFile(starterInput, original);
     await panel.getByLabel("本機影片路徑").fill(starterInput);
+    await panel.getByText("設定標籤").click();
     await panel.getByLabel("影片框選標籤").fill("scratch\ndent");
     await panel.getByRole("button", { name: "開啟影片" }).click();
     await expect(panel.getByRole("heading", { name: "unlabeled.avi" })).toBeVisible();

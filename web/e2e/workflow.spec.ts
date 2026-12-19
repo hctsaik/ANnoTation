@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { createHash } from "node:crypto";
 
 const initialManifest = { manifest_id: "demo", name: "Inspection set", source_type: "folder", created_at: "2026-01-01", item_count: 2 };
 const items = [
@@ -24,6 +25,8 @@ async function stubApi(page: Page) {
     "img-a": { version: "2.4.0", flags: {}, shapes: [] },
     "img-b": { version: "2.4.0", flags: {}, shapes: [] },
   };
+  const imageRevision = (id: string) => createHash("sha256").update(id).digest("hex");
+  const revision = (id: string) => createHash("sha256").update(id).update(JSON.stringify(annotations[id])).digest("hex");
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -40,12 +43,17 @@ async function stubApi(page: Page) {
     }
     if (path === "/api/workspace" && method === "POST") return route.fulfill({ json: { ...workspace, manifest_id: "new-set", manifest_name: "New set" } });
     if (path.endsWith("/exports") && method === "GET") return route.fulfill({ json: { exports: [] } });
-    if (path.endsWith("/items/img-a") && method === "GET") return route.fulfill({ json: { item: items[0], annotation: annotations["img-a"] } });
-    if (path.endsWith("/items/img-b") && method === "GET") return route.fulfill({ json: { item: items[1], annotation: annotations["img-b"] } });
+    const item = items.find((entry) => path.endsWith(`/items/${entry.item_id}`));
+    if (item && method === "GET") return route.fulfill({ json: {
+      item, annotation: annotations[item.item_id], image_revision: imageRevision(item.item_id), revision: revision(item.item_id),
+    } });
     if (path.endsWith("/annotation") && method === "PUT") {
       const itemId = path.includes("img-a") ? "img-a" : "img-b";
+      if (request.headers()["if-match"] !== `"${revision(itemId)}"`) {
+        return route.fulfill({ status: 409, json: { error: "標注版本不符" } });
+      }
       annotations[itemId] = request.postDataJSON();
-      return route.fulfill({ json: { saved: true, shape_count: annotations[itemId].shapes.length } });
+      return route.fulfill({ json: { saved: true, shape_count: annotations[itemId].shapes.length, revision: revision(itemId) } });
     }
     if (path.endsWith("/image")) return route.fulfill({ status: 200, contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="#eee"/></svg>' });
     if (path.endsWith("/review") && method === "PUT") return route.fulfill({ json: { status: "approved" } });
@@ -62,6 +70,7 @@ test.beforeEach(async ({ page }) => {
 test("restores the selected dataset and supports reversible pending filters", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await expect(page.getByRole("button", { name: /panel-a\.png/ })).toBeVisible();
+  await page.getByRole("button", { name: "篩選與排序" }).click();
   await page.getByRole("combobox", { name: "影像篩選" }).selectOption("pending");
   await expect(page.getByRole("button", { name: /panel-a\.png/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /panel-b\.png/ })).toBeVisible();
@@ -99,7 +108,6 @@ test("draws, saves, and reopens a rectangle annotation", async ({ page }) => {
 test("creates a local folder dataset and opens the workbench", async ({ page }) => {
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: /資料集/ }).click();
   await page.getByLabel("資料夾路徑").fill("C:\\data\\inspection");
-  await page.getByLabel("資料集名稱").fill("New set");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
 });

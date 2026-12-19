@@ -1,0 +1,210 @@
+{
+  "source": {
+    "imagePath": "part-01.png",
+    "imageWidth": 320,
+    "imageHeight": 240,
+    "imageData": null,
+    "shapes": [
+      {
+        "label": "scratch",
+        "shape_type": "rectangle",
+        "points": [
+          [
+            20,
+            40
+          ],
+          [
+            120.25,
+            109.5
+          ]
+        ],
+        "description": "edge",
+        "group_id": 7,
+        "id": "prediction-0",
+        "score": 0.46,
+        "confidence": 0.46,
+        "source": "detector",
+        "review_status": "approved",
+        "attributes": {
+          "side": "left",
+          "model": "fixture",
+          "verified": true
+        }
+      },
+      {
+        "label": "dent",
+        "shape_type": "polygon",
+        "points": [
+          [
+            160,
+            20
+          ],
+          [
+            250.5,
+            44.25
+          ],
+          [
+            180,
+            110
+          ]
+        ],
+        "difficult": true,
+        "group_id": 7,
+        "id": "prediction-1",
+        "score": 0.46,
+        "confidence": 0.46,
+        "source": "detector",
+        "review_status": "approved",
+        "attributes": {
+          "side": "left",
+          "model": "fixture",
+          "verified": true
+        }
+      }
+    ]
+  },
+  "before": {
+    "imagePath": "part-02.png",
+    "imageWidth": 320,
+    "imageHeight": 240,
+    "imageData": null,
+    "flags": {
+      "inspected": false
+    },
+    "shapes": [
+      {
+        "label": "stain",
+        "shape_type": "rectangle",
+        "points": [
+          [
+            10,
+            190
+          ],
+          [
+            40,
+            220
+          ]
+        ],
+        "group_id": 1,
+        "score": 0.88,
+        "vendor": {
+          "original": true
+        }
+      },
+      {
+        "label": "stain",
+        "shape_type": "rectangle",
+        "points": [
+          [
+            70,
+            190
+          ],
+          [
+            100,
+            220
+          ]
+        ],
+        "group_id": 7,
+        "score": 0.88,
+        "vendor": {
+          "original": true
+        }
+      }
+    ]
+  },
+  "after": {
+    "imagePath": "part-02.png",
+    "imageWidth": 320,
+    "imageHeight": 240,
+    "imageData": null,
+    "flags": {
+      "inspected": false
+    },
+    "shapes": [
+      {
+        "label": "stain",
+        "shape_type": "rectangle",
+        "points": [
+          [
+            10,
+            190
+          ],
+          [
+            40,
+            220
+          ]
+        ],
+        "group_id": 1,
+        "score": 0.88,
+        "vendor": {
+          "original": true
+        }
+      },
+      {
+        "label": "stain",
+        "shape_type": "rectangle",
+        "points": [
+          [
+            70,
+            190
+          ],
+          [
+            100,
+            220
+          ]
+        ],
+        "group_id": 7,
+        "score": 0.88,
+        "vendor": {
+          "original": true
+        }
+      },
+      {
+        "label": "scratch",
+        "shape_type": "rectangle",
+        "points": [
+          [
+            20,
+            40
+          ],
+          [
+            120.25,
+            109.5
+          ]
+        ],
+        "description": "edge",
+        "group_id": 2,
+        "attributes": {
+          "side": "left"
+        }
+      },
+      {
+        "label": "dent",
+        "shape_type": "polygon",
+        "points": [
+          [
+            160,
+            20
+          ],
+          [
+            250.5,
+            44.25
+          ],
+          [
+            180,
+            110
+          ]
+        ],
+        "difficult": true,
+        "group_id": 2,
+        "attributes": {
+          "side": "left"
+        }
+      }
+    ],
+    "version": "2.4.0"
+  },
+  "writes": [
+    "annotation"
+  ]
+}

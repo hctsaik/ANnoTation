@@ -55,6 +55,15 @@ export type LinkedIwiscTask = {
   new_classification?: string | null;
 };
 
+/** Oriented image pixels. The right and bottom edges are exclusive. */
+export type MaskPatch = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  png_base64: string;
+};
+
 export type Shape = {
   label: string;
   shape_type: string;
@@ -78,7 +87,27 @@ export type Annotation = {
   [key: string]: unknown;
 };
 
+export const WORK_STATES = {
+  unlabeled: "未標註", labeled: "已標註", negative: "已確認正常",
+  needs_review: "待確認", verified: "已驗證", excluded: "排除",
+} as const;
+export type WorkState = keyof typeof WORK_STATES;
+export type WorkAction = "confirm_negative" | "flag" | "verify" | "exclude" | "reset";
+export type WorkDecision = {
+  item_id: string;
+  work_state: WorkState;
+  work_revision: string;
+  work_reason: string;
+  status: "pending" | "approved" | "rejected";
+  comment: string;
+  review_negative: boolean;
+  reviewer: string;
+  timestamp: string;
+};
+
 export type Item = {
+  work_state?: WorkState;
+  work_reason?: string;
   item_id: string;
   name: string;
   relative_folder?: string;
@@ -158,7 +187,8 @@ export type ExportScope = {
   classified_items: number;
   excluded_items: number;
   excluded_by_reason: Record<string, number>;
-  excluded_examples: Array<{ name: string; reason: string }>;
+  mask_conflicts?: Array<{ item_id: string; name: string; formats: string[] }>;
+  excluded_examples: Array<{ name: string; reason: string; work_reason?: string }>;
   confirmation_items?: number;
   revision: string;
 };

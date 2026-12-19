@@ -47,7 +47,7 @@ describe("dataset analysis view", () => {
     await user.click(screen.getByRole("button", { name: "物件數" }));
     expect(screen.getByRole("button", { name: "all 3 個物件" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /0–<50% 1 張影像/ }));
-    expect(screen.getByRole("status")).toHaveTextContent("1 張影像");
+    expect(within(screen.getByRole("region", { name: "影像樣本" })).getByRole("status")).toHaveTextContent("1 張影像");
     expect(screen.queryByRole("button", { name: "預覽影像 high.png" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "預覽影像 all/mixed.png" }));
     const preview = screen.getByRole("dialog", { name: "影像預覽" });
@@ -67,6 +67,48 @@ describe("dataset analysis view", () => {
     await user.selectOptions(screen.getByRole("combobox", { name: "標籤" }), "value:all");
     expect(screen.getByRole("button", { name: "預覽影像 high.png" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "預覽影像 negative.png" })).not.toBeInTheDocument();
+  });
+
+  it("ranks and searches 80 labels without changing the pinned cohort until an exact label is selected", async () => {
+    const user = userEvent.setup();
+    const onFiltersChange = vi.fn();
+    const labels = ["toaster", "toaster oven", ...Array.from({ length: 78 }, (_, index) => `class-${index + 1}`)];
+    const manyItems: Item[] = labels.flatMap((label, index) => {
+      const imageCount = index === 0 ? 1 : index === 79 ? 3 : 2;
+      return Array.from({ length: imageCount }, (_, copy) => ({
+        item_id: `image-${index}-${copy}`, name: `sample-${index}-${copy}.png`, image_url: "/image.png",
+        shapes: [{ ...score(0.7), label }],
+      }));
+    });
+    const pinnedIds = new Set(["image-79-0"]);
+
+    function Fixture() {
+      const [filters, setFilters] = useState(EMPTY_ANALYSIS_FILTERS);
+      const [pinned, setPinned] = useState(true);
+      return <DatasetAnalysis manifestId="large" filters={filters} result={analyzeDataset(manyItems, filters, pinned ? pinnedIds : undefined)}
+        onFiltersChange={(next) => { onFiltersChange(next); setFilters(next); setPinned(false); }}
+        selectedId="image-79-0" onSelectPreview={() => {}} onInspect={() => {}} onReview={() => {}} onExport={() => {}}
+        onReleaseSlice={() => setPinned(false)} pinned={pinned} />;
+    }
+
+    render(<Fixture />);
+    const chart = within(screen.getByRole("region", { name: "標籤分布" }));
+    const bars = within(chart.getByRole("group", { name: "可篩選的標籤長條圖" }));
+    expect(chart.getByRole("status")).toHaveTextContent("80 個有樣本標籤");
+    expect(bars.getAllByRole("button")[0]).toHaveAccessibleName("class-78 3 張影像");
+    await user.selectOptions(chart.getByRole("combobox", { name: "標籤數量排序" }), "least");
+    expect(bars.getAllByRole("button")[0]).toHaveAccessibleName("toaster 1 張影像");
+    await user.type(chart.getByRole("searchbox", { name: "搜尋標籤分布" }), "TOASTER");
+    expect(chart.getByRole("status")).toHaveTextContent("符合 2 / 80 個有樣本標籤");
+    expect(bars.getAllByRole("button")).toHaveLength(2);
+    expect(onFiltersChange).not.toHaveBeenCalled();
+
+    const samples = within(screen.getByRole("table", { name: "影像樣本" }));
+    expect(samples.getByRole("button", { name: "預覽影像 sample-79-0.png" })).toBeInTheDocument();
+    await user.click(bars.getByRole("button", { name: "toaster 1 張影像" }));
+    expect(onFiltersChange).toHaveBeenCalledWith({ ...EMPTY_ANALYSIS_FILTERS, label: "toaster" });
+    expect(samples.getByRole("button", { name: "預覽影像 sample-0-0.png" })).toBeInTheDocument();
+    expect(samples.getAllByRole("row")).toHaveLength(2);
   });
 
   it("shows the current item in the sorted table and keeps unscored items below measured confidence", async () => {
@@ -98,10 +140,11 @@ describe("dataset analysis view", () => {
     }
 
     render(<Fixture />);
+    const sampleStatus = within(screen.getByRole("region", { name: "影像樣本" })).getByRole("status");
     await user.keyboard("/");
     expect(screen.getByRole("searchbox", { name: "搜尋影像" })).toHaveFocus();
     await user.keyboard("ALL/");
-    expect(screen.getByRole("status")).toHaveTextContent("1 張影像");
+    expect(sampleStatus).toHaveTextContent("1 張影像");
     expect(screen.getByRole("button", { name: "已退回 0 張影像" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "待審低信心 1 張影像" }));
     const triage = screen.getByRole("button", { name: "待審低信心 1 張影像", pressed: true });
@@ -109,11 +152,11 @@ describe("dataset analysis view", () => {
     await user.keyboard("{Control>}k{/Control}");
     expect(screen.getByRole("searchbox", { name: "搜尋影像" })).toHaveFocus();
     await user.keyboard("HIGH");
-    expect(screen.getByRole("status")).toHaveTextContent("0 張影像");
+    expect(sampleStatus).toHaveTextContent("0 張影像");
     expect(screen.getByRole("button", { name: "待審低信心 0 張影像", pressed: true })).toBeEnabled();
     await user.keyboard("{Escape}");
     expect(screen.getByRole("searchbox", { name: "搜尋影像" })).toHaveValue("");
-    expect(screen.getByRole("status")).toHaveTextContent("1 張影像");
+    expect(sampleStatus).toHaveTextContent("1 張影像");
     expect(screen.getByRole("button", { name: "預覽影像 all/mixed.png" })).toBeInTheDocument();
     await user.click(screen.getByRole("textbox", { name: "切片名稱" }));
     await user.keyboard("{Control>}k{/Control}/");

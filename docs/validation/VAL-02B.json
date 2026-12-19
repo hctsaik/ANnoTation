@@ -1,0 +1,25 @@
+{
+  "hashes": [
+    "bf2db5b68c71a53b4e99bfc8303e18cc855f40578a828c00b2ca9dd4baaa290b",
+    "5e5faabf1ae2aca41ea6b330a3421bfbf9b0d4df7e273ed123c81bf15399f133",
+    "c27ddd86c69259d763698d6cd3007e92013adcfbf7047bff7dd6a972ec8cd44d",
+    "3bb2d3a83d2ea4194b968d6c34a7cdbcecad5075ac21a4c8878aad8872af43b8",
+    "b22b464be2e5286e8cb343aa22c9701522742fb66c8953c7811e4f19ac1bb6e8",
+    "41fc05019914ae527e58ea29db7a4821375efe2f8509d52b0bd4f18520d74c73",
+    "d43f84f5c90d655647957a8c605df62947000d3d2d4c05e199e70ed3038ee1a8"
+  ],
+  "input": "6c4c0d701ab6bec76127fd5b0ebb87f2803b1b7937af0cf074ae1432893f5128",
+  "externalDigest": "4f72b97797777c0bb6f9c7782f5a7f6c8f8bb6705187855e021c3f5586e64c6e",
+  "negative": "d27dde83efd3f5b8f487e4972692d9355b7d61a4e5e180dc89f5d695a73bd185",
+  "damaged": "9c906c819248baa3a5cfdfeb00fa014f2005f9a6eb56f88677f8ca28861777a3",
+  "changed": [
+    "shapes[0].label",
+    "external custom.inspected"
+  ],
+  "unchanged": [
+    "shapes[1] including all mask bytes",
+    "shapes[2]",
+    "instance order",
+    "all images"
+  ]
+}

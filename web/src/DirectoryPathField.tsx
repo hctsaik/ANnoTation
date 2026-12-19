@@ -53,11 +53,13 @@ type DirectoryPathFieldProps = {
   onChange: (value: string) => void;
   placeholder: string;
   required?: boolean;
+  readOnly?: boolean;
   picker?: { label: string; onClick: () => void; disabled: boolean; pending: boolean };
 };
 
-export function DirectoryPathField({ value, onChange, placeholder, required, picker }: DirectoryPathFieldProps) {
+export function DirectoryPathField({ value, onChange, placeholder, required, readOnly, picker }: DirectoryPathFieldProps) {
   const id = useId();
+  const locked = readOnly || typeof value !== "string";
   return <div className="directory-path-field">
     <div className="directory-path-heading">
       <label htmlFor={id}>資料夾路徑</label>
@@ -66,7 +68,7 @@ export function DirectoryPathField({ value, onChange, placeholder, required, pic
         {picker.pending ? "等待選擇資料夾…" : picker.label}
       </button>}
     </div>
-    <input id={id} value={directoryName(value)} onChange={(event) => onChange(event.target.value)} readOnly={typeof value !== "string"}
-      placeholder={picker ? "選擇資料夾後自動填入，也可輸入路徑" : placeholder} required={required} />
+    <input id={id} value={directoryName(value)} onChange={locked ? undefined : (event) => onChange(event.target.value)} readOnly={locked}
+      placeholder={picker && !locked ? "選擇資料夾後自動填入，也可輸入路徑" : placeholder} required={required && !locked} />
   </div>;
 }

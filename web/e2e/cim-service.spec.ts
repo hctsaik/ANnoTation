@@ -142,34 +142,23 @@ with ZipFile(argv[1], "w") as archive:
       await expect(await request.put(`${sourceItemUrl}/classification`, { headers, data: { label: "NG" } })).toBeOK();
       const decoyId = await makeDataset(decoy, "Unselected CIM dataset");
 
-      await page.goto(origin);
-      await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集", exact: true }).click();
-      await page.getByRole("button", { name: "CIM Service", exact: true }).click();
-      const panel = page.getByRole("region", { name: "CIM Service" });
-      const datasets = page.getByRole("combobox", { name: "目前資料集" });
-      await datasets.selectOption(decoyId);
-      await expect(panel.getByText("目前資料集 · Unselected CIM dataset", { exact: true })).toBeVisible();
-      await datasets.selectOption(targetId);
-      await expect(panel.getByText("目前資料集 · Selected CIM dataset", { exact: true })).toBeVisible();
-      await panel.getByRole("textbox", { name: "Service URL" }).fill(remoteUrl);
-      await panel.getByRole("textbox", { name: "NT Account" }).fill(ACCOUNT);
-      await panel.getByLabel("系統名稱").selectOption("SMM");
-      await panel.getByLabel("資料類型").selectOption("Issue");
-      await panel.getByLabel("訓練格式").selectOption("coco_json");
-      await panel.getByRole("textbox", { name: "遠端資料集 ID" }).fill(DESTINATION);
-      const submit = panel.getByRole("button", { name: "送出標注至 Service", exact: true });
-      const history = panel.getByRole("region", { name: "本機同步紀錄" });
-      await expect(history).toContainText("本資料集尚無同步紀錄");
-      await expect(submit).toBeDisabled();
-      await panel.getByRole("button", { name: "預覽並驗證送出範圍" }).click();
-      await expect(panel.getByRole("status")).toContainText("1 / 1 張影像符合送出範圍");
-      await expect(submit).toBeEnabled();
+      const syncUrl = `${origin}/api/manifests/${targetId}/cim-sync`;
+      const syncOptions = {
+        service_url: remoteUrl, dataset_id: DESTINATION, nt_account: ACCOUNT,
+        system_name: "SMM", data_type: "Issue", scope: "full", export_format: "coco_json",
+      };
+      const previewResponse = await request.post(`${syncUrl}/preview`, { headers, data: syncOptions });
+      await expect(previewResponse).toBeOK();
+      const preview = await previewResponse.json();
+      expect(preview).toMatchObject({ can_submit: true, preview_id: expect.any(String), scope_count: 1, total_count: 1 });
       expect(fixtureCalls).toEqual([]);
-      await expect(history).toContainText("本資料集尚無同步紀錄");
+      const beforeSubmit = await request.get(syncUrl, { headers });
+      await expect(beforeSubmit).toBeOK();
+      expect(await beforeSubmit.json()).toEqual({ attempts: [] });
 
-      await submit.click();
-      await expect(panel.getByRole("status")).toContainText("1 張成功 · 0 張失敗");
-      await expect(panel.getByRole("status")).toContainText("訓練格式包已上傳");
+      const submitted = await request.post(syncUrl, { headers, data: { ...syncOptions, preview_id: preview.preview_id } });
+      await expect(submitted).toBeOK();
+      expect(await submitted.json()).toMatchObject({ ok_count: 1, failed_count: 0, export_upload_status: "ok" });
       expect(sent).toMatchObject({
         submit_id: expect.any(String), metadata: { nt_account: ACCOUNT, system_name: "SMM", data_type: "Issue" },
         items: [{ file_name: IMAGE, classification: "NG", shapes: [
@@ -191,29 +180,35 @@ with ZipFile(argv[1]) as archive:
       expect(JSON.parse(stdout)).toMatchObject({
         images: [{ file_name: IMAGE }], categories: [{ name: "scratch" }], annotations: [{ bbox: [2, 3, 7, 5] }],
       });
-      await expect(history.getByRole("listitem")).toHaveCount(1);
-      await expect(history.getByRole("listitem")).toContainText(DESTINATION);
-      await expect(history.getByRole("listitem")).toContainText("1 張成功 · 0 張失敗");
-      await expect(history.getByRole("listitem")).toContainText("SMM / Issue");
-      await expect(history.getByRole("listitem")).toContainText(ACCOUNT);
-      await expect(history.getByRole("listitem")).toContainText("全部影像");
-      await expect(history.getByRole("listitem")).toContainText("1 / 1");
-      await expect(history.getByRole("listitem")).toContainText("COCO JSON");
+      const history = await request.get(syncUrl, { headers });
+      await expect(history).toBeOK();
+      expect(await history.json()).toMatchObject({ attempts: [{
+        dataset_id: DESTINATION, nt_account: ACCOUNT, system_name: "SMM", data_type: "Issue", scope: "full",
+        scope_count: 1, ok_count: 1, failed_count: 0, formats: ["coco_json"],
+      }] });
+      const decoyHistory = await request.get(`${origin}/api/manifests/${decoyId}/cim-sync`, { headers });
+      await expect(decoyHistory).toBeOK();
+      expect(await decoyHistory.json()).toEqual({ attempts: [] });
 
-      await panel.getByRole("button", { name: "上傳批次紀錄" }).click();
-      await panel.getByRole("button", { name: "查詢上傳批次" }).click();
-      const uploads = panel.getByRole("region", { name: "上傳批次 · 1 筆" });
-      await expect(uploads).toContainText(DESTINATION);
+      const archiveOptions = { service_url: remoteUrl, nt_account: ACCOUNT };
+      const uploads = await request.post(`${origin}/api/cim/submissions/query`, {
+        headers, data: { ...archiveOptions, page: 1 },
+      });
+      await expect(uploads).toBeOK();
+      expect(await uploads.json()).toMatchObject({ total: 1, items: [{ submit_id: submitId, dataset_id: DESTINATION }] });
       expect(queryParams?.get("nt_account")).toBe(ACCOUNT);
-      const downloadComplete = page.waitForResponse((response) => response.url() === `${origin}/api/cim/submissions/download`);
-      await uploads.getByRole("button", { name: `重新下載 ${submitId}` }).click();
-      const downloaded = await downloadComplete;
-      expect(downloaded.ok()).toBe(true);
+      const downloaded = await request.post(`${origin}/api/cim/submissions/download`, {
+        headers, data: { ...archiveOptions, submit_id: submitId },
+      });
+      await expect(downloaded).toBeOK();
       const receipt = await downloaded.json();
-      await expect(panel.getByRole("status")).toContainText("已匯入 1 張影像");
+      expect(receipt.manifest.item_count).toBe(1);
       expect(receipt.manifest.manifest_id).not.toBe(targetId);
       expect(await readFile(receipt.zip_path)).toEqual(archive);
-      await panel.getByRole("button", { name: "開啟下載的資料集" }).click();
+
+      await page.goto(origin);
+      const datasets = page.getByRole("combobox", { name: "目前資料集" });
+      await datasets.selectOption(receipt.manifest.manifest_id);
       await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
       await expect(datasets).toHaveValue(receipt.manifest.manifest_id);
       await expect(page.getByRole("button", { name: /inspection\.png/ })).toBeVisible();

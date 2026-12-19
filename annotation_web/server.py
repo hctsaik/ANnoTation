@@ -5,6 +5,7 @@ import os
 import hmac
 import json
 import mimetypes
+import re
 import secrets
 import sys
 import threading
@@ -15,8 +16,11 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import cim_service_workflow, folder_picker, legacy_manifest_import, legacy_video_import, nativeapp_folders
+from .extensions import ExtensionError
 from .asset_queue import AssetQueue
-from .service import AnnotationService, MAX_LOCAL_MODEL_BYTES, MAX_LOCAL_SCRIPT_BYTES, ServiceError
+from .inline_sam import InlineSam
+from .segmentation_handoff import SegmentationHandoffs
+from .service import AnnotationService, EnhancementPreviews, ExtensionPreviews, MAX_LOCAL_MODEL_BYTES, MAX_LOCAL_SCRIPT_BYTES, ServiceError
 
 
 _MAX_BODY = 10 * 1024 * 1024
@@ -65,8 +69,14 @@ def make_handler(
     token: str,
     static_dir: Path,
     allowed_origins: set[str],
+    *, inline_sam: InlineSam | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     asset_queue = AssetQueue(service)
+    segmentation_handoffs = SegmentationHandoffs(service)
+    sam = inline_sam or InlineSam(service)
+    prediction_session = extension_session = object()
+    previews = EnhancementPreviews(service, extension_session)
+    trials = ExtensionPreviews(service,extension_session)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ANnoTationWeb/1.0"
@@ -97,11 +107,17 @@ def make_handler(
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
 
-        def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8") -> None:
+        def _send(
+            self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8",
+            *, image_revision: str | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if image_revision is not None:
+                self.send_header("X-Image-Revision", image_revision)
+                self.send_header("Access-Control-Expose-Headers", "X-Image-Revision")
             self._cors_headers()
             self.end_headers()
             self.wfile.write(body)
@@ -123,6 +139,15 @@ def make_handler(
             if not isinstance(value, dict):
                 raise ServiceError(400, "Request body must be a JSON object")
             return value
+
+        def _annotation_if_match(self) -> str | None:
+            values = self.headers.get_all("If-Match")
+            if values is None:
+                return None  # Legacy clients do not send a precondition.
+            match = re.fullmatch(r'"([0-9a-f]{64})"', values[0].strip(" \t"))
+            if len(values) != 1 or not match:
+                raise ServiceError(400, "If-Match 必須是單一以雙引號包住的標注版本。")
+            return match.group(1)
 
         def _require_managed_folder(self, body: dict[str, Any], grant_field: str) -> None:
             if service.folder_grant_resolver is not None and grant_field not in body:
@@ -176,7 +201,7 @@ def make_handler(
             self.send_response(204)
             self._cors_headers()
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Annotation-Token")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Annotation-Token, If-Match")
             self.send_header("Access-Control-Max-Age", "600")
             self.end_headers()
 
@@ -191,6 +216,7 @@ def make_handler(
                     return
                 self._json(200, {"token": token, "capabilities": {
                     "pick_directory": folder_picker.available(), "pick_video": folder_picker.video_available(),
+                    "requires_folder_grant": service.folder_grant_resolver is not None,
                 }})
                 return
             if not parts or parts[0] != "api":
@@ -202,6 +228,9 @@ def make_handler(
             if not self._authorize():
                 return
             try:
+                if parts == ["api","extensions"]:
+                    self._json(200,{"extensions": service.extensions.entries()})
+                    return
                 if parts == ["api", "cim", "settings"]:
                     self._json(200, cim_service_workflow.connection_settings(service))
                     return
@@ -245,6 +274,18 @@ def make_handler(
                         return
                 if len(parts) >= 4 and parts[1] == "manifests":
                     manifest_id = parts[2]
+                    if parts[3:] == ["prediction-runs"]:
+                        self._json(200, service.prediction_summary(manifest_id))
+                        return
+                    if len(parts) == 7 and parts[3] == "prediction-runs" and parts[5] == "items":
+                        self._json(200, service.prediction_detail(manifest_id, parts[4], parts[6]))
+                        return
+                    if parts[3:] == ["enhancements"]:
+                        self._json(200, service.enhancements(manifest_id))
+                        return
+                    if parts[3:] == ["confidence-preferences"]:
+                        self._json(200, service.confidence_preferences(manifest_id))
+                        return
                     if parts[3:] == ["external-tool-session"]:
                         self._json(200, service.external_tool_session(manifest_id))
                         return
@@ -259,12 +300,28 @@ def make_handler(
                         filters = {key: values[0] for key, values in query.items()}
                         self._json(200, {"items": service.items(manifest_id, view, filters)})
                         return
+                    if len(parts)==7 and parts[3]=="items" and parts[5]=="heatmaps":
+                        self._send(200,service.prediction_heatmap(manifest_id,parts[4],parts[6],prediction_session),"image/png")
+                        return
+                    if len(parts)==7 and parts[3]=="items" and parts[5]=="extensions":
+                        self._send(200,trials.read(manifest_id,parts[4],parts[6]),"image/png")
+                        return
+                    if len(parts) == 7 and parts[3] == "items" and parts[5] == "enhancements":
+                        self._send(200, previews.read(manifest_id, parts[4], parts[6]), "image/png")
+                        return
+                    if len(parts) == 7 and parts[3] == "items" and parts[5:] == ["sam", "capabilities"]:
+                        self._json(200, sam.capabilities(manifest_id, parts[4]))
+                        return
                     if parts[3] == "items" and len(parts) == 5:
                         self._json(200, service.item_detail(manifest_id, parts[4]))
                         return
-                    if parts[3] == "items" and len(parts) == 6 and parts[5] == "image":
-                        image, content_type = service.image(manifest_id, parts[4])
+                    if len(parts) == 8 and parts[3] == "items" and parts[5] == "segmentation-handoff" and parts[7] == "image":
+                        image, content_type = segmentation_handoffs.image(manifest_id, parts[4], parts[6])
                         self._send(200, image, content_type)
+                        return
+                    if parts[3] == "items" and len(parts) == 6 and parts[5] == "image":
+                        image, content_type, revision = service.image_with_revision(manifest_id, parts[4])
+                        self._send(200, image, content_type, image_revision=revision)
                         return
                     if parts[3] == "items" and len(parts) == 6 and parts[5] == "thumbnail":
                         self._send(200, service.thumbnail(manifest_id, parts[4]), "image/jpeg")
@@ -291,6 +348,8 @@ def make_handler(
                         ))
                         return
                 self._json(404, {"error": "Not found"})
+            except ExtensionError as exc:
+                self._json(exc.status, {"error": str(exc)})
             except ServiceError as exc:
                 self._json(exc.status, {"error": exc.message})
             except Exception:
@@ -323,6 +382,28 @@ def make_handler(
                     self._json(201, store(query.get("filename", [""])[0], self.rfile.read, content_length))
                     return
                 body = self._read_json()
+                if len(parts)>=7 and parts[:2]==["api","manifests"] and parts[3]=="items" and parts[5]=="extensions":
+                    if parts[6:]==["preview"]:
+                        self._json(200,trials.create(parts[2],parts[4],body))
+                        return
+                    if len(parts)==8 and parts[7]=="close":
+                        self._json(200,trials.close(parts[2],parts[4],parts[6]))
+                        return
+                if parts == ["api","extensions","discover"]:
+                    self._json(200,service.discover_extensions(body,session=extension_session))
+                    return
+                if parts == ["api","extensions","register"]:
+                    self._json(200,service.register_extension(body,session=extension_session))
+                    return
+                if parts == ["api","extensions","authorize"]:
+                    self._json(200,service.extensions.authorize(body,extension_session))
+                    return
+                if parts == ["api","extensions","revoke"]:
+                    self._json(200,service.extensions.revoke(body,extension_session))
+                    return
+                if parts == ["api","extensions","remove"]:
+                    self._json(200,service.extensions.remove(body))
+                    return
                 if parts == ["api", "pick-directory"]:
                     self._json(200, {"path": folder_picker.pick_directory(body.get("purpose", "dataset"), body.get("default_path"))})
                     return
@@ -408,6 +489,16 @@ def make_handler(
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "external-tool-session":
                     self._json(200, service.external_tool_session(parts[2], str(body.get("action") or ""), body.get("enhanced") is True))
                     return
+                if (len(parts) == 6 and parts[:2] == ["api","manifests"]
+                        and parts[3] == "prediction-runs" and parts[5] == "remove"):
+                    self._json(200, service.remove_prediction_run(parts[2],parts[4],body))
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "enhancements":
+                    self._json(200, service.save_enhancement(parts[2], body))
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "confidence-preferences":
+                    self._json(200, service.save_confidence_preferences(parts[2], body))
+                    return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "cim-sync":
                     self._json(200, cim_service_workflow.sync_submit(service, parts[2], body))
                     return
@@ -434,20 +525,46 @@ def make_handler(
                 if len(parts) == 4 and parts[1] == "manifests" and parts[3] == "prelabel":
                     self._json(200, service.run_yolo(parts[2], body))
                     return
+                if len(parts)==5 and parts[:2]==["api","manifests"] and parts[3:]==["sample-queues","query"]:
+                    self._json(200,service.sample_queue(parts[2],body))
+                    return
+                if len(parts)==5 and parts[1]=="manifests" and parts[3:]==["quality","check"]:
+                    self._json(200,service.quality_check(parts[2],body,session=extension_session))
+                    return
                 if len(parts) == 5 and parts[:2] == ["api", "manifests"] and parts[3] == "prelabel":
                     if parts[4] == "demo":
                         self._json(200, service.demo_model_preview(parts[2], str(body.get("item_id") or "")))
                         return
+                    if parts[4] == "context":
+                        self._json(200,service.prefetch_context(parts[2],body,prediction_session))
+                        return
                     if parts[4] == "preview":
-                        self._json(200, service.preview_model(parts[2], body))
+                        self._json(200, service.preview_model(parts[2], body, session=prediction_session))
                         return
                     if parts[4] == "apply":
-                        self._json(200, service.apply_model(parts[2], body))
+                        self._json(200, service.apply_model(parts[2], body, session=prediction_session))
                         return
                 if len(parts) == 5 and parts[1] == "manifests" and parts[3:] == ["iwisc", "complete"]:
                     self._json(200, service.complete_iwisc_task(
                         parts[2], str(body.get("annotated_by") or ""), body.get("new_classification"),
                     ))
+                    return
+                if (len(parts) == 7 and parts[:2] == ["api", "manifests"] and parts[3] == "items"
+                        and parts[5:] == ["enhancements", "preview"]):
+                    self._json(200, previews.create(parts[2], parts[4], body))
+                    return
+                if len(parts) == 7 and parts[:2] == ["api", "manifests"] and parts[3] == "items" and parts[5] == "sam":
+                    if parts[6] in ("proposals", "cancel"):
+                        method = sam.cancel if parts[6] == "cancel" else sam.propose
+                        self._json(200, method(parts[2], parts[4], body))
+                        return
+                if len(parts) in (6, 7) and parts[:2] == ["api", "manifests"] and parts[3] == "items" and parts[5] == "segmentation-handoff":
+                    if len(parts) == 6:
+                        self._json(201, segmentation_handoffs.start(
+                            parts[2], parts[4], body.get("selected_shape_index"), expected_revision=self._annotation_if_match(),
+                        ))
+                    else:
+                        self._json(200, segmentation_handoffs.apply(parts[2], parts[4], parts[6], body))
                     return
                 if len(parts) == 6 and parts[1] == "manifests" and parts[3] == "items" and parts[5] == "launch":
                     self._json(
@@ -461,6 +578,8 @@ def make_handler(
                     )
                     return
                 self._json(404, {"error": "Not found"})
+            except ExtensionError as exc:
+                self._json(exc.status, {"error": str(exc)})
             except ServiceError as exc:
                 self._json(exc.status, {"error": exc.message})
             except Exception:
@@ -472,6 +591,13 @@ def make_handler(
             parts, _query = self._segments()
             try:
                 body = self._read_json()
+                if len(parts)==5 and parts[:2]==["api","manifests"] and parts[3:]==["quality","disposition"]:
+                    self._json(200,service.quality_disposition(parts[2],body,session=extension_session))
+                    return
+                if (len(parts) == 6 and parts[:2] == ["api","manifests"]
+                        and parts[3] == "prediction-runs" and parts[5] == "label-map"):
+                    self._json(200, service.map_prediction_labels(parts[2],parts[4],body))
+                    return
                 if parts == ["api", "external-tools"]:
                     self._json(200, service.external_tool_paths(str(body.get("tool") or ""), str(body.get("executable") or "")))
                     return
@@ -483,12 +609,24 @@ def make_handler(
                 if len(parts) == 6 and parts[1] == "manifests" and parts[3] == "items":
                     manifest_id, item_id, action = parts[2], parts[4], parts[5]
                     if action == "annotation":
-                        self._json(200, service.save_annotation(manifest_id, item_id, body))
+                        self._json(200, service.save_annotation(
+                            manifest_id, item_id, body, expected_revision=self._annotation_if_match(),
+                        ))
                         return
                     if action == "classification":
                         self._json(200, service.save_classification(manifest_id, item_id, str(body.get("label") or "")))
                         return
                     if action == "review":
+                        if "action" in body or "expected_work_revision" in body:
+                            if (set(body) - {"action", "expected_work_revision", "comment"}
+                                    or not isinstance(body.get("action"), str)
+                                    or not isinstance(body.get("expected_work_revision"), str)):
+                                raise ServiceError(400, "請分開使用工作狀態與舊版審核欄位。")
+                            self._json(200, service.review(
+                                manifest_id, item_id, action=body["action"],
+                                expected_work_revision=body["expected_work_revision"], comment=body.get("comment", ""),
+                            ))
+                            return
                         self._json(
                             200,
                             service.review(
@@ -502,6 +640,8 @@ def make_handler(
                         )
                         return
                 self._json(404, {"error": "Not found"})
+            except ExtensionError as exc:
+                self._json(exc.status, {"error": str(exc)})
             except ServiceError as exc:
                 self._json(exc.status, {"error": exc.message})
             except Exception:
@@ -517,6 +657,8 @@ def make_handler(
                     self._send(204, b"")
                     return
                 self._json(404, {"error": "Not found"})
+            except ExtensionError as exc:
+                self._json(exc.status, {"error": str(exc)})
             except ServiceError as exc:
                 self._json(exc.status, {"error": exc.message})
             except Exception:
@@ -541,7 +683,8 @@ def main() -> None:
     token = args.token or secrets.token_urlsafe(32)
     origins = _DEFAULT_DEV_ORIGINS | set(args.allowed_origin)
     static_dir = args.web_dir.expanduser().resolve()
-    handler = make_handler(service, token, static_dir, origins)
+    sam = InlineSam(service)
+    handler = make_handler(service, token, static_dir, origins, inline_sam=sam)
     server = ThreadingHTTPServer((args.host, args.port), handler)
     server.daemon_threads = True
     if args.parent_pid > 0:
@@ -558,6 +701,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        sam.release()
         server.server_close()
 
 

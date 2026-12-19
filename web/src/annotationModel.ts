@@ -1,5 +1,5 @@
 import { minimumAnnotationConfidence } from "./datasetAnalysisModel";
-import type { Annotation, Shape } from "./types";
+import type { Annotation, Shape, WorkState } from "./types";
 
 export type Box = { x: number; y: number; width: number; height: number; label: string; score?: number | null; source?: Shape };
 
@@ -46,7 +46,9 @@ export function replaceRectangles(annotation: Annotation, boxes: Box[]): Annotat
   const shapes: Shape[] = [];
   let inserted = false;
   for (const shape of annotation.shapes) {
-    if (shape.shape_type === "rectangle") {
+    // Only replace rectangles the editor actually loaded. Imported malformed
+    // or unsupported rectangles are not editable and must not be discarded.
+    if (rectangleToBox(shape)) {
       if (!inserted) {
         shapes.push(...boxes.map(boxToRectangle));
         inserted = true;
@@ -59,7 +61,7 @@ export function replaceRectangles(annotation: Annotation, boxes: Box[]): Annotat
   return { ...annotation, shapes };
 }
 
-export function filterItems<T extends { name: string; relative_folder?: string; has_annotation?: boolean; has_classification?: boolean; review_status?: string; classification?: string; labels?: string[]; shapes?: Shape[]; max_conf?: number; shape_count?: number; has_bbox?: boolean }>(
+export function filterItems<T extends { name: string; work_state?: WorkState; relative_folder?: string; has_annotation?: boolean; has_classification?: boolean; review_status?: string; classification?: string; labels?: string[]; shapes?: Shape[]; max_conf?: number; shape_count?: number; has_bbox?: boolean }>(
   items: T[],
   query: string,
   status: string,
@@ -73,7 +75,7 @@ export function filterItems<T extends { name: string; relative_folder?: string; 
     const path = item.relative_folder ? `${item.relative_folder}/${item.name}` : item.name;
     const matchesQuery = !normalized || path.replaceAll("\\", "/").toLocaleLowerCase().includes(normalized);
     const matchesStatus =
-      status === "all" ||
+      status === "all" || status === item.work_state ||
       (status === "annotated" && Boolean(item.has_annotation)) ||
       (status === "pending" && !item.has_annotation) ||
       (status === "classified" && Boolean(item.has_classification)) ||

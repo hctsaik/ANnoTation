@@ -2,6 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./e2e",
+  globalSetup: "./e2e/full-workflow-setup.ts",
   timeout: 30_000,
   expect: { timeout: 5_000 },
   fullyParallel: false,
@@ -15,7 +16,7 @@ export default defineConfig({
     launchOptions: { executablePath: process.env.ANNOTATION_E2E_CHROME || undefined },
   },
   webServer: {
-    command: "npm run dev -- --host 127.0.0.1",
+    command: "npm run dev -- --mode full-workflow --host 127.0.0.1",
     url: "http://127.0.0.1:5173",
     reuseExistingServer: true,
     timeout: 30_000,

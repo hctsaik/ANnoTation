@@ -1,0 +1,56 @@
+[
+  {
+    "stage": "fit",
+    "bitmap": [
+      320,
+      240
+    ],
+    "displayedWidth": 640,
+    "maxError": 0,
+    "fonts": [
+      "11px",
+      "11px",
+      "11px"
+    ],
+    "rightInside": true,
+    "readable": true,
+    "vector": "non-scaling-stroke",
+    "pointer": true
+  },
+  {
+    "stage": "zoom",
+    "bitmap": [
+      320,
+      240
+    ],
+    "displayedWidth": 1371.890625,
+    "maxError": 0.01416015625,
+    "fonts": [
+      "11px",
+      "11px",
+      "11px"
+    ],
+    "rightInside": true,
+    "readable": true,
+    "vector": "non-scaling-stroke",
+    "pointer": true
+  },
+  {
+    "stage": "pan",
+    "bitmap": [
+      320,
+      240
+    ],
+    "displayedWidth": 1371.890625,
+    "maxError": 0.01416015625,
+    "fonts": [
+      "11px",
+      "11px",
+      "11px"
+    ],
+    "rightInside": true,
+    "readable": true,
+    "vector": "non-scaling-stroke",
+    "pointer": true
+  }
+]

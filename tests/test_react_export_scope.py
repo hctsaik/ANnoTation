@@ -192,3 +192,123 @@ def test_approved_export_preflight_refuses_empty_stale_and_unconfirmed_scopes(da
     stale = service.export(manifest_id, {**options, "scope_revision": negative_scope["revision"]})
     assert (stale["mode"], stale["scope"]["total_items"]) == ("scope_changed", 0)
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("policy", ["qualified", "streamlit"])
+@pytest.mark.parametrize("approved_only", [False, True])
+def test_msk_pure_and_mixed_masks_never_export_as_boxes_or_negatives(dataset, tmp_path, policy, approved_only):
+    service, manifest, ids, folder = dataset
+    mask = {"shape_type": "mask", "label": "defect", "points": [[7, 6], [11, 9]],
+            "mask": "iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAAAAABjWKqcAAAAGklEQVR4nGNkZGD4z8DE8J+BgYGJgZEBChgBJGoCB2w3nsIAAAAASUVORK5CYII="}
+    for name, shapes in [("unmarked", [mask]), ("rejected", [BOX, mask]), ("boxed", [BOX])]:
+        (folder / f"{name}.json").write_text(json.dumps({"shapes": shapes}))
+        service.review(manifest, ids[name], "approved")
+    service.review(manifest, ids["negative"], "approved", negative=True)
+    for item in ids.values():
+        service.save_classification(manifest, item, "normal")
+    formats = ["coco_json", "yolo_txt", "pascal_voc", "csv", "imagefolder"]
+    scope = service.export_preview(manifest, formats, policy, approved_only=approved_only)
+    assert scope["excluded_by_reason"] == {"unsupported_mask": 2}
+    assert (scope["included_items"], scope["annotated_items"], scope["negative_items"]) == (2, 1, 1)
+    assert {issue["name"] for issue in scope["mask_conflicts"]} == {"unmarked.png", "rejected.png"}
+    for issue in scope["mask_conflicts"]:
+        assert issue["formats"] == formats[:-1]
+        assert issue["item_id"] == ids[Path(issue["name"]).stem]
+    assert str(folder) not in json.dumps(scope) and mask["mask"] not in json.dumps(scope)
+    destination = tmp_path / policy
+    params = {"export_formats": formats, "export_dir": str(destination), "scope_revision": scope["revision"],
+              "scope_policy": policy, "approved_only": approved_only}
+    assert service.export(manifest, params)["mode"] == "scope_blocked"
+    assert not destination.exists()
+    result = service.export(manifest, {**params, "allow_partial": True})
+    assert result["scope"] == scope
+    if policy == "streamlit":
+        assert result["mode"] == "scope_blocked" and "遮罩" in result["error"]
+        assert not destination.exists()
+    else:
+        assert result["mode"] == "done"
+        coco = json.loads((destination / "coco_json" / "all.json").read_text())
+        assert {i["file_name"] for i in coco["images"]} == {"boxed.png", "negative.png"}
+        assert len(coco["annotations"]) == 1
+        assert {p.name for p in (destination / "yolo_txt" / "images" / "all").iterdir()} == {"boxed.png", "negative.png"}
+        assert {p.stem for p in (destination / "pascal_voc" / "Annotations").iterdir()} == {"boxed", "negative"}
+        assert {p.stem for p in (destination / "imagefolder" / "all" / "normal").iterdir()} == {"boxed", "negative"}
+        with (destination / "csv" / "annotations.csv").open(encoding="utf-8") as file:
+            assert {Path(row["file_path"]).stem for row in csv.DictReader(file)} == {"boxed", "negative"}
+    classification = service.export_preview(manifest, ["imagefolder"], policy, approved_only=approved_only)
+    assert classification["included_items"] == 4 and not classification.get("mask_conflicts")
+
+
+@pytest.mark.parametrize("policy", ["qualified", "streamlit"])
+@pytest.mark.parametrize("approved", [False, True])
+def test_rev_04a_six_decisions_control_all_writers_and_scope(tmp_path, monkeypatch, policy, approved):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "state"))
+    folder = tmp_path / "six"
+    folder.mkdir()
+    for name in ("unlabeled", "labeled", "negative", "verified", "needs_review", "excluded"):
+        Image.new("RGB", (20, 20), "white").save(folder / f"{name}.png")
+    service = AnnotationService()
+    manifest = service.create_dataset({"folder_path": str(folder)})["manifest_id"]
+    ids = {Path(it["name"]).stem: it["item_id"] for it in service.workspace(manifest)["items"]}
+
+    def decide(name, action, reason=""):
+        revision = service.item_detail(manifest, ids[name])["work_revision"]
+        service.review(manifest, ids[name], action=action, expected_work_revision=revision, comment=reason)
+
+    for name in ("labeled", "needs_review", "excluded"):
+        service.save_annotation(manifest, ids[name], {"shapes": [BOX]})
+    for name in ("negative", "verified"):
+        decide(name, "confirm_negative")
+    decide("verified", "verify")
+    decide("needs_review", "flag", "uncertain")
+    decide("excluded", "exclude", "out of focus")
+    service.save_classification(manifest, ids["unlabeled"], "normal")
+    service.review(manifest, ids["unlabeled"], "approved")
+    formats = ["coco_json", "yolo_txt", "pascal_voc", "csv"]
+    expected = {"verified"} if approved else {"labeled", "negative", "verified"}
+    if policy == "streamlit" and not approved:
+        expected.add("unlabeled")
+    scope = service.export_preview(manifest, formats, policy, approved_only=approved)
+    assert scope["negative_items"] == (1 if approved else 2)
+    assert scope["included_items"] == len(expected)
+    if not approved:
+        assert scope["excluded_by_reason"]["excluded"] == scope["excluded_by_reason"]["needs_review"] == 1
+        assert {row.get("work_reason") for row in scope["excluded_examples"]} >= {"out of focus", "uncertain"}
+    settings = {"export_formats": formats, "scope_policy": policy, "approved_only": approved,
+                "scope_revision": scope["revision"], "allow_partial": True}
+    out = tmp_path / "export"
+    result = service.export(manifest, {**settings, "export_dir": str(out)})
+    assert result["mode"] == "done" and result["scope"] == scope
+    assert {Path(it["file_name"]).stem for it in json.loads((out / "coco_json/all.json").read_text())["images"]} == expected
+    assert {p.stem for p in (out / "yolo_txt/images").rglob("*.png")} == expected
+    assert {p.stem for p in (out / "pascal_voc/Annotations").glob("*.xml")} == expected
+    with (out / "csv/annotations.csv").open(encoding="utf-8") as stream:
+        assert {Path(row["file_path"]).stem for row in csv.DictReader(stream)} == expected
+    cls = service.export_preview(manifest, ["imagefolder"], policy, approved_only=True)
+    output = tmp_path / "classification"
+    result = service.export(manifest, {"scope_policy": policy, "approved_only": True, "export_formats": ["imagefolder"],
+                                      "export_dir": str(output), "scope_revision": cls["revision"], "allow_partial": True})
+    assert result["mode"] == "done"
+    assert {p.stem for p in output.rglob("*.png")} == {"unlabeled"}
+    decide("verified", "exclude", "new reason")
+    stale = tmp_path / "stale"
+    assert service.export(manifest, {**settings, "export_dir": str(stale)})["mode"] == "scope_changed"
+    assert not stale.exists()
+
+
+@pytest.mark.parametrize("policy", ["qualified", "streamlit"])
+def test_rev_04b_cohort_hash_includes_decision_comment_and_document_content(dataset, policy):
+    service, manifest, ids, folder = dataset
+    item = ids["boxed"]
+    service.save_annotation(manifest, item, {"shapes": [BOX]})
+    service.review(manifest, item, action="verify", expected_work_revision=service.item_detail(manifest, item)["work_revision"])
+    def scope():
+        return service.export_preview(manifest, ["coco_json"], policy, approved_only=True)
+    initial = scope()
+    assert initial["included_items"] == 1
+    review = folder / "boxed.png.review.json"
+    review.write_text(json.dumps({**json.loads(review.read_text()), "comment": "second pass"}))
+    assert scope()["revision"] != initial["revision"]
+    annotation = folder / "boxed.json"
+    annotation.write_text(annotation.read_text() + " ")
+    assert scope()["included_items"] == 0

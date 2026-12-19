@@ -132,7 +132,10 @@ def test_folder_picker_endpoint_requires_trusted_session_and_origin(monkeypatch,
     try:
         status, session = request("GET", "/api/session", headers={"Origin": origin})
         assert status == 200
-        assert session == {"token": "folder-picker-token", "capabilities": {"pick_directory": True, "pick_video": True}}
+        assert session == {
+            "token": "folder-picker-token",
+            "capabilities": {"pick_directory": True, "pick_video": True, "requires_folder_grant": False},
+        }
 
         url = "/api/pick-directory"
         assert request("POST", url, headers={"Origin": origin}, body="{}")[0] == 401

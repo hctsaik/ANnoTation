@@ -1,10 +1,10 @@
 .review-gallery {
-  --gallery-ink: var(--studio-ink, #192337);
-  --gallery-subtle: var(--studio-subtle, #53637a);
-  --gallery-line: var(--studio-line, #dce3ee);
-  --gallery-paper: var(--studio-paper, #fff);
-  --gallery-accent: var(--studio-accent, #315bcb);
-  --gallery-wash: var(--studio-accent-light, #edf2ff);
+  --gallery-ink: var(--studio-ink);
+  --gallery-subtle: var(--studio-subtle);
+  --gallery-line: var(--studio-line);
+  --gallery-paper: var(--paper);
+  --gallery-accent: var(--studio-accent-strong);
+  --gallery-wash: var(--studio-accent-light);
   --gallery-gap: 12px;
   min-width: 0;
   color: var(--gallery-ink);
@@ -85,8 +85,8 @@
 }
 
 .review-gallery-card.is-selected {
-  border-color: #8ea8ed;
-  box-shadow: 0 0 0 1px #d5e1ff;
+  border-color: var(--studio-accent);
+  box-shadow: 0 0 0 1px var(--gallery-wash);
 }
 
 .review-gallery-open {

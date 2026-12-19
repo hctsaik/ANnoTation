@@ -34,11 +34,52 @@ class ImageCoordinates:
             points = [[min(x), min(y)], [max(x), max(y)]]
         return {**shape, "points": points}
 
-    def annotation(self, value: dict) -> dict:
+    def _mask_annotation(self, value: dict) -> dict:
+        from annotation_web.mask_codec import MaskCodecError, labelme_patch_fields, transpose_labelme_mask
+
+        declared = value.get("imageWidth"), value.get("imageHeight")
+        if declared == self.displayed and (
+            self.raw != self.displayed or value.get("annotation_exif_orientation") == self.orientation
+        ):
+            return value
+        shapes = value["shapes"]
+        # Mask corners are inclusive. A pixel exactly at displayed width is
+        # already outside, unlike an ordinary rectangle's right edge.
+        masks = [labelme_patch_fields(s) for s in shapes if s.get("shape_type") == "mask"]
+        if declared != self.raw or self.raw == self.displayed or not any(
+            m["x"] + m["width"] > self.displayed[0] or m["y"] + m["height"] > self.displayed[1]
+            for m in masks
+        ):
+            raise MaskCodecError("遮罩的 EXIF 方向不明，請先確認原圖與標注座標。")
+        transformed = []
+        for shape in shapes:
+            if shape.get("shape_type") == "mask":
+                transformed.append(transpose_labelme_mask(shape, self.raw, self.orientation))
+                continue
+            points = shape.get("points")
+            if not isinstance(points, list) or not all(
+                isinstance(point, list) and len(point) == 2 and all(type(n) in (int, float) for n in point)
+                and 0 <= point[0] <= self.raw[0] and 0 <= point[1] <= self.raw[1] for point in points
+            ):
+                raise MaskCodecError("遮罩與其他圖形無法安全轉換 EXIF 座標。")
+            transformed.append(self._transform_shape(shape))
+        return {**value, "shapes": transformed, "imageWidth": self.displayed[0], "imageHeight": self.displayed[1]}
+
+    def annotation(self, value: dict, *, strict_masks: bool = False) -> dict:
         # Old browser sidecars sometimes recorded unrotated dimensions beside
         # already oriented points. Only transform when a point proves that the
         # old geometry cannot fit in the displayed image.
         shapes = value.get("shapes")
+        if isinstance(shapes, list) and any(isinstance(s, dict) and s.get("shape_type") == "mask" for s in shapes):
+            if not all(isinstance(s, dict) for s in shapes):
+                return value
+            try:
+                return self._mask_annotation(value)
+            except ValueError:
+                if strict_masks:
+                    raise
+                # Indexing must still count unreadable masks as objects.
+                return value
         if (
             self.raw != self.displayed
             and (value.get("imageWidth"), value.get("imageHeight")) == self.raw
@@ -79,9 +120,9 @@ def jpeg_coordinates(path: Path) -> ImageCoordinates | None:
         return None
 
 
-def oriented_annotation(path: Path, value: dict) -> dict:
+def oriented_annotation(path: Path, value: dict, *, strict_masks: bool = False) -> dict:
     coordinates = jpeg_coordinates(path)
-    return coordinates.annotation(value) if coordinates else value
+    return coordinates.annotation(value, strict_masks=strict_masks) if coordinates else value
 
 
 def write_oriented_jpeg(path: Path, destination: Path) -> None:

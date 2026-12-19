@@ -6,6 +6,8 @@ import hashlib
 import http.client
 import io
 import json
+import os
+import re
 import sys
 import threading
 import zipfile
@@ -56,6 +58,43 @@ def test_local_source_preview_only_scans_selected_extensions(service_and_dataset
     assert [row["manifest_id"] for row in service.list_manifests()] == [created["manifest_id"]]
     with pytest.raises(ServiceError, match="至少選擇一種"):
         service.create_dataset({**params, "extensions": []})
+
+
+def test_custom_extensions_preview_open_save_and_reopen(tmp_path, monkeypatch):
+    data = tmp_path / "state"
+    monkeypatch.setenv("APP_DATA_DIR", str(data))
+    folder = tmp_path / "images"
+    folder.mkdir()
+    image = Image.new("RGBA", (24, 16), (20, 40, 60, 100))
+    image.save(folder / "sample.myimg", format="PNG")
+    image.save(folder / "photo.gif", format="GIF")
+    (folder / "invalid.myimg").write_text("bad image")
+    service = AnnotationService(data)
+    params = {"folder_path": str(folder), "extensions": [".MYIMG", ".gif", ".myimg"]}
+
+    preview = service.preview_local_source(params)
+    assert preview["formats"] == {".myimg": 2, ".gif": 1}
+    assert preview["unreadable"] == 1
+    created = service.create_dataset(params)
+    manifest = created["manifest_id"]
+    items = service.workspace(manifest, {})["items"]
+    assert {item["name"] for item in items} == {"sample.myimg", "photo.gif", "invalid.myimg"}
+    item_id = next(item["item_id"] for item in items if item["name"] == "sample.myimg")
+    payload, content_type = service.image(manifest, item_id)
+    assert content_type == "image/png"
+    gif_id = next(item["item_id"] for item in items if item["name"] == "photo.gif")
+    preview, mime, revision = service.image_with_revision(manifest, gif_id)
+    assert mime == "image/png" and preview.startswith(b"\x89PNG")
+    assert revision == service.item_detail(manifest, gif_id)["image_revision"]
+    with Image.open(io.BytesIO(payload)) as preview_image:
+        assert preview_image.size == (24, 16)
+        assert preview_image.getpixel((0, 0)) == (20, 40, 60, 100)
+    annotation = {"shapes": [{"label": "target", "shape_type": "rectangle", "points": [[1, 2], [8, 9]]}]}
+    assert service.save_annotation(manifest, item_id, annotation)["saved"]
+    reopened = AnnotationService(data)
+    assert reopened.item_detail(manifest, item_id)["annotation"]["shapes"][0]["label"] == "target"
+    with pytest.raises(ServiceError, match="副檔名"):
+        service.preview_local_source({**params, "extensions": ["../png"]})
 
 
 def test_canvas_class_source_works_without_boxes_and_stays_within_manifest_root(tmp_path):
@@ -189,6 +228,569 @@ def test_empty_sidecar_stays_pending_until_confirmed_as_negative(service_and_dat
 
     service.review(manifest_id, item_id, "pending")
     assert service.workspace(manifest_id)["pending"] == 1
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("broken", "JSON"),
+    ("duplicate", "JSON"),
+    ("nonfinite", "JSON"),
+    ("wrong-image", "另一張影像"),
+    ("link", "符號連結"),
+    ("embedded", "內嵌影像"),
+    ("dimensions", "尺寸"),
+    ("invalid-rectangle", "Rectangle shapes need"),
+])
+def test_read_only_sidecar_refuses_save_without_changing_hash(service_and_dataset, case, reason):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    path = source / "panel-a.json"
+    original = {"imagePath": "panel-a.png", "shapes": [], "custom": {"lot": "17"}}
+    if case == "broken":
+        path.write_bytes(b'{"shapes": [')
+    elif case == "duplicate":
+        path.write_bytes(b'{"shapes": [{"label":"lost"}], "shapes": []}')
+    elif case == "nonfinite":
+        path.write_bytes(b'{"shapes": [], "custom": {"score": NaN}}')
+    elif case == "link":
+        target = source / "target.json"
+        target.write_text(json.dumps(original), encoding="utf-8")
+        path.symlink_to(target)
+    else:
+        original.update({
+            "wrong-image": {"imagePath": "panel-b.png"},
+            "embedded": {"imageData": "private-encoded-content"},
+            "dimensions": {"imageWidth": 64, "imageHeight": 48},
+            "invalid-rectangle": {"shapes": [{"label": "old", "shape_type": "rectangle", "points": []}]},
+        }[case])
+        path.write_text(json.dumps(original), encoding="utf-8")
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    detail = service.item_detail(manifest, item)
+    assert "private-encoded-content" not in json.dumps(detail)
+    with pytest.raises(ServiceError, match=reason):
+        service.save_annotation(manifest, item, {"shapes": [], "imageData": None})
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    assert path.is_symlink() == (case == "link")
+    assert reason in detail["annotation_read_only_reason"]
+
+
+def test_protected_shapes_require_exact_order_and_content(service_and_dataset):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    path = source / "panel-a.json"
+    a = {"label": "dent", "shape_type": "rectangle", "points": [[2, 3], [11, 13]]}
+    b = {"label": "curve", "shape_type": "vendor_curve", "points": [[1, 3]], "custom": {"active": True}}
+    c = {"label": "scratch", "shape_type": "rotation", "points": [[1, 2], [2, 3]], "direction": 0.2}
+    d = {"label": "old", "shape_type": "polygon", "points": [[1, 2], [1, 2]]}
+    corners = {**a, "points": [[11, 13], [11, 3], [2, 3], [2, 13]]}
+    original = {"imagePath": "panel-a.png", "shapes": [b, a, c, d, corners], "extra": {"camera": 3}, "flags": {"ok": False}}
+    path.write_text(json.dumps(original), encoding="utf-8")
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    for shapes in (
+        [a, c, d], [b, a, c], [c, a, b, d], [b, b, a, c, d],
+        [{**b, "custom": {"active": 1}}, a, c, d], [b, a, {**c, "direction": 0.4}, d],
+        [b, a, c, {**d, "points": [[2, 3]]}], [b, a, c, d, {"shape_type": "unknown", "label": "x"}],
+    ):
+        with pytest.raises(ServiceError, match="受保護"):
+            service.save_annotation(manifest, item, {"shapes": shapes})
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    detail = service.item_detail(manifest, item)
+    assert not detail.get("annotation_read_only_reason")
+    moved = {**a, "points": [[3, 3], [12, 13]]}
+    polygon = {"label": "human", "shape_type": "polygon", "points": [[0, 0], [32, 0], [32, 24]]}
+    updated = [b, moved, c, d, corners, polygon]
+    assert service.save_annotation(manifest, item, {"shapes": updated})["saved"]
+    saved = json.loads(path.read_bytes())
+    assert saved["shapes"] == updated
+    assert saved["extra"] == original["extra"] and saved["flags"] == original["flags"]
+    assert service.item_detail(manifest, item)["annotation"]["shapes"] == updated
+
+
+@pytest.mark.parametrize("payload", [
+    {"imageData": "data", "shapes": []},
+    {"imageWidth": 33, "imageHeight": 24, "shapes": []},
+    {"shapes": [{"shape_type": "polygon", "label": "defect", "points": [[0, 1], [1, 1], [2, 1]]}]},
+    {"shapes": [{"shape_type": "polygon", "label": "defect", "points": [[0, 1], [1, 1], [2, 25]]}]},
+    {"shapes": [{"shape_type": "point", "label": "defect", "points": [[False, 1]]}]},
+    {"shapes": [{"shape_type": "rectangle", "label": "defect", "points": [[0, 1], ["4", 6]]}]},
+    {"shapes": [{"shape_type": "new_kind", "label": "unknown", "points": [[1, 1]]}]},
+])
+def test_unsafe_new_annotation_cannot_overwrite_sidecar(service_and_dataset, payload):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    path = source / "panel-a.json"
+    path.write_bytes(b'{"shapes": [], "flags": {"verified": true}}')
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ServiceError):
+        service.save_annotation(manifest, item, payload)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+@pytest.mark.parametrize("action", ["classification", "rename", "delete-unknown", "yolo", "yolo-unknown"])
+def test_unsafe_sidecar_cannot_be_overwritten_by_other_writers(service_and_dataset, tmp_path, monkeypatch, action):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    path = source / "panel-a.json"
+    opaque = action.endswith("-unknown")
+    shape = {"label": "dent", "shape_type": "vendor" if opaque else "rectangle", "points": [[1, 2], [3, 4]]}
+    path.write_text(json.dumps({"shapes": [shape], "imageData": None if opaque else "payload"}), encoding="utf-8")
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    if action.startswith("yolo"):
+        model = tmp_path / "test.pt"
+        model.write_bytes(b"fixture")
+        prediction = SimpleNamespace(orig_shape=(24, 32), boxes=[])
+        monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda _: lambda *a, **kw: [prediction]))
+        result = service.run_yolo(manifest, {"model_path": str(model), "overwrite": True})
+        assert result["errors"] == 1 and result["ok"] == 0
+    else:
+        with pytest.raises(ServiceError, match="受保護" if opaque else "內嵌影像"):
+            if action == "classification":
+                service.save_classification(manifest, item, "new", model_score=0.9)
+            elif action == "rename":
+                service.update_labels(manifest, "rename", {"old": "dent", "new": "scratch"})
+            else:
+                service.update_labels(manifest, "delete", {"label": "dent"})
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_protected_exif_geometry_never_gets_silently_rotated(tmp_path):
+    source = tmp_path / "rotated"
+    source.mkdir()
+    image = Image.new("RGB", (80, 40))
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(source / "sample.jpg", exif=exif)
+    path = source / "sample.json"
+    path.write_text(json.dumps({
+        "imageWidth": 80, "imageHeight": 40, "imagePath": "sample.jpg",
+        "shapes": [{"label": "x", "shape_type": "vendor", "points": [[60, 30]]}],
+    }), encoding="utf-8")
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    service = AnnotationService(tmp_path / "data")
+    manifest = service.create_dataset({"folder_path": str(source)})["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    detail = service.item_detail(manifest, item)
+    assert "EXIF" in detail["annotation_read_only_reason"]
+    with pytest.raises(ServiceError, match="EXIF"):
+        service.save_annotation(manifest, item, detail["annotation"])
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_item_revisions_bind_image_and_annotation_bytes_but_exclude_review(service_and_dataset):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    image, sidecar = source / "panel-a.png", source / "panel-a.json"
+    Image.new("RGB", (32, 24), "red").save(image, compress_level=0)
+
+    def versions():
+        detail = service.item_detail(manifest, item)
+        assert str(source) not in json.dumps(detail)
+        assert set(detail) == {"item", "annotation", "image_revision", "revision", "work_revision"}
+        pair = detail["image_revision"], detail["revision"]
+        assert all(re.fullmatch("[0-9a-f]{64}", value) for value in pair)
+        assert pair[0] != pair[1]
+        return pair
+
+    missing = versions()
+    assert versions() == missing and not sidecar.exists()
+    sidecar.write_bytes(b'{"shapes":[]}')
+    empty = versions()
+    assert empty[0] == missing[0] and empty[1] != missing[1]
+    stamp = sidecar.stat()
+    sidecar.write_bytes(b'{"shapes":[] }')
+    assert versions()[1] != empty[1]  # Even a JSON formatting change counts.
+    sidecar.write_bytes(b'{"shapes":[]}')
+    os.utime(sidecar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000000))
+    assert versions() == empty
+    prediction = service._prediction_revision(image)
+    service.review(manifest, item, "rejected", "review only")
+    assert versions() == empty
+    assert service._prediction_revision(image).review_digest != prediction.review_digest
+    sidecar.unlink()
+    assert versions() == missing
+    stamp = image.stat()
+    Image.new("RGB", (32, 24), "blue").save(image, compress_level=0)
+    os.utime(image, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert (image.stat().st_size, image.stat().st_mtime_ns) == (stamp.st_size, stamp.st_mtime_ns)
+    changed = versions()
+    assert changed[0] != missing[0] and changed[1] != missing[1]
+    original = image.read_bytes()
+    image.unlink()
+    image.write_bytes(original)
+    assert versions() == changed
+
+
+def test_item_revisions_are_scoped_to_the_item_and_not_computed_for_lists(service_and_dataset, monkeypatch):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    row = manifest_db.get_manifest_items(service.db_path, manifest)[0]
+    second = {**row, "item_id": "another-item", "file_path": str(source / "panel-b.png")}
+    (source / "panel-b.png").write_bytes((source / "panel-a.png").read_bytes())
+    manifest_db.add_manifest_items(service.db_path, manifest, [second])
+    a, b = [service.item_detail(manifest, entry["item_id"]) for entry in (row, second)]
+    assert a["image_revision"] != b["image_revision"] and a["revision"] != b["revision"]
+    monkeypatch.setattr(service, "_item_revisions", lambda *_: pytest.fail("list hashed an item"))
+    for items in (service.items(manifest), service.workspace(manifest)["items"]):
+        assert len(items) == 2
+        assert all("image_revision" not in entry and "revision" not in entry for entry in items)
+
+
+@pytest.mark.parametrize("changing", ["annotation", "image", "continuous"])
+def test_item_revisions_retry_a_torn_read_once_then_report_conflict(service_and_dataset, monkeypatch, changing):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    read_source = service._read_annotation_source
+    reads = 0
+
+    def read_then_replace(path):
+        nonlocal reads
+        value = read_source(path)
+        reads += 1
+        if changing == "image" and reads == 1:
+            Image.new("RGB", (40, 30), "blue").save(path)
+        elif changing == "continuous" or (changing == "annotation" and reads == 1):
+            path.with_suffix(".json").write_text(json.dumps({"shapes": [], "generation": reads}), encoding="utf-8")
+        return value
+
+    monkeypatch.setattr(service, "_read_annotation_source", read_then_replace)
+    if changing == "continuous":
+        with pytest.raises(ServiceError) as caught:
+            service.item_detail(manifest, item)
+        assert caught.value.status == 409 and str(source) not in caught.value.message
+        assert reads == 2
+        assert json.loads((source / "panel-a.json").read_bytes())["generation"] == 2
+    else:
+        detail = service.item_detail(manifest, item)
+        assert reads == 2
+        if changing == "annotation":
+            assert detail["annotation"]["generation"] == 1
+        else:
+            assert (detail["item"]["width"], detail["item"]["height"]) == (40, 30)
+        assert detail == service.item_detail(manifest, item)
+
+
+@pytest.fixture
+def annotation_endpoint(service_and_dataset, tmp_path):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    endpoint = f"/api/manifests/{manifest}/items/{item}"
+    origin = "http://127.0.0.1:5173"
+    handler = make_handler(service, "test-token", tmp_path / "dist", {origin})
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+
+        def request(method, body=None, *, match=None, headers=None, image=False):
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                url = endpoint + "/image" if image else endpoint if method == "GET" else endpoint + "/annotation"
+                data = json.dumps(body) if body is not None else None
+                fields = {"Origin": origin, "X-Annotation-Token": "test-token", **(headers or {})}
+                if match is not None:
+                    fields["If-Match"] = match
+                client.request(method, url, body=data, headers=fields)
+                response = client.getresponse()
+                raw = response.read()
+                assert str(source).encode() not in raw
+                if image:
+                    return response.status, raw, response.headers
+                return response.status, json.loads(raw) if raw else {}, response.headers
+            finally:
+                client.close()
+
+        try:
+            yield request, source
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(("points", "reason"), [
+    (None, "座標"),
+    ([], "至少"),
+    ([[1, 2], [3, 4]], "至少"),
+    ([[1, 1], [14, 1], [14, 1], [7, 10]], "重複"),
+    ([[1, 1], [14, 1], [7, 10], [14, 1], [1, 10]], "重複"),
+    ([[1, 1], [14, 1], [7, 10], [1, 1]], "重複"),
+    ([[1, 1], [2, 2], [3, 3]], "共線"),
+    ([[0, 0], [20, 20], [0, 20], [20, 0]], "自交"),
+    ([[0, 0], [30, 0], [0, 20], [20, 20]], "自交"),  # closing edge, non-zero signed area
+    ([[0, 0], [30, 0], [30, 20], [15, 0], [0, 20]], "自交"),
+    ([[0, 0], [30, 0], [15, 0], [15, 20], [0, 20]], "自交"),
+    ([[0, 0], ["2", 0], [0, 8]], "有限"),
+    ([[0, 0], [True, 0], [0, 8]], "有限"),
+    ([[0, 0], [None, 0], [0, 8]], "有限"),
+    ([[0, 0], [float("nan"), 0], [0, 8]], "有限"),
+    ([[0, 0], [0, float("inf")], [0, 8]], "有限"),
+    ([[0, 0], [3], [0, 8]], "座標"),
+    ([[0, 0], [3, 1, 4], [0, 8]], "座標"),
+    ([[0, 0], [-0.01, 2], [0, 8]], "超出"),
+    ([[0, 0], [32.01, 0], [0, 8]], "超出"),
+    ([[0, 0], [4, -0.01], [0, 8]], "超出"),
+    ([[0, 0], [4, 0], [0, 24.01]], "超出"),
+])
+def test_geo_03b_invalid_polygon_put_identifies_object_without_replacing_file(annotation_endpoint, points, reason):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    rectangle = {"label": "dent", "shape_type": "rectangle", "points": [[0, 0], [8, 8]]}
+    path.write_text(json.dumps({"shapes": [rectangle], "extra": {"owner": "original"}}), encoding="utf-8")
+    revision = request("GET")[1]["revision"]
+    before = hashlib.sha256(path.read_bytes()).digest()
+    original_inode = path.stat().st_ino
+    polygon = {"shape_type": "polygon", "label": "scratch", "points": points}
+    status, error, _ = request("PUT", {"shapes": [rectangle, polygon]}, match=f'"{revision}"')
+    assert hashlib.sha256(path.read_bytes()).digest() == before
+    assert path.stat().st_ino == original_inode
+    assert status == 422 and "第 2 個物件" in error["error"] and reason in error["error"]
+    assert request("GET")[1]["revision"] == revision
+
+
+def test_geo_03b_python_caller_cannot_repeat_first_vertex_with_a_tuple(service_and_dataset):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    polygon = {"shape_type": "polygon", "label": "region", "points": [[0, 0], [32, 0], [0, 24], (0, 0)]}
+    with pytest.raises(ServiceError, match="第 1 個物件.*重複"):
+        service.save_annotation(manifest, item, {"shapes": [polygon]})
+    assert not (source / "panel-a.json").exists()
+
+
+def test_geo_03b_rejected_polygon_edit_keeps_revision_for_corrected_retry(annotation_endpoint):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    original = {"shape_type": "polygon", "label": "region", "points": [[0, 0], [32, 0], [0, 24]],
+                "custom": {"source": "old"}, "group_id": 0, "score": 0.75}
+    status, saved, _ = request("PUT", {"shapes": [original]}, match='"' + request("GET")[1]["revision"] + '"')
+    assert status == 200
+    version = '"' + saved["revision"] + '"'
+    before = path.read_bytes()
+    bad = {**original, "points": [[0, 0], [32, 0], [0, 24], [20, 24]]}
+    status, error, _ = request("PUT", {"shapes": [bad]}, match=version)
+    assert status == 422 and "第 1 個物件" in error["error"] and "自交" in error["error"]
+    assert path.read_bytes() == before
+    good = {**original, "points": [[0, 0], [16, 0], [32, 0], [15.25, 6.5], [0, 24]]}
+    assert request("PUT", {"shapes": [good]}, match=version)[0] == 200
+    assert request("GET")[1]["annotation"]["shapes"] == [good]
+
+
+def test_geo_01b_protected_polygons_must_survive_sibling_edits_in_order(annotation_endpoint):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    triangle = {"shape_type": "polygon", "label": "old", "points": [[0, 0], [12, 0], [8, 14]]}
+    crossed = {**triangle, "points": [[0, 0], [30, 0], [0, 20], [20, 20]], "extra": {"a": True}}
+    repeated = {**triangle, "points": [[0, 0], [12, 0], [12, 0], [8, 14]]}
+    masked = {**triangle, "mask_patch": {"x": 3, "y": 4}}
+    rotated = {**triangle, "flags": {"annotation_obb": True}}
+    vendor = {"shape_type": "vendor_curve", "label": "custom", "knots": [1, 2]}
+    protected = [crossed, repeated, masked, rotated, vendor]
+    path.write_text(json.dumps({"shapes": [*protected, triangle], "lot": "A01"}), encoding="utf-8")
+    detail = request("GET")[1]
+    assert not detail.get("annotation_read_only_reason")
+    version = '"' + detail["revision"] + '"'
+    before = hashlib.sha256(path.read_bytes()).digest()
+    for shapes in (
+        protected[1:], [triangle, *protected[1:]], [repeated, crossed, *protected[2:]],
+        [{**crossed, "label": "changed"}, *protected[1:]], [*protected, crossed],
+        [crossed, repeated, rotated, vendor], [crossed, repeated, masked, vendor],
+    ):
+        status, error, _ = request("PUT", {"shapes": [*shapes, triangle]}, match=version)
+        assert status == 422 and "受保護" in error["error"] and "個物件" in error["error"]
+        assert hashlib.sha256(path.read_bytes()).digest() == before
+    edited = {**triangle, "points": [[1, 1], [13, 1], [9, 15]]}
+    assert request("PUT", {"shapes": [edited, *protected]}, match=version)[0] == 200
+    reopened = request("GET")[1]["annotation"]
+    assert reopened["shapes"] == [edited, *protected] and reopened["lot"] == "A01"
+
+
+def test_geo_01b_legacy_closing_point_survives_unchanged_only(annotation_endpoint):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    old = {"shape_type": "polygon", "label": "region", "points": [[0, 0], [32, 0], [0, 24], [0, 0]]}
+    other = {"shape_type": "rectangle", "label": "other", "points": [[0, 0], [10, 10]]}
+    path.write_text(json.dumps({"shapes": [old]}), encoding="utf-8")
+    version = '"' + request("GET")[1]["revision"] + '"'
+    status, saved, _ = request("PUT", {"shapes": [other, old]}, match=version)
+    assert status == 200 and json.loads(path.read_bytes())["shapes"] == [other, old]
+    version = '"' + saved["revision"] + '"'
+    before = path.read_bytes()
+    for shapes in ([old, old], [{**old, "label": "new"}], [{**old, "points": [*old["points"], [0, 0]]}]):
+        status, error, _ = request("PUT", {"shapes": shapes}, match=version)
+        assert status == 422 and "重複" in error["error"]
+        assert path.read_bytes() == before
+    normalized = {**old, "label": "new", "points": old["points"][:-1]}
+    assert request("PUT", {"shapes": [other, normalized]}, match=version)[0] == 200
+    assert request("GET")[1]["annotation"]["shapes"] == [other, normalized]
+
+
+def test_image_response_revision_matches_its_bytes_across_same_name_replacement(annotation_endpoint):
+    request, source = annotation_endpoint
+    path = source / "panel-a.png"
+    initial = request("GET")[1]["image_revision"]
+    status, body, headers = request("GET", image=True)
+    assert status == 200 and body == path.read_bytes()
+    assert headers["X-Image-Revision"] == initial
+    assert "x-image-revision" in headers["Access-Control-Expose-Headers"].lower()
+    Image.new("RGB", (32, 24), "red").save(path)
+    status, changed, headers = request("GET", image=True)
+    assert status == 200 and changed == path.read_bytes() and body != changed
+    assert headers["X-Image-Revision"] == request("GET")[1]["image_revision"] != initial
+
+
+def test_conditional_annotation_preflight_and_consecutive_saves(annotation_endpoint):
+    request, source = annotation_endpoint
+    status, _, headers = request("OPTIONS", headers={
+        "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "content-type,if-match,x-annotation-token",
+    })
+    assert status == 204 and "PUT" in headers["Access-Control-Allow-Methods"]
+    assert "if-match" in headers["Access-Control-Allow-Headers"].lower()
+    assert request("OPTIONS", headers={"Origin": "https://untrusted.example"})[0] == 403
+    status, detail, _ = request("GET")
+    assert status == 200
+    revision = detail["revision"]
+    for number in (1, 2):
+        body = {"shapes": [], "flags": {"generation": number}}
+        status, saved, _ = request("PUT", body, match=f'"{revision}"')
+        assert status == 200 and saved["saved"] and saved["revision"] != revision
+        revision = saved["revision"]
+        fresh = request("GET")[1]
+        assert fresh["revision"] == revision and fresh["image_revision"] == detail["image_revision"]
+        assert fresh["annotation"]["flags"] == body["flags"]
+        assert "revision" not in json.loads((source / "panel-a.json").read_bytes())
+    # An old client can still write without the header.
+    assert request("PUT", {"shapes": [], "flags": {"legacy": True}})[0] == 200
+    assert request("GET")[1]["annotation"]["flags"] == {"legacy": True}
+
+
+@pytest.mark.parametrize("external", ["created", "changed", "deleted", "damaged", "image"])
+def test_conditional_annotation_rejects_stale_put_without_overwriting(annotation_endpoint, external):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    image = source / "panel-a.png"
+    if external != "created":
+        path.write_bytes(b'{"shapes": [], "flags": {"owner": "original"}}')
+    detail = request("GET")[1]
+    if external == "image":
+        Image.new("RGB", (32, 24), "purple").save(image)
+    elif external == "deleted":
+        path.unlink()
+    elif external == "damaged":
+        path.write_bytes(b'{"shapes": [')
+    else:
+        path.write_bytes(b'{ "shapes": [], "flags": {"owner": "external"} }\n')
+    before = {f.name: f.read_bytes() for f in source.iterdir() if f.is_file()}
+    status, error, _ = request("PUT", detail["annotation"], match='"' + detail["revision"] + '"')
+    assert status == 409 and error["error"]
+    assert {f.name: f.read_bytes() for f in source.iterdir() if f.is_file()} == before
+
+
+def test_conditional_annotation_bad_headers_never_become_unconditional(annotation_endpoint):
+    request, source = annotation_endpoint
+    revision = request("GET")[1]["revision"]
+    quoted = f'"{revision}"'
+    for invalid in ("", "*", revision, '""', f"W/{quoted}", f"{quoted}, {quoted}"):
+        assert request("PUT", {"shapes": []}, match=invalid)[0] == 400
+    assert request("PUT", {"shapes": []}, match=quoted, headers={"if-match": quoted})[0] == 400
+    assert request("PUT", {"shapes": []}, match=quoted, headers={"X-Annotation-Token": ""})[0] == 401
+    assert not (source / "panel-a.json").exists()
+
+
+@pytest.mark.parametrize("changed", ["json", "image"])
+def test_conditional_annotation_rechecks_after_fsync_and_cleans_tempfile(service_and_dataset, monkeypatch, changed):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    path = source / "panel-a.json"
+    path.write_bytes(b'{"shapes":[]}')
+    revision = service.item_detail(manifest, item)["revision"]
+    original_sync = os.fsync
+    external = b'{"shapes": [], "from": "external"}'
+
+    def modify_before_replace(fd):
+        original_sync(fd)
+        if changed == "json":
+            path.write_bytes(external)
+        else:
+            Image.new("RGB", (32, 24), "green").save(source / "panel-a.png")
+
+    monkeypatch.setattr("annotation_web.service.os.fsync", modify_before_replace)
+    with pytest.raises(ServiceError) as caught:
+        service.save_annotation(manifest, item, {"shapes": []}, expected_revision=revision)
+    assert caught.value.status == 409
+    assert path.read_bytes() == (external if changed == "json" else b'{"shapes":[]}')
+    assert not list(source.glob("*.tmp"))
+
+
+def test_conditional_annotation_simultaneous_clients_only_one_wins(annotation_endpoint):
+    from concurrent.futures import ThreadPoolExecutor
+
+    request, source = annotation_endpoint
+    revision = request("GET")[1]["revision"]
+    gate = threading.Barrier(2, timeout=5)
+
+    def save(owner):
+        gate.wait()
+        status, data, _ = request("PUT", {"shapes": [], "flags": {"owner": owner}}, match=f'"{revision}"')
+        return status, owner, data
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner, loser = sorted(pool.map(save, ("first", "second")))
+    assert (winner[0], loser[0]) == (200, 409)
+    assert json.loads((source / "panel-a.json").read_bytes())["flags"]["owner"] == winner[1]
+    assert winner[2]["revision"] == request("GET")[1]["revision"]
+
+
+def test_conditional_annotation_response_never_adopts_a_later_external_edit(annotation_endpoint, monkeypatch):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    revision = request("GET")[1]["revision"]
+    (source / "panel-a.png.review.json").write_bytes(b'{"status":"approved"}')
+    external = b'{"shapes":[],"flags":{"owner":"external"}}'
+    replace = os.replace
+    committed = []
+
+    def edit_just_after_replace(src, dst):
+        replace(src, dst)
+        if Path(dst) == path:
+            committed.append(path.read_bytes())
+            path.write_bytes(external)
+
+    with monkeypatch.context() as editor:
+        editor.setattr("annotation_web.service.os.replace", edit_just_after_replace)
+        status, saved, _ = request("PUT", {"shapes": [], "flags": {"owner": "我"}}, match=f'"{revision}"')
+    assert status == 200 and saved["review_status"] == "approved"
+    assert len(committed) == 1 and json.loads(committed[0])["flags"]["owner"] == "我"
+    assert saved["revision"] != request("GET")[1]["revision"]
+    assert request("PUT", {"shapes": []}, match='"' + saved["revision"] + '"')[0] == 409
+    assert path.read_bytes() == external
+    path.write_bytes(committed[0])
+    assert saved["revision"] == request("GET")[1]["revision"]
+
+
+def test_conditional_annotation_failed_replace_preserves_revision_for_retry(annotation_endpoint, monkeypatch):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    original = b'{"shapes": [], "custom": "preserve"}'
+    path.write_bytes(original)
+    revision = request("GET")[1]["revision"]
+
+    def disk_full(*args):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as storage:
+        storage.setattr("annotation_web.service.os.replace", disk_full)
+        assert request("PUT", {"shapes": []}, match=f'"{revision}"')[0] == 500
+    assert path.read_bytes() == original and not list(source.glob("*.tmp"))
+    assert request("GET")[1]["revision"] == revision
+    status, saved, _ = request("PUT", {"shapes": []}, match=f'"{revision}"')
+    assert status == 200 and saved["revision"] == request("GET")[1]["revision"]
+    assert json.loads(path.read_bytes())["custom"] == "preserve"
 
 
 def _slice_draft(item_ids, **overrides):
@@ -1148,6 +1750,57 @@ def test_iwisc_task_listing_claim_and_local_manifest_round_trip(tmp_path: Path, 
         external_thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("source_kind", ["standalone", "grant", "lv"])
+def test_session_folder_grant_requirement_matches_local_access(tmp_path, monkeypatch, source_kind):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "data"))
+    source = (tmp_path / "images").resolve()
+    source.mkdir()
+    for name in ("first.png", "second.png"):
+        Image.new("RGB", (32, 24)).save(source / name)
+
+    managed = source_kind != "standalone"
+    grants = {"hostgrant_images": {"path": str(source)}}
+    service = AnnotationService(folder_grant_resolver=grants.get if managed else None)
+    if source_kind == "lv":
+        monkeypatch.setattr(service, "pending_lv_handoffs", lambda: [{"id": "lv1", "folder_path": str(source)}])
+
+    handler = make_handler(service, "test-token", tmp_path / "dist", set())
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            client.request("GET", "/api/session")
+            response = client.getresponse()
+            session = json.loads(response.read())
+            assert response.status == 200
+            assert session["capabilities"]["requires_folder_grant"] is managed
+            headers = {"Content-Type": "application/json", "X-Annotation-Token": session["token"]}
+
+            def post(endpoint, body):
+                client.request("POST", endpoint, json.dumps(body), headers)
+                reply = client.getresponse()
+                return reply.status, json.loads(reply.read())
+
+            preview = "/api/sources/local/preview"
+            create = "/api/manifests"
+            params = {"folder_path": str(source)}
+            if managed:
+                assert post(preview, params)[0] == 403
+                assert post(create, params)[0] == 403
+                assert service.list_manifests() == []
+                params = {"lv_handoff_id": "lv1"} if source_kind == "lv" else {"folder_grant_id": "hostgrant_images"}
+
+            status, scanned = post(preview, params)
+            assert status == 200 and scanned["total"] == 2
+            status, opened = post(create, params)
+            assert status == 201 and opened["item_count"] == 2
+        finally:
+            client.close()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
 def test_loopback_server_requires_session_token_and_rejects_other_origins(service_and_dataset, tmp_path: Path):
     service, _source, created = service_and_dataset
     static_dir = tmp_path / "dist"
@@ -1263,3 +1916,325 @@ def test_loopback_server_requires_session_token_and_rejects_other_origins(servic
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_rev_01a_six_legacy_states_are_read_only(tmp_path, monkeypatch):
+    from annotation_web.review_state import resolve_review
+
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "data"))
+    service = AnnotationService(tmp_path / "data")
+    negative_revision = service._process("014").negative_sample_revision
+    folder = tmp_path / "fixtures"
+    folder.mkdir()
+    box = {"label": "part", "points": [[1, 1], [6, 8]], "shape_type": "rectangle"}
+    cases = [(None, None), ([], None), ([box], None), ([], "rejected"), ([box], "approved"), ([], "approved")]
+    for index, (shapes, status) in enumerate(cases):
+        image = folder / f"{index}.png"
+        Image.new("RGB", (10, 10), (index, 0, 0)).save(image)
+        if shapes is not None:
+            image.with_suffix(".json").write_text(json.dumps({"shapes": shapes}))
+        if status:
+            record = {"status": status, "comment": "check"}
+            if index == 5:
+                record["negative_sample_revision"] = negative_revision(str(image))
+            image.with_suffix(".png.review.json").write_text(json.dumps(record))
+
+    def digests():
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir()}
+
+    before = digests()
+    results = []
+    for image in sorted(folder.glob("*.png")):
+        sidecar = image.with_suffix(".json")
+        review = image.with_suffix(".png.review.json")
+        shapes = json.loads(sidecar.read_bytes())["shapes"] if sidecar.exists() else []
+        results.append(resolve_review(json.loads(review.read_bytes()) if review.exists() else {},
+                                      has_shapes=bool(shapes), negative_revision=negative_revision(str(image))))
+    assert [r["work_state"] for r in results] == [
+        "unlabeled", "unlabeled", "labeled", "needs_review", "verified", "verified",
+    ]
+    assert [r["review_negative"] for r in results] == [False] * 5 + [True]
+    assert digests() == before
+
+
+def test_rev_01a_decisions_are_exclusive_and_invalidated_by_revision():
+    from annotation_web.review_state import resolve_review
+
+    def state(record, shapes=False, **kwargs):
+        return resolve_review(record, has_shapes=shapes, negative_revision="current", **kwargs)
+
+    approved = {"status": "approved"}
+    assert state(approved)["review_status"] == "approved"
+    assert state(approved)["work_state"] == "unlabeled"
+    assert state({**approved, "negative_sample_revision": "old"}, True)["work_state"] == "labeled"
+    base = {"status": "pending", "decision_revision": "a", "decision_stat": [2, 3, 4, 5]}
+    confirmed = {**base, "work_intent": "confirm_negative", "negative_sample_revision": "current"}
+    assert state(confirmed, revision="a")["work_state"] == "negative"
+    assert state(confirmed, decision_stat=[2, 3, 4, 5])["review_negative"]
+    assert state(confirmed, decision_stat=[2, 3, 4, 6])["work_state"] == "unlabeled"
+    assert state(confirmed, revision="b", decision_stat=[2, 3, 4, 5])["work_state"] == "unlabeled"
+    assert not state(confirmed, True, revision="a")["review_negative"]
+    verified = {**confirmed, "status": "approved", "work_intent": "verify"}
+    assert state(verified, revision="a")["work_state"] == "verified"
+    assert state(verified, revision="b")["review_status"] == "pending"
+    flagged = {**base, "status": "rejected", "work_intent": "flag", "comment": "inspect"}
+    assert state(flagged, revision="a")["work_state"] == "needs_review"
+    assert state(flagged, revision="b", shapes=True)["work_state"] == "labeled"
+    excluded = {**flagged, "work_intent": "exclude"}
+    assert state(excluded, revision="b", error="damaged")["work_state"] == "excluded"
+    assert state({**excluded, "comment": " "}, revision="a")["work_state"] == "needs_review"
+    assert state({}, error="damaged")["work_reason"] == "damaged"
+
+
+def test_rev_01a_state_reads_and_rev_02b_work_versions(service_and_dataset, monkeypatch):
+    service, folder, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    image = folder / "panel-a.png"
+    annotation = image.with_suffix(".json")
+    review = image.with_suffix(".png.review.json")
+
+    def check(state, negative=False):
+        detail = service.item_detail(manifest, item)
+        assert re.fullmatch("[a-f0-9]{64}", detail["work_revision"])
+        with monkeypatch.context() as m:
+            m.setattr(service, "_item_revisions", lambda *_: pytest.fail("lists must not hash every image"))
+            rows = [service.workspace(manifest)["items"][0], service.items(manifest)[0],
+                    service.items(manifest, "review")[0]]
+        for row in [*rows, detail["item"]]:
+            assert row["work_state"] == state
+            assert row["review_negative"] is negative
+        return detail
+
+    initial = check("unlabeled")
+    classified = service.save_classification(manifest, item, "OK")
+    labeled_class = check("unlabeled")
+    assert classified["work_revision"] == labeled_class["work_revision"] != initial["work_revision"]
+    assert labeled_class["revision"] == initial["revision"]
+    service.review(manifest, item, "approved", "confirmed", negative=True)
+    approved = check("verified", True)
+    assert approved["work_revision"] != labeled_class["work_revision"]
+    assert approved["revision"] == initial["revision"]
+    annotation.write_text('{"shapes":[]}')
+    stale = check("unlabeled")
+    assert stale["work_revision"] != approved["work_revision"]
+    box = {"shape_type": "rectangle", "label": "part", "points": [[0, 0], [10, 5]]}
+    saved = service.save_annotation(manifest, item, {"shapes": [box]})
+    assert saved["work_state"] == "labeled"
+    detail = check("labeled")
+    assert detail["work_revision"] == saved["work_revision"] != stale["work_revision"]
+    def fingerprint(path):
+        return [path.stat().st_size, path.stat().st_mtime_ns]
+    review.write_text(json.dumps({"status": "approved", "work_intent": "verify",
+                                  "decision_revision": detail["revision"],
+                                  "decision_stat": fingerprint(image) + fingerprint(annotation)}))
+    verified = check("verified")
+    annotation.write_bytes(annotation.read_bytes() + b" ")
+    assert check("labeled")["work_revision"] != verified["work_revision"]
+    review.write_text(json.dumps({"status": "rejected", "work_intent": "exclude", "comment": "dust"}))
+    excluded = check("excluded")
+    Image.new("RGB", (32, 24), "purple").save(image)
+    assert check("excluded")["work_revision"] != excluded["work_revision"]
+    review.write_text("{")
+    assert check("needs_review")["item"]["work_reason"]
+    review.unlink()
+    annotation.write_text("{")
+    assert check("needs_review")["item"]["work_reason"]
+
+
+def test_rev_01b_review_http_restart_and_legacy_put(service_and_dataset, tmp_path):
+    service, source, created = service_and_dataset
+    manifest = created["manifest_id"]
+    item = manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    endpoint = f"/api/manifests/{manifest}/items/{item}"
+    review = source / "panel-a.png.review.json"
+    origin = "http://127.0.0.1:5173"
+    review.write_text(json.dumps({"status": "pending", "extra": {"operator": 1}}))
+
+    def request(body=None, expected=200):
+        # Reconstruct both the service and HTTP listener from the persisted data.
+        restarted = AnnotationService(service.data_dir)
+        handler = make_handler(restarted, "test-token", tmp_path / "dist", {origin})
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                client.request("GET" if body is None else "PUT", endpoint if body is None else endpoint + "/review",
+                               body=json.dumps(body) if body is not None else None,
+                               headers={"Origin": origin, "X-Annotation-Token": "test-token"})
+                response = client.getresponse()
+                data = json.loads(response.read())
+                assert response.status == expected, data
+                return data
+            finally:
+                client.close()
+                thread.join(timeout=5)
+
+    first = request()
+    action = {"action": "confirm_negative", "expected_work_revision": first["work_revision"]}
+    before = review.read_bytes()
+    for invalid in [dict(action, status="pending"), dict(action, negative=False), dict(action, clear_record=False),
+                    dict(action, action="unknown"), dict(action, comment=1), {"action": "flag"},
+                    {"expected_work_revision": first["work_revision"]}, dict(action, expected_work_revision="abc")]:
+        request(invalid, 400)
+        assert review.read_bytes() == before
+    negative = request(action)
+    assert negative["work_state"] == "negative" and negative["status"] == "pending" and negative["review_negative"]
+    reopened = request()
+    assert reopened["item"]["work_state"] == "negative" and reopened["item"]["has_annotation"]
+    assert reopened["work_revision"] == negative["work_revision"] != first["work_revision"]
+    assert reopened["revision"] == first["revision"]
+    verified = request({"action": "verify", "comment": "checked", "expected_work_revision": reopened["work_revision"]})
+    assert verified["work_state"] == "verified" and verified["status"] == "approved" and verified["review_negative"]
+    assert request()["item"]["review_comment"] == "checked"
+    reset = request({"action": "reset", "expected_work_revision": verified["work_revision"]})
+    assert reset["work_state"] == "unlabeled" and not reset["review_negative"] and not reset["comment"]
+    data = json.loads(review.read_bytes())
+    assert data["extra"] == {"operator": 1} and "negative_sample_revision" not in data
+    assert request()["work_revision"] == reset["work_revision"]
+    flagged = request({"action": "flag", "expected_work_revision": reset["work_revision"], "comment": "inspect"})
+    assert flagged["work_state"] == "needs_review" and flagged["status"] == "rejected"
+    legacy = request({"status": "approved", "negative": True, "comment": "legacy"})
+    assert legacy["status"] == "approved" and legacy["review_negative"]
+    assert request()["item"]["work_state"] == "verified"
+    cleared = request({"status": "pending", "clear_record": True})
+    assert not cleared["review_negative"] and not review.exists()
+    assert not (source / "panel-a.json").exists()
+
+
+def test_rev_02a_conflicts_and_exclusion_across_sessions(service_and_dataset):
+    service, folder, created = service_and_dataset
+    other = AnnotationService(service.data_dir)
+    manifest = created["manifest_id"]
+    ids = manifest, manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    service.save_classification(*ids, "OK")
+
+    def snapshot():
+        return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+    def reject(**kwargs):
+        before = snapshot()
+        with pytest.raises(ServiceError) as exc:
+            service.review(*ids, **kwargs)
+        assert exc.value.status == 409
+        assert snapshot() == before
+        assert service.item_detail(*ids)["item"]["classification"] == "OK"
+
+    blank = service.item_detail(*ids)["work_revision"]
+    reject(action="verify", expected_work_revision=blank)
+    box = {"shape_type": "rectangle", "label": "part", "points": [[2, 2], [10, 5]]}
+    version = other.save_annotation(*ids, {"shapes": [box]})["work_revision"]
+    reject(action="confirm_negative", expected_work_revision=version)
+    reject(action="flag", expected_work_revision=blank)
+    verified = other.review(*ids, action="verify", expected_work_revision=version)
+    reject(action="exclude", expected_work_revision=version, comment="stale")
+    assert verified["work_state"] == "verified"
+    changed = service.save_annotation(*ids, {"shapes": [{**box, "label": "dent"}]})
+    assert changed["work_state"] == "labeled" and not changed["review_negative"]
+    with pytest.raises(ServiceError) as bad:
+        service.review(*ids, action="exclude", expected_work_revision=changed["work_revision"], comment="  ")
+    assert bad.value.status == 400
+    other.review(*ids, action="exclude", expected_work_revision=changed["work_revision"], comment="defocus")
+    Image.new("RGB", (32, 24), "purple").save(folder / "panel-a.png")
+    assert service.workspace(manifest)["items"][0]["work_state"] == "excluded"
+    reject(status="pending", clear_record=True)
+    reject(status="approved")
+    excluded = service.item_detail(*ids)
+    reject(action="verify", expected_work_revision=excluded["work_revision"])
+    assert excluded["item"]["work_reason"] == "defocus"
+    reset = service.review(*ids, action="reset", expected_work_revision=excluded["work_revision"])
+    assert reset["work_state"] == "labeled" and reset["work_reason"] == ""
+
+
+@pytest.mark.parametrize("problem", ["annotation", "review", "image", "readonly", "symlink"])
+def test_rev_02a_no_writes_on_unsafe_inputs(service_and_dataset, problem):
+    service, folder, created = service_and_dataset
+    manifest = created["manifest_id"]
+    ids = manifest, manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    review = folder / "panel-a.png.review.json"
+    if problem == "annotation":
+        (folder / "panel-a.json").write_text("{")
+    elif problem == "review":
+        review.write_text("[null]")
+    elif problem == "image":
+        (folder / "panel-a.png").write_bytes(b"broken")
+    elif problem == "symlink":
+        target = folder / "other.json"
+        target.write_text('{"status":"pending"}')
+        review.symlink_to(target)
+    else:
+        review.write_text('{"status":"pending"}')
+        review.chmod(0o444)
+    detail = service.item_detail(*ids)
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    for kwargs in ({"action": "flag", "expected_work_revision": detail["work_revision"]},
+                   {"status": "pending", "clear_record": True}, {"status": "approved", "negative": True}):
+        with pytest.raises(ServiceError) as exc:
+            service.review(*ids, **kwargs)
+        assert exc.value.status in (403, 409)
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+
+
+def test_rev_02a_rechecks_grant_and_version_after_fsync(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "app"))
+    folder = (tmp_path / "images").resolve()
+    folder.mkdir()
+    Image.new("RGB", (20, 20)).save(folder / "sample.png")
+    grants = {"picked": {"path": str(folder)}}
+    service = AnnotationService(folder_grant_resolver=grants.get)
+    manifest = service.create_dataset({"folder_grant_id": "picked"})["manifest_id"]
+    ids = manifest, manifest_db.get_manifest_items(service.db_path, manifest)[0]["item_id"]
+    revision = service.item_detail(*ids)["work_revision"]
+    review = folder / "sample.png.review.json"
+    grants.clear()
+    with pytest.raises(ServiceError) as denied:
+        service.review(*ids, action="confirm_negative", expected_work_revision=revision)
+    assert denied.value.status == 403 and not review.exists()
+    grants["picked"] = {"path": str(folder)}
+    sync = os.fsync
+
+    def replace_review(fd):
+        sync(fd)
+        review.write_bytes(b'{"status":"rejected","comment":"other"}')
+
+    monkeypatch.setattr(os, "fsync", replace_review)
+    with pytest.raises(ServiceError) as raced:
+        service.review(*ids, action="confirm_negative", expected_work_revision=revision)
+    assert raced.value.status == 409
+    assert json.loads(review.read_bytes())["comment"] == "other"
+    assert not list(folder.glob("*.tmp"))
+
+
+def test_geo_04a_obb_round_trip_and_atomic_rejections(annotation_endpoint):
+    request, source = annotation_endpoint
+    path = source / "panel-a.json"
+    obb = {"shape_type": "polygon", "label": "dent", "flags": {"annotation_obb": True, "manual": True},
+           "points": [[12, 2], [20, 8], [17, 12], [9, 6]], "score": 0.6}
+    assert request("PUT", {"shapes": [obb]}, match=json.dumps(request("GET")[1]["revision"]))[0] == 200
+    doc = request("GET")[1]
+    assert doc["annotation"]["shapes"] == [obb]
+    before = hashlib.sha256(path.read_bytes()).digest(), path.stat().st_ino
+    for change in [{"points": obb["points"][::-1]}, {"points": obb["points"][:3]},
+                   {"points": [[1, 1], [20, 1], [20, 10], [1.003, 10]]},
+                   {"points": [[1, 1], [20, 1], [20.01, 10], [1.01, 10]]},
+                   {"shape_type": "rectangle", "points": [[1, 1], [3, 3]]},
+                   {"points": [[1, 1], [20, 1], [20, 10], [1, 10], [1, 1]]}]:
+        status, error, _ = request("PUT", {"shapes": [{**obb, **change}]}, match=json.dumps(doc["revision"]))
+        assert status == 422 and "第 1 個物件" in error["error"]
+        assert (hashlib.sha256(path.read_bytes()).digest(), path.stat().st_ino) == before
+
+
+@pytest.mark.parametrize("case",json.loads((Path(__file__).parents[1]/"web/src/geometryCases.json").read_text()))
+def test_geo_05a_shared_cases(service_and_dataset,case):
+    service,source,created=service_and_dataset
+    manifest=created["manifest_id"]
+    item=manifest_db.get_manifest_items(service.db_path,manifest)[0]["item_id"]
+    shape={"shape_type":case["kind"],"points":case["points"],"label":"tip"}
+    if case["valid"]:
+        service.save_annotation(manifest,item,{"shapes":[shape]})
+        assert service.item_detail(manifest,item)["annotation"]["shapes"]==[shape]
+    else:
+        with pytest.raises(ServiceError) as error:
+            service.save_annotation(manifest,item,{"shapes":[shape]})
+        assert error.value.status==422 and not (source/"panel-a.json").exists()

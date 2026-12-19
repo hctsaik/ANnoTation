@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState, type DragEvent } from "react";
-import { api } from "./api";
+import { ModelPrefetch } from "./modelPrefetch";
+import { defaults, ExtensionParameters, type Parameters } from "./ExtensionParameters";
+import type { Region } from "./StudioControls";
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
+import { api, recipePermits, type SavedRecipe } from "./api";
 import { isNativeAppHost, pickModelFile, pickPythonInterpreter, pickPythonScript, supportsNativeFolderPicker } from "./host";
-import { MODEL_BATCH_SIZE, mergeModelLabelMapping, modelApplyRequest, modelRowCanApply, proposedLabels, type ModelApplyResult, type ModelOverlay, type ModelPreview, type ModelPreviewRequest, type ModelSetup, type ModelTask, type PreviewItem, type QueueModelPreviewRequest } from "./modelPreview";
+import { candidateRequest, decideCandidates, suggestions, type Decision, type Decisions, type PredictionSummary, type PredictionRun, MODEL_BATCH_SIZE, mergeModelLabelMapping, modelApplyRequest, modelRowCanApply, proposedLabels, type ModelApplyResult, type ModelOverlay, type ModelPreview, type ModelPreviewRequest, type ModelSetup, type ModelTask, type PreviewItem, type QueueModelPreviewRequest } from "./modelPreview";
 import { forgetModel, readRecentModels, recentModelKey, rememberModel } from "./recentModels";
 import pythonExample from "./samples/annotation_adapter.py?raw";
 import classificationExample from "./samples/classification_adapter.py?raw";
@@ -9,10 +12,16 @@ import type { Item } from "./types";
 import "./model-inspector.css";
 
 type Props = {
+  documentVersion?:string;
+  recipes?:SavedRecipe[];
+  onRecipes?:(value:SavedRecipe[])=>void;
+  access?:import("./ExtensionPanel").ExtensionAccessList;
+  region?: Region | null;
+  lockedLabels?: ReadonlySet<string>;
   manifestId: string;
   selectedId: string;
   items: Item[];
-  datasetItems: readonly Pick<Item, "item_id">[];
+  datasetItems: readonly Pick<Item, "item_id" | "shape_count">[];
   labels: string[];
   classificationLabels: string[];
   busy: boolean;
@@ -29,7 +38,7 @@ type Props = {
 const STATUS = { ready: "可套用", empty: "無預測", skipped: "已略過", error: "失敗" };
 const EXAMPLE_URL = `data:text/plain;charset=utf-8,${encodeURIComponent(pythonExample)}`;
 const CLASSIFICATION_EXAMPLE_URL = `data:text/plain;charset=utf-8,${encodeURIComponent(classificationExample)}`;
-const PROVIDER_NAMES = { yolo: "YOLO", classifier: "PyTorch", python: "Python" };
+const PROVIDER_NAMES = { yolo: "YOLO", classifier: "PyTorch", python: "Python", extension:"預測外掛" };
 const PROVIDER_FILE_PURPOSES = { yolo: "model", classifier: "classifier", python: "script" } as const;
 type PreviewStatus = PreviewItem["status"];
 type DatasetRunControl = { stopRequested: boolean; departed: boolean };
@@ -50,7 +59,12 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "本機推論服務發生錯誤。";
 }
 
-export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels, classificationLabels, busy, dirty, readOnly, setBusy, queuePreviewRequest, onQueuePreviewHandled, onApplied, onSelectItem, onOverlayChange }: Props) {
+export function ModelPanel({ documentVersion, recipes=[], onRecipes, access, region, lockedLabels, manifestId, selectedId, items, datasetItems, labels, classificationLabels, busy, dirty, readOnly, setBusy, queuePreviewRequest, onQueuePreviewHandled, onApplied, onSelectItem, onOverlayChange }: Props) {
+  const [auto,setAuto]=useState(false);
+  const [autoStatus,setAutoStatus]=useState("");
+  const [retryAuto,setRetryAuto]=useState(0);
+  const [prefetch]=useState(()=>new ModelPrefetch<ModelPreview>());
+  const order=useRef({key:"",generation:0});
   const [provider, setProvider] = useState<ModelSetup["provider"]>("yolo");
   const [task, setTask] = useState<ModelTask>("detection");
   const [modelPath, setModelPath] = useState("");
@@ -61,7 +75,11 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
   const [recentModels, setRecentModels] = useState(readRecentModels);
   const [environmentOpen, setEnvironmentOpen] = useState(false);
   const [trusted, setTrusted] = useState(false);
+  const [iou,setIou]=useState<number|null>(null);
+  const nms=provider==="yolo" && task==="detection";
   const [confidence, setConfidence] = useState(0.25);
+  const [floor, setFloor] = useState<number | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [existingPolicy, setExistingPolicy] = useState<ModelPreviewRequest["existing"]>("skip");
   const [includeApproved, setIncludeApproved] = useState(false);
   const [scope, setScope] = useState<"single" | "filtered" | "page">("single");
@@ -95,37 +113,154 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
   const batchItems = items.slice(page * MODEL_BATCH_SIZE, (page + 1) * MODEL_BATCH_SIZE);
   const previewIds = scope === "single" ? (selectedId ? [selectedId] : [])
     : scope === "page" ? queuePageIds : batchItems.map((item) => item.item_id);
-  const selectedRows = preview?.items.filter((item) => checkedIds.includes(item.item_id)) ?? [];
-  const unresolved = new Set(selectedRows.flatMap(proposedLabels).filter((label) => !mapping.has(label)));
+  const [decisions,setDecisions]=useState<Decisions>({});
+  const [focused,setFocused]=useState("");
+  const [whole,setWhole]=useState(false);
+  const individual=!!preview?.run_id && !whole;
+  const request=individual ? candidateRequest(preview!,decisions,mapping) : null;
+  const [kept, setKept] = useState<Record<string, number[]>>({});
+  const [previewRegion, setPreviewRegion] = useState<Region | null>(null);
+  const selectedRows = individual ? preview!.items.filter(r=>request?.item_ids.includes(r.item_id)).map(r=>({
+    ...r,predictions:r.predictions.filter(c=>request!.selected_candidate_ids![r.item_id].includes(String(c.candidate_id)))
+  })) : preview?.items.filter(item => checkedIds.includes(item.item_id)).flatMap(item => {
+    const indices = kept[item.item_id];
+    if (!indices) return [item];
+    return indices.length ? [{ ...item, predictions: item.predictions.filter((_, i) => indices.includes(i)) }] : [];
+  }) ?? [];
+  const unresolved = new Set((individual ? preview!.items : selectedRows).flatMap(proposedLabels).filter((label) => !mapping.has(label)));
   const replacingObjects = preview?.existing === "replace" && preview.task === "detection";
   const applyRows = preview ? selectedRows.filter((item) => modelRowCanApply(preview, item, mapping)) : [];
+  const heatmap=preview?.items.find(row=>row.item_id===selectedId && row.heatmap) ? preview.preview_id : undefined;
   const activeRow = preview?.items.find((item) => item.item_id === selectedId && item.status === "ready");
+  const candidateIndices = activeRow && (kept[activeRow.item_id] ?? activeRow.predictions.map((_, i) => i));
+  const candidateSet = new Set(candidateIndices);
   const retryIds = [...(preview?.items ?? []), ...(result?.items ?? [])]
     .filter((item) => item.status === "error").map((item) => item.item_id);
+  const [extensionId,setExtensionId]=useState("");
+  const [params,setParams]=useState<Parameters|null>({});
+  const isExtension=provider==="extension";
+  const grant=isExtension ? access?.[extensionId] : undefined;
+  const plugin=grant?.entry;
+  useEffect(()=>{
+    if (isExtension && extensionId && !plugin) {
+      setExtensionId("");
+      clearPreview(true);
+    }
+  },[plugin,isExtension,extensionId]);
   const isPython = provider === "python";
   const classifies = task === "classification";
   const classificationPreview = (preview?.task ?? task) === "classification" && !preview?.demo;
   const targetLabels = classificationPreview ? classificationLabels : labels;
-  const source = (isPython ? scriptPath : modelPath).trim();
-  const configuredName = isPython ? scriptName : modelName;
+  const source = isExtension ? plugin?.digest ?? "" : (isPython ? scriptPath : modelPath).trim();
+  const configuredName = isExtension ? plugin?.manifest.name ?? "" : isPython ? scriptName : modelName;
   const sourceName = configuredName || source.split(/[\\/]/).at(-1) || source;
   const profile = { provider, task, source, name: configuredName, pythonPath: isPython ? pythonPath.trim() : "", confidence };
   const currentProfileKey = recentModelKey(profile);
   const recentKey = recentModels.some((entry) => recentModelKey(entry) === currentProfileKey) ? currentProfileKey : "";
   const sourceVerification = verification?.key === currentProfileKey ? verification.level : undefined;
   const sourceState = isPython && !trusted ? "untrusted" : sourceVerification ? "verified" : "selected";
-  const setup: ModelSetup = isPython
+  const setup: ModelSetup = isExtension
+    ? { provider,task,extension_id:plugin?.extension_id,digest:plugin?.digest,permit_id:grant?.permit_id,params:params ?? {} }
+    : isPython
     ? { provider, task, script_path: source, model_name: scriptName || undefined, python_path: profile.pythonPath }
     : { provider, task, model_path: source, model_name: modelName || undefined };
-  const canRun = Boolean(source && (!isPython || trusted));
+  const [input,setInput]=useState<SavedRecipe>();
+  const pinned=input && {recipe_id:input.recipe_id,version:input.version,recipe_digest:input.recipe_digest};
+  const permits=input && recipePermits(input.recipe,access);
+  const stale=!!input && !recipes.some(r=>r.recipe_id===input.recipe_id && r.version===input.version && r.recipe_digest===input.recipe_digest);
+  function verifyInput(value:ModelPreview) {
+    if ((value.recipe_digest ?? null)!==(pinned?.recipe_digest ?? null))
+      throw new Error("回傳配方與推論輸入不符，請重新選擇配方。");
+  }
+  const canRun = Boolean(!stale && source && (!isPython || trusted) && (!isExtension || (grant && params)));
   const predictionOptions = {
+    ...(pinned ? {inference_recipe:pinned} : {}),
+    ...(permits && Object.keys(permits).length ? {permits} : {}),
     ...setup,
     ...(isPython ? { trust_local_script: trusted } : {}),
     confidence,
+    ...(nms && iou!==null ? {iou} : {}),
+    ...(floor != null ? {candidate_floor:floor} : {}),
     existing: existingPolicy,
     ...(includeApproved && existingPolicy === "replace" ? { include_approved: true } : {}),
   };
+  const autoModel=JSON.stringify([provider,source,task,profile.pythonPath,grant?.permit_id]);
+  const previousModel=useRef(autoModel);
+  const autoOptions=JSON.stringify(predictionOptions);
+  const orderedIds=JSON.stringify(items.map(item=>item.item_id));
+  const position=items.findIndex(item=>item.item_id===selectedId);
+  const autoBlocked=!canRun || readOnly || existingPolicy==="replace" || !!region;
+  useLayoutEffect(()=>{
+    const changed=previousModel.current!==autoModel;
+    previousModel.current=autoModel;
+    if (!auto || autoBlocked || changed) {
+      prefetch.stop();
+      if(auto) setAuto(false);
+      return;
+    }
+    if (order.current.key!==orderedIds) order.current={key:orderedIds,generation:order.current.generation+1};
+    if (!selectedId || position<0 || busy || dirty || items[position].review_status==="approved") {
+      prefetch.pause();
+      setAutoStatus(dirty ? "草稿尚未儲存，已暫停。" : "目前影像暫不預覽。");
+      return;
+    }
+    const ids=items.slice(position).filter((item,index)=>!index || item.review_status!=="approved")
+      .slice(0,6).map(item=>item.item_id);
+    const controller=new AbortController();
+    const live=()=>!controller.signal.aborted;
+    let expires:number|undefined;
+    const fail=(error:unknown)=>{
+      if(!live()) return;
+      setAutoStatus("自動預覽失敗。"+errorMessage(error));
+      onOverlayChange(null);
+      if([403,409].includes((error as {status?:number})?.status ?? 0)) {
+        prefetch.stop();setAuto(false);setError(errorMessage(error));
+      }
+    };
+    setAutoStatus("正在預覽目前影像…");
+    const start=Date.now();
+    const timer=window.setTimeout(async()=>{
+      try {
+        const data=await api.prefetchContext(manifestId,{...predictionOptions,item_ids:ids},controller.signal);
+        if (!live()) return;
+        if(data.targets[0]?.item_id!==selectedId || data.targets[0].approved) {
+          prefetch.stop();setAutoStatus("已核准或不可用，略過此圖。");return;
+        }
+        const expiry=data.ttl*1000-(Date.now()-start);
+        if(expiry<=0) throw Object.assign(new Error("請重新授權後再預覽。"),{status:403});
+        expires=window.setTimeout(()=>fail(Object.assign(new Error("預覽已過期，請重新啟用。"),{status:403})),Math.min(expiry,14*60000));
+        prefetch.schedule({manifest:manifestId,model_digest:data.model_digest,options:autoOptions,
+          recipe_digest:pinned?.recipe_digest ?? null,generation:order.current.generation,
+          authorization:JSON.stringify([grant?.permit_id,permits,trusted])},data.targets,async target=>{
+            const value=await api.previewModel(manifestId,{...predictionOptions,item_ids:[target.item_id],
+              prefetch:{target,model_digest:data.model_digest}});
+            verifyInput(value);
+            const row=value.items[0];
+            if(value.items.length!==1 || row.item_id!==target.item_id || row.status==="error")
+              throw new Error(row?.message ?? "預覽項目不符。");
+            return value;
+          },{error:fail,cancel:e=>[403,409].includes((e as {status?:number})?.status ?? 0),show:value=>{
+            if(!live()) return;
+            const row=value.items[0];
+            onOverlayChange({manifestId,itemId:selectedId,shapes:row.predictions,heatmap:row.heatmap ? value.preview_id : undefined});
+            setAutoStatus(row.classification ? "唯讀預測 · "+row.classification.label :
+              row.status==="skipped" ? row.message ?? "已略過" : "唯讀預覽 · "+row.predictions.length+" 個建議");
+          }});
+      } catch(error) {fail(error);}
+    },150);
+    return ()=>{
+      controller.abort();window.clearTimeout(timer);window.clearTimeout(expires);
+      prefetch.pause();onOverlayChange(null);
+    };
+  },[auto,autoBlocked,manifestId,selectedId,documentVersion,orderedIds,autoOptions,retryAuto,busy,dirty,onOverlayChange]);
+  useEffect(()=>()=>prefetch.stop(),[prefetch]);
+  function stopAuto() {
+    setAuto(false);prefetch.stop();setAutoStatus("");
+  }
   const previewBlocker = dirty ? "先保存目前標注，即可執行或套用預測。"
+    : stale ? "配方已更新，請重新選擇推論輸入。"
+    : isExtension && !plugin ? "請先到設定的 Python 擴充授權 predict 外掛，再選擇預測外掛。"
+    : isExtension && !params ? "請檢查外掛參數。"
     : !source ? isPython ? "匯入 Python 檔案或輸入原始路徑。" : "匯入模型檔或輸入本機路徑。"
     : !canRun ? "確認信任腳本後即可試跑。"
     : !previewIds.length ? "請選擇要預覽的影像。"
@@ -137,12 +272,28 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
     if (item.status === "ready") readyIds.push(item.item_id);
   }
   const filteredPreviewItems = preview?.items.filter((item) => previewFilter === "all" || item.status === previewFilter);
-  const applyBlocker = dirty ? "保存目前標注後即可套用。"
-    : unresolved.size ? `請對應或略過 ${unresolved.size} 個未對應類別。`
+  const lockedPrediction = !classificationPreview && applyRows.some(row => row.predictions.some(shape => {
+    const label = mapping.get(shape.label);
+    return label != null && lockedLabels?.has(label);
+  }));
+  const applyBlocker = lockedPrediction ? "選取的預測包含已鎖定類別，請取消勾選或先解鎖。"
+    : dirty ? "保存目前標注後即可套用。"
+    : individual && !request ? "請先確認要採納的候選及類別對應。"
+    : !individual && unresolved.size ? `請對應或略過 ${unresolved.size} 個未對應類別。`
     : !readyIds.length ? "本批沒有可套用的建議。"
-    : !checkedIds.length ? "請勾選要套用的影像。"
+    : !individual && !checkedIds.length ? "請勾選要套用的影像。"
     : !applyRows.length ? "已略過所選影像的所有預測類別。"
     : "";
+
+  const activeDecisions=activeRow && decisions.rows?.[activeRow.item_id];
+  const reviewRows=useRef(new Map<string,HTMLInputElement>());
+  function decide(decision:Decision,id?:string) {
+    if (!preview || busy || readOnly || dirty) return;
+    const rows=id && activeRow ? [activeRow] : preview.items;
+    setDecisions(prev=>rows.reduce((state,row)=>decideCandidates(state,preview,row,decision,id),prev));
+  }
+  const previousCount=applyRows.reduce((n,row)=>n+(datasetItems.find(i=>i.item_id===row.item_id)?.shape_count ?? 0),0);
+  const proposalCount=applyRows.reduce((n,row)=>n+(row.classification ? 1 : row.predictions.filter(p=>mapping.get(p.label)).length),0);
 
   useEffect(() => {
     const target = previewHeading.current;
@@ -164,20 +315,38 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
   }, []);
 
   useEffect(() => {
+    if(auto) return;
     if (!activeRow || result || classificationPreview) {
-      onOverlayChange(null);
+      onOverlayChange(heatmap && !result ? {manifestId,itemId:selectedId,shapes:[],heatmap} : null);
       return;
     }
-    const shapes = activeRow.predictions.flatMap((shape) => {
+    const accepted = kept[activeRow.item_id] && new Set(kept[activeRow.item_id]);
+    const shapes = activeRow.predictions.flatMap((shape, index) => {
+      if (individual ? activeDecisions?.[String(shape.candidate_id)]==="reject" : accepted && !accepted.has(index)) return [];
       if (preview?.demo) return [shape];
       const label = mapping.get(shape.label);
       return label === null ? [] : [{ ...shape, label: label ?? shape.label }];
     });
-    onOverlayChange({ manifestId, itemId: activeRow.item_id, shapes, demo: preview?.demo });
+    const review=individual ? {active:focused, decisions:activeDecisions ?? {}, select:(id:string)=>{
+      setFocused(id);
+      reviewRows.current.get(id)?.focus({preventScroll:true});
+      reviewRows.current.get(id)?.scrollIntoView?.({block:"nearest"});
+    }} : undefined;
+    onOverlayChange({ manifestId, itemId: activeRow.item_id, shapes, heatmap, demo: preview?.demo, review });
     return () => onOverlayChange(null);
-  }, [activeRow, classificationPreview, manifestId, mapping, onOverlayChange, preview?.demo, result]);
+  }, [auto, activeRow, selectedId, heatmap, individual, focused, activeDecisions, kept, classificationPreview, manifestId, mapping, onOverlayChange, preview?.demo, result]);
+
+  useEffect(() => {
+    if (previewRegion && region !== previewRegion && !result) clearPreview();
+    if (region && region !== previewRegion) setShowSettings(true);
+  }, [previewRegion, region, result]);
 
   function clearPreview(clearMapping = false) {
+    setKept({});
+    setDecisions({});
+    setFocused("");
+    setWhole(false);
+    setPreviewRegion(null);
     setPreview(null);
     setResult(null);
     setCheckedIds([]);
@@ -206,6 +375,7 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
   }
 
   async function pickModel() {
+    if (isExtension) return;
     try {
       const currentPath = isPython ? scriptPath : modelPath;
       const selected = isNativeAppHost()
@@ -299,6 +469,7 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
       setModelName(selected.source.startsWith("local-model:") ? selected.name : "");
     }
     setConfidence(selected.confidence);
+    setFloor(null);
     if (scope !== "page") setScope("single");
     setExistingPolicy("skip");
     setIncludeApproved(false);
@@ -334,13 +505,18 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
     });
   }
 
-  async function runPreview(itemIds: string[]) {
+  async function runPreview(itemIds: string[], roi?: Region) {
     if (!canRun || dirty || !itemIds.length) return;
+    stopAuto();
     clearPreview();
     await perform(`正在預覽 ${itemIds.length} 張影像…`, async () => {
-      const value = await api.previewModel(manifestId, { ...predictionOptions, item_ids: itemIds });
+      await prefetch.drain();
+      const value = await api.previewModel(manifestId, { ...predictionOptions, item_ids: itemIds,
+        ...(roi ? { roi, existing: "append", include_approved: false } : {}) });
+      verifyInput(value);
+      setPreviewRegion(roi ?? null);
       if (value.items.some((item) => item.status === "ready" || item.status === "empty")) {
-        setRecentModels(rememberModel({ ...profile, name: value.model_name }));
+        if (!isExtension) setRecentModels(rememberModel({ ...profile, name: value.model_name }));
         setVerification({ key: currentProfileKey, level: "tested" });
       }
       const configuredLabels = (value.task ?? task) === "classification" ? classificationLabels : labels;
@@ -369,15 +545,19 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
   });
 
   async function applyPreview() {
-    if (!preview || preview.demo || result || dirty || unresolved.size || !applyRows.length) return;
+    if (!preview || preview.demo || result || busy || dirty || readOnly || applyBlocker || (individual && !request)) return;
     const approvedCount = applyRows.filter((item) => item.overwrites_approved).length;
     const approvedWarning = approvedCount ? `其中 ${approvedCount} 張已核准，套用後會重新列為待審查。` : "";
     const requiresConfirmation = replacingObjects || approvedCount > 0;
-    const operation = replacingObjects ? "並覆蓋既有物件標注？無預測時會清除框選。"
+    const operation = replacingObjects ? `並覆蓋 ${previousCount} 個既有圖形？${individual ? "" : "無預測時會清除框選。"}`
       : "並更換整張影像分類？原有圖形和其他標注資訊會保留。";
     if (requiresConfirmation && !window.confirm(`套用到 ${applyRows.length} 張影像${operation}原標注會保存在本機備份。${approvedWarning}`)) return;
     await perform("套用模型建議…", async () => {
-      const value = await api.applyModel(manifestId, modelApplyRequest(preview, applyRows, mapping));
+      const partial = applyRows.filter(item => kept[item.item_id]);
+      const value = await api.applyModel(manifestId, request ?? {
+        ...modelApplyRequest(preview, applyRows, mapping),
+        ...(partial.length ? { prediction_indices: Object.fromEntries(partial.map(item => [item.item_id, kept[item.item_id]])) } : {}),
+      });
       setResult(value);
       if (value.applied > 0) await onApplied();
     });
@@ -412,6 +592,8 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
     };
     setDatasetRun({ ...report });
     await perform("正在準備整個資料集的推論…", async () => {
+      await prefetch.drain();
+      let continuation: string | undefined;
       let recordedModel = false;
       let awaitingApply = false;
       try {
@@ -419,14 +601,17 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
           const batchIds = ids.slice(offset, offset + MODEL_BATCH_SIZE);
           const batch = `${Math.floor(offset / MODEL_BATCH_SIZE) + 1} / ${Math.ceil(ids.length / MODEL_BATCH_SIZE)}`;
           setProgress(`正在預覽第 ${batch} 批影像…`);
-          const value = await api.previewModel(manifestId, { ...predictionOptions, item_ids: batchIds });
+          const value = await api.previewModel(manifestId, { ...predictionOptions, item_ids: batchIds,
+            ...(continuation ? {continuation_id:continuation} : {}) });
+          verifyInput(value);
+          continuation = value.continuation_id;
           if (control.stopRequested) break;
           if (value.items.length !== batchIds.length || value.items.some((item, index) => item.item_id !== batchIds[index])) {
             throw new Error("本機服務未回傳完整的批次資料。請重新掃描資料集後再試。");
           }
           if (!recordedModel && value.items.some((item) => item.status === "ready" || item.status === "empty")) {
             recordedModel = true;
-            setRecentModels(rememberModel({ ...profile, name: value.model_name }));
+            if (!isExtension) setRecentModels(rememberModel({ ...profile, name: value.model_name }));
             setVerification({ key: currentProfileKey, level: "tested" });
           }
           const targets = (value.task ?? task) === "classification" ? classificationLabels : labels;
@@ -506,19 +691,38 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
             setModelName("");
           }
           setProvider(next);
+          setExtensionId("");
           if (next === "classifier") setTask("classification");
           setExistingPolicy("skip");
           setIncludeApproved(false);
           setTrusted(false);
           clearPreview(true);
-        }}><option value="yolo">Ultralytics YOLO</option><option value="classifier">PyTorch 分類器</option><option value="python">自訂 Python</option></select></label>
-        {provider !== "classifier" && <label className="field-label">推論類型<select aria-label="推論類型" value={task} onChange={(event) => {
+        }}><option value="yolo">Ultralytics YOLO</option><option value="classifier">PyTorch 分類器</option><option value="python">自訂 Python</option><option value="extension">已授權預測外掛</option></select></label>
+        {!isExtension && provider !== "classifier" && <label className="field-label">推論類型<select aria-label="推論類型" value={task} onChange={(event) => {
           setTask(event.target.value as ModelTask);
           setExistingPolicy("skip");
           setIncludeApproved(false);
           clearPreview(true);
         }}><option value="detection">框選與分割</option><option value="classification">整張圖片分類</option></select></label>}
       </div>
+      {isExtension ? <>
+        <label className="field-label">預測外掛<select value={extensionId} aria-label="預測外掛" onChange={event=>{
+          const id=event.target.value;
+          const manifest=access?.[id]?.entry.manifest;
+          setExtensionId(id);
+          setTask(manifest?.task ?? "detection");
+          setParams(defaults(manifest?.parameters ?? {}));
+          setExistingPolicy("skip");
+          setIncludeApproved(false);
+          clearPreview(true);
+        }}>
+          <option value="">選擇預測外掛</option>
+          {Object.values(access ?? {}).filter(({entry})=>entry.manifest.kind==="predict").map(({entry})=>
+            <option key={entry.extension_id} value={entry.extension_id}>{entry.manifest.name} · {entry.digest.slice(0,8)}</option>)}
+        </select></label>
+        {plugin && <ExtensionParameters key={plugin.digest} schema={plugin.manifest.parameters} initial={params ?? undefined}
+          onChange={value=>{setParams(value); clearPreview();}}/>}
+      </> : <>
       <div className="model-file-drop" data-dragging={dragging} data-configured={Boolean(source)}
         onDragOver={(event) => {
           event.preventDefault();
@@ -563,6 +767,7 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
         </details>
         <label className="checkbox-row model-check"><input type="checkbox" checked={trusted} onChange={(event) => setTrusted(event.target.checked)} /><span>我信任這個本機腳本並允許執行</span></label>
       </>}
+      </>}
       <div className="model-inference-fields">
         <label className="field-label">推論範圍<select aria-label="推論範圍" value={scope} onChange={(event) => { setScope(event.target.value as typeof scope); setBatchPage(0); clearPreview(); }}>
           <option value="single">目前影像</option><option value="filtered">篩選清單（{items.length} 張）</option>
@@ -572,10 +777,38 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
           {Array.from({ length: batchCount }, (_unused, index) => <option key={index} value={index}>{index * MODEL_BATCH_SIZE + 1}–{Math.min((index + 1) * MODEL_BATCH_SIZE, items.length)} 張</option>)}
         </select></label>}
       </div>
-      <details className="model-contract model-advanced"><summary>推論選項<span className="model-option-value">信心度 {confidence.toFixed(2)}</span></summary>
-        <label className="field-label range-label">最低信心度 <strong>{confidence.toFixed(2)}</strong><input type="range" min="0" max="1" step="0.01" value={confidence} onChange={(event) => {
-          setConfidence(Number(event.target.value)); clearPreview();
-        }} /></label>
+      <label className="field-label">推論輸入
+        <select aria-label="推論輸入" value={stale ? "stale" : input?.recipe_id ?? ""} onChange={event=>{
+          setInput(recipes.find(r=>r.recipe_id===event.target.value));
+          clearPreview();
+        }}>
+          <option value="">原圖</option>
+          {stale && <option value="stale" disabled>版本已變更，請重新選擇</option>}
+          {recipes.map(r=><option value={r.recipe_id} key={r.recipe_id}>{r.recipe.name} · v{r.version}</option>)}
+        </select>
+      </label>
+      {onRecipes && <button type="button" className="text-action" onClick={()=>void perform("更新配方清單…",async()=>{
+        const fresh=await api.enhancements(manifestId);
+        clearPreview();
+        onRecipes(fresh.recipes);
+      })}>更新配方清單</button>}
+      <details className="model-contract model-advanced"><summary>推論選項<span className="model-option-value">收集 {percent(floor ?? confidence)} · 顯示 {percent(confidence)}</span></summary>
+        <label className="field-label range-label">建議顯示門檻 <strong>{percent(confidence)}</strong>
+          <input aria-label="建議顯示門檻" type="range" min="0" max="1" step="0.01" value={confidence} onChange={event=>{
+            const next=Number(event.target.value);
+            setConfidence(next); setFloor(old=>old===null ? null : Math.min(next,old)); clearPreview();
+          }}/></label>
+        <label className="field-label range-label">收集下限 <strong>{percent(floor ?? confidence)}</strong>
+          <input aria-label="收集下限" type="range" min="0" max={confidence} step="0.01" value={floor ?? confidence}
+            onChange={event=>{setFloor(Number(event.target.value)); clearPreview();}}/></label>
+        {nms && <>
+          <label className="checkbox-row"><input type="checkbox" checked={iou!==null}
+            onChange={e=>{setIou(e.target.checked ? .7 : null); clearPreview();}}/>自訂 NMS IoU</label>
+          {iou!==null && <label className="field-label range-label">IoU <strong>{percent(iou)}</strong>
+            <input type="range" aria-label="NMS IoU" min="0" max="1" step="0.01" value={iou}
+              onChange={e=>{setIou(e.target.valueAsNumber); clearPreview();}}/></label>}
+        </>}
+        <p className="model-help">低於顯示門檻的候選只留在紀錄中。這兩個設定不會改變警報規則。</p>
         {classifies ? <label className="checkbox-row model-check"><input type="checkbox" checked={existingPolicy === "replace"} onChange={(event) => {
           setExistingPolicy(event.target.checked ? "replace" : "skip");
           setIncludeApproved(false);
@@ -596,15 +829,27 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
           ? "套用前會確認並備份原標注。沒有預測時會清除既有物件標注。納入的已核准影像會重新列為待審查。"
           : "已核准或已確認為負樣本的影像會略過。"}</p>
       </details>
+      <label className="checkbox-row model-check"><input type="checkbox" checked={auto}
+        disabled={!auto && (autoBlocked || dirty || !selectedId)} onChange={event=>{
+          if(!event.target.checked) {stopAuto();return;}
+          clearPreview();setAuto(true);
+        }}/>自動預覽並預取後 5 張</label>
+      {auto && <div className="model-help"><span role="status">{autoStatus}</span>
+        <button type="button" className="text-action" disabled={dirty} onClick={()=>{prefetch.stop();setRetryAuto(n=>n+1);}}>重試目前影像</button>
+        <button type="button" className="text-action" onClick={stopAuto}>取消預取</button>
+        <p>只顯示建議。手動試跑後才能採納。</p></div>}
       <div className="model-commands">
+        {region && !classifies && <button type="button" className="primary-button model-run"
+          disabled={busy || readOnly || dirty || !canRun || !selectedId}
+          onClick={() => void runPreview([selectedId], region)}>在選取區域預框 · {region[2]-region[0]} × {region[3]-region[1]}（追加）</button>}
         <button ref={previewButton} className="primary-button model-run" type="button" disabled={Boolean(previewBlocker)} aria-describedby={previewBlocker ? "model-run-cue" : undefined} onClick={() => void runPreview(previewIds)}>
           {scope === "single" ? "試跑並預覽此圖" : scope === "page" ? `預覽所選頁面 ${previewIds.length} 張` : `預覽這批 ${previewIds.length} 張`}
         </button>
-        <button className="secondary-button model-run" type="button" disabled={!canRun || dirty || !datasetItems.length} onClick={() => void runDataset()}>
+        <button className="secondary-button model-run" type="button" disabled={auto || !canRun || dirty || !datasetItems.length} onClick={() => void runDataset()}>
           對整個資料集預標注（{datasetItems.length} 張）
         </button>
         {previewBlocker && <p id="model-run-cue" className="model-run-cue">{previewBlocker}</p>}
-        {source && <button className="text-action model-check-button" type="button" onClick={() => void checkSetup()}>檢查模型設定</button>}
+        {source && !isExtension && <button className="text-action model-check-button" type="button" onClick={() => void checkSetup()}>檢查模型設定</button>}
       </div>
     </fieldset>
     {(progress || notice) && <p className="model-status" role="status">{progress || notice}</p>}
@@ -623,6 +868,7 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
         <button className="primary-button model-run" type="button" onClick={closePreview}>設定自己的模型</button>
       </> : <div className="model-preview-meta">
         {preview.model_name !== sourceName && <span className="model-preview-source" title={preview.model_name}>{preview.model_name}</span>}
+        <span title={preview.recipe_digest ?? undefined}>輸入 · {input ? input.recipe.name+" v"+input.version : "原圖"}</span>
         <span className="model-preview-count">{preview.items.length} 張影像</span>
       </div>}
       {!preview.demo && !result && <div className="model-preview-filters" aria-label={preview.items.length > 1 ? "預覽結果篩選" : "預覽結果"} role="group">
@@ -650,7 +896,17 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
           </select>
         </label>)}
       </details>}
-      {!preview.demo && !result && readyIds.length > 1 && <div className="model-batch-selection">
+      {preview.run_id && !preview.demo && !result && <label className="field-label">審閱方式
+        <select disabled={busy || readOnly || dirty} value={whole?"whole":"individual"} onChange={e=>{
+          setWhole(e.target.value==="whole"); setKept({}); setDecisions({}); setFocused("");
+        }}><option value="individual">逐項確認</option><option value="whole">整張套用</option></select>
+      </label>}
+      {individual && !result && readyIds.length>0 && <div className="model-batch-selection">
+        <button type="button" className="text-action" disabled={busy || dirty || readOnly} onClick={()=>decide("accept")}>全部採納</button>
+        <button type="button" className="text-action" disabled={busy || dirty || readOnly} onClick={()=>decide("reject")}>全部拒絕</button>
+        <button type="button" className="text-action" disabled={busy || dirty || readOnly} onClick={()=>decide("pending")}>復原決定</button>
+      </div>}
+      {!individual && !preview.demo && !result && readyIds.length > 1 && <div className="model-batch-selection">
         <span>已勾選 {checkedIds.length} / {readyIds.length} 張</span>
         <button className="text-action" type="button" disabled={busy || readOnly} onClick={() => setCheckedIds(checkedIds.length === readyIds.length ? [] : readyIds)}>
           {checkedIds.length === readyIds.length ? "清除勾選" : "勾選本批可套用"}
@@ -659,7 +915,7 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
       {!preview.demo && !result && <ul className="model-rows" aria-label="預覽影像">
         {filteredPreviewItems?.map((item) => <li key={item.item_id} data-current={selectedId === item.item_id}>
           <div className="model-row">
-            {item.status === "ready" && <input type="checkbox" aria-label={`套用 ${item.name}`} disabled={busy} checked={checkedIds.includes(item.item_id)} onChange={(event) => {
+            {!individual && item.status === "ready" && <input type="checkbox" aria-label={`套用 ${item.name}`} disabled={busy} checked={checkedIds.includes(item.item_id)} onChange={(event) => {
               const checked = event.target.checked;
               setCheckedIds((prior) => checked ? [...prior, item.item_id] : prior.filter((id) => id !== item.item_id));
             }} />}
@@ -667,6 +923,10 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
             <span data-result={item.status}>{item.classification ? `${item.classification.label} · ${Math.round(item.classification.score * 100)}%`
               : item.status === "ready" ? `${item.predictions.length} 個建議` : STATUS[item.status]}</span>
           </div>
+          {item.coverage && <p className="model-help">{coverageDescription(item)}</p>}
+          {item.run_status==="ready" && !item.predictions.length && !item.classification &&
+            <p className="model-help">有候選，未達顯示門檻</p>}
+          {item.history_error && <p role="alert" className="model-error">{item.history_error}</p>}
           {item.classification && item.previous_classification && <p className="model-help">原有分類：{item.previous_classification}</p>}
           {item.overwrites_approved && <p className="model-help">已核准 · 套用後需重新審核</p>}
           {item.message && <p className={item.status === "error" ? "model-error" : "model-help"}>{item.message}</p>}
@@ -674,14 +934,151 @@ export function ModelPanel({ manifestId, selectedId, items, datasetItems, labels
       </ul>}
       {!preview.demo && !result && <>
         {applyBlocker && <p id="model-apply-cue" className="model-run-cue">{applyBlocker}</p>}
+        {individual && activeRow && <fieldset className="candidate-picker" disabled={busy || dirty || readOnly}>
+          <legend>目前影像 · 逐項確認</legend>
+          {suggestions(activeRow).map((c,index)=>{
+            const id=String(c.candidate_id);
+            const state=activeDecisions?.[id] ?? "pending";
+            const label=mapping.get(c.label);
+            const kind="shape_type" in c ? c.shape_type==="polygon" ? "多邊形" : "框" : "分類";
+            return <div key={id} className="decision-row" data-active={focused===id} data-state={state}>
+              <label>
+                <input type="checkbox" aria-label={`採納候選物件 ${index+1} ${c.label}`} checked={state==="accept"}
+                  ref={el=>{if(el) reviewRows.current.set(id,el); else reviewRows.current.delete(id);}}
+                  onFocus={()=>setFocused(id)} onChange={e=>{setFocused(id);decide(e.target.checked?"accept":"pending",id);}}/>
+                <span>{index+1} · {kind} · {c.label} → {label===undefined ? "未對應" : label ?? "略過"}<br/>
+                <small>{percent(c.score)} · {state==="accept" ? "已選" : state==="reject" ? "已拒絕" : "待確認"}</small></span>
+              </label>
+              <button className="text-action" type="button" aria-label={`${state==="pending"?"拒絕":"復原"}候選 ${index+1}`}
+                onClick={()=>{setFocused(id);decide(state==="pending"?"reject":"pending",id);}}>{state==="pending"?"拒絕":"復原"}</button>
+            </div>;
+          })}
+        </fieldset>}
+        {!individual && activeRow && !classificationPreview && !replacingObjects && !preview.demo && !result &&
+          <fieldset className="candidate-picker" disabled={busy || readOnly}>
+            <legend>{previewRegion ? "區域預框" : "目前影像"} · 保留的物件</legend>
+            {activeRow.predictions.map((shape, index) => {
+              const indices = candidateIndices ?? [];
+              return <label key={index}><input type="checkbox" checked={candidateSet.has(index)}
+                aria-label={`保留候選物件 ${index+1} ${shape.label}`}
+                onChange={e => {
+                  const next = e.target.checked ? [...indices, index].sort((a,b) => a-b) : indices.filter(i => i !== index);
+                  setKept({ ...kept, [activeRow.item_id]: next });
+                }} />{index+1} · {shape.label} {typeof shape.score === "number" && Math.round(shape.score*100)+"%"}</label>;
+            })}
+            <small>取消勾選可隱藏並略過物件。套用後可在畫布調整。</small>
+          </fieldset>}
+        {individual && <p className="model-help" aria-live="polite">已選 {applyRows.length} 張 · {proposalCount} 個建議</p>}
+        {replacingObjects && <p className="model-help">將覆蓋 {previousCount} 個既有圖形</p>}
         <button className="primary-button model-run" type="button" disabled={busy || readOnly || Boolean(applyBlocker)} aria-describedby={applyBlocker ? "model-apply-cue" : undefined} onClick={() => void applyPreview()}>
           套用到 {applyRows.length} 張影像
         </button>
       </>}
       {result && <div role="status" className="model-status">已套用 {result.applied} 張（{result.detected} 個{classificationPreview ? "分類" : "建議"}），略過 {result.skipped} 張，失敗 {result.errors} 張。
-        {[...result.items.filter((item) => item.status !== "applied"), ...preview.items.filter((item) => item.status === "error")].map((item) => <div key={item.item_id}>{item.name} · {item.message || (item.status === "error" ? "失敗" : "已略過")}</div>)}
+        <details><summary>逐圖結果</summary>
+          {preview.items.map(item=>{
+            const saved=result.items.find(r=>r.item_id===item.item_id);
+            const status=saved?.status ?? (item.status==="error" ? "error" : "skipped");
+            return <div key={item.item_id}>{item.name} · {status==="applied" ? "已套用" : status==="error" ? "失敗" : "已略過"} {saved?.message ?? item.message}</div>;
+          })}
+        </details>
       </div>}
-      {retryIds.length > 0 && <button className="secondary-button model-run" type="button" disabled={busy || readOnly || dirty || !canRun} onClick={() => void runPreview(retryIds)}>重試 {retryIds.length} 張失敗影像</button>}
+      {Array.from(new Set(retryIds)).map(id=><button type="button" className="text-action" key={id}
+        disabled={busy || dirty || readOnly || !canRun} onClick={()=>void runPreview([id],previewRegion ?? undefined)}>
+        重試 {preview.items.find(i=>i.item_id===id)?.name ?? id}</button>)}
+      {retryIds.length > 1 && <button className="secondary-button model-run" type="button" disabled={busy || readOnly || dirty || !canRun} onClick={() => void runPreview(retryIds, previewRegion ?? undefined)}>重試 {retryIds.length} 張失敗影像</button>}
     </div>}
+    <details className="model-contract model-history" onToggle={e=>setHistoryOpen(e.currentTarget.open)}>
+      <summary>候選紀錄</summary>
+      {historyOpen && <PredictionHistory key={manifestId} manifest={manifestId} item={selectedId}
+        refreshKey={preview?.run_id ?? datasetRun?.processed} disabled={busy || readOnly}
+        labels={labels} classifications={classificationLabels}
+        removed={id=>{if (id===preview?.run_id) clearPreview();}} />}
+    </details>
   </section>;
+}
+
+function percent(value: number | null | undefined) {
+  return value == null ? "未知" : new Intl.NumberFormat("zh-TW",{style:"percent",maximumFractionDigits:10}).format(value);
+}
+
+function coverageDescription(row: Pick<PreviewItem,"candidate_floor"|"coverage">) {
+  const title = {partial:"部分覆蓋",complete:"完整覆蓋",unknown:"覆蓋未知"}[row.coverage ?? "unknown"];
+  return `${title} · 實際下限 ${percent(row.candidate_floor)}`;
+}
+
+function PredictionHistory({manifest,item,refreshKey,disabled,removed,labels,classifications}:{
+  manifest:string; item:string; refreshKey?:string|number; disabled:boolean; removed:(id:string)=>void;
+  labels:string[];classifications:string[];
+}) {
+  const [runs,setRuns]=useState<PredictionSummary[]>([]);
+  const [run,setRun]=useState("");
+  const [row,setRow]=useState<PredictionRun>();
+  const [error,setError]=useState("");
+  const [saving,setSaving]=useState(false);
+  useEffect(()=>{
+    let current=true;
+    api.predictionRuns(manifest).then(({runs})=>{
+      if (!current) return;
+      setRuns(runs);
+      setRun(runs[0]?.run_id ?? "");
+    }).catch(err=>{if(current) setError(errorMessage(err));});
+    return ()=>{current=false;};
+  },[manifest,refreshKey]);
+  useEffect(()=>{
+    if (!run || !item) return;
+    let current=true;
+    setError("");
+    setRow(undefined);
+    api.predictionDetail(manifest,run,item).then(value=>{if(current) setRow(value);})
+      .catch(err=>{if(current) setError(err.status===404 ? "這一批沒有目前影像的紀錄。" : errorMessage(err));});
+    return ()=>{current=false;};
+  },[manifest,run,item]);
+  const detail=row?.run_id===run && row.item_id===item ? row : undefined;
+  const targets=detail?.task==="classification" ? classifications : labels;
+  async function remove() {
+    if (!window.confirm("刪除此批所有影像的候選紀錄？相關預覽會失效，已儲存的標註會保留。")) return;
+    setSaving(true);
+    try {
+      await api.removePredictionRun(manifest,run);
+      const remaining=runs.filter(r=>r.run_id!==run);
+      setRuns(remaining); setRun(remaining[0]?.run_id ?? ""); setError(""); removed(run);
+    } catch(err) { setError(errorMessage(err)); }
+    finally {setSaving(false);}
+  }
+  return <>
+    {error && <p role="status">{error}</p>}
+    {!runs.length && !error && <p>尚無候選紀錄</p>}
+    {runs.length>0 && <label className="field-label">推論批次<select disabled={saving} value={run} onChange={e=>setRun(e.target.value)}>
+      {runs.map(r=><option key={r.run_id} value={r.run_id}>{r.model_id} · {new Date(r.created_at).toLocaleString()} · {r.item_count} 張</option>)}
+    </select></label>}
+    {detail && <>
+      <p>{coverageDescription(detail)} · {detail.status==="ready" ? `${detail.candidates.length} 筆候選` : STATUS[detail.status]}</p>
+      <ol>{detail.candidates.map(c=><li key={c.candidate_id}>{c.label} · {percent(c.score)}</li>)}</ol>
+      {detail.candidates.length>0 && <fieldset disabled={disabled || saving}>
+        <legend>批次類別對應</legend>
+        {Array.from(new Set(detail.candidates.map(c=>c.label))).map(label=>{
+          const mapped=Object.hasOwn(detail.label_map,label) ? detail.label_map[label] : undefined;
+          return <label className="field-label" key={label}>{label}
+            <select value={mapped===null ? "ignore" : mapped===undefined ? "" : "label:"+mapped}
+              onChange={e=>{
+                const label_map={...detail.label_map};
+                if(!e.target.value) delete label_map[label];
+                else label_map[label]=e.target.value==="ignore" ? null : e.target.value.slice(6);
+                setRow({...detail,label_map});
+              }}>
+              <option value="">未對應</option><option value="ignore">略過</option>
+              {(targets.length ? targets : [label]).map(t=><option key={t} value={"label:"+t}>{t}</option>)}
+            </select>
+          </label>;
+        })}
+        <button type="button" className="quiet-button" onClick={async()=>{
+          setSaving(true);
+          try { await api.mapPredictionLabels(manifest,run,detail.label_map); setError("已保存類別對應，原始候選與標註不變。"); }
+          catch(err) { setError(errorMessage(err)); } finally {setSaving(false);}
+        }}>只保存對應</button>
+      </fieldset>}
+    </>}
+    {run && <button type="button" disabled={disabled || saving} className="text-action" onClick={remove}>刪除此批紀錄</button>}
+  </>;
 }

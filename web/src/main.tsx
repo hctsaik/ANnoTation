@@ -1,11 +1,13 @@
+import { CvReviewEditor } from "./CvReviewEditor";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./styles.css";
 import "./annotation-studio.css";
+import "./studio-layout.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    {window.parent !== window && location.hash === "#cv-review" ? <CvReviewEditor /> : <App />}
   </React.StrictMode>,
 );

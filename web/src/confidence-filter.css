@@ -1,0 +1,97 @@
+.confidence-filter {
+  display: grid;
+  container-type: inline-size;
+  container-name: confidence-filter;
+  gap: 6px;
+  min-width: 0;
+  margin: 0 12px 9px;
+  color: var(--control-text);
+  font-size: 12px;
+}
+
+.confidence-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.confidence-filter-row select {
+  flex: 1 1 105px;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 6px;
+  border: 1px solid var(--studio-line);
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--control-text);
+  font-size: 12px;
+}
+
+.confidence-filter-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.confidence-filter-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.confidence-filter-range label { white-space: nowrap; }
+.confidence-filter-range .confidence-filter-number input { width: 4.5em; }
+.confidence-filter-range .confidence-filter-apply { white-space: nowrap; }
+
+/* Keep each bound next to its label in the narrow workbench sidebar. */
+@container confidence-filter (max-width: 340px) {
+  .confidence-filter-range {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+  }
+  .confidence-filter-range > span[aria-hidden="true"] { display: none; }
+  .confidence-filter-range > label:first-child { grid-column: 1; grid-row: 1; }
+  .confidence-filter-range > label:first-child + .confidence-filter-number { grid-column: 2; grid-row: 1; }
+  .confidence-filter-range > label:not(:first-child) { grid-column: 1; grid-row: 2; }
+  .confidence-filter-range > label:not(:first-child) + .confidence-filter-number { grid-column: 2; grid-row: 2; }
+  .confidence-filter-range > .confidence-filter-number { min-width: 0; max-width: 6em; }
+  .confidence-filter-range > .confidence-filter-number input { flex: 1 1 auto; width: 0; }
+  .confidence-filter-range .confidence-filter-apply { grid-column: 3; grid-row: 2; }
+}
+
+.confidence-filter-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--hint-text);
+}
+
+.confidence-filter-number input {
+  width: 5.5em;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 6px;
+  border: 1px solid var(--studio-line);
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--control-text);
+  font: inherit;
+}
+
+.confidence-filter-number input[aria-invalid="true"] { border-color: #b42318; }
+.confidence-filter-summary, .confidence-filter-help { color: var(--hint-text); font-size: 11px; line-height: 1.4; }
+.confidence-filter-help:empty { display: none; }
+.confidence-filter-details { color: var(--hint-text); font-size: 11px; line-height: 1.4; }
+.confidence-filter-details summary { cursor: pointer; }
+.confidence-filter-details p { margin: 4px 0 0; }
+
+/* Keep low-score object counts readable when the image queue is narrow. */
+.annotation-studio .item-meta .queue-confidence {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}

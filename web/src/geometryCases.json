@@ -1,0 +1,14 @@
+[
+  {"kind":"point","points":[[32,24]],"valid":true},
+  {"kind":"point","points":[],"valid":false},
+  {"kind":"point","points":[[1,2],[4,5]],"valid":false},
+  {"kind":"point","points":[[-1,2]],"valid":false},
+  {"kind":"line","points":[[0,0],[32,24]],"valid":true},
+  {"kind":"line","points":[[1,2],[1,2]],"valid":false},
+  {"kind":"line","points":[[1,2],[1,25]],"valid":false},
+  {"kind":"circle","points":[[5,5],[8,9]],"valid":true},
+  {"kind":"circle","points":[[5,5],[5,5]],"valid":false},
+  {"kind":"circle","points":[[5,5],[9,9]],"valid":false},
+  {"kind":"circle","points":[[30,20],[27,20]],"valid":false},
+  {"kind":"circle","points":[[5,23],[5,19]],"valid":false}
+]

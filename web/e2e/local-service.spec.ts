@@ -1,11 +1,11 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const E2E_DIR = dirname(fileURLToPath(import.meta.url));
@@ -109,8 +109,7 @@ test("runs a real local dataset through annotation, review, export, and restart"
   await expect(page.getByRole("navigation", { name: "工作流程" })).toBeVisible();
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: /資料集/ }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Local browser integration");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
 
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await expect(page.getByRole("button", { name: /panel-a\.png/ })).toBeVisible();
@@ -422,8 +421,7 @@ test("imports a local YOLO model through React into app data without exposing it
   await page.goto(`http://127.0.0.1:${servicePort}`);
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Local model import");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
 
   const modelBytes = Buffer.from("small local YOLO model fixture");
@@ -459,7 +457,7 @@ test("recovers from empty imports and supports keyboard editing at desktop and n
   const selectedStage = navigation.getByRole("button", { name: "資料集" });
   const sourcePath = page.getByLabel("資料夾路徑");
   await sourcePath.fill(sourceDir);
-  const create = page.getByRole("button", { name: /建立資料集並開始標注/ });
+  const create = page.getByRole("button", { name: /開啟資料夾並開始標注/ });
   await create.click();
   await expect(page.getByRole("alert")).toContainText("資料夾沒有支援的影像");
   await expect(selectedStage).toHaveAttribute("aria-current", "page");
@@ -558,7 +556,7 @@ test("onboards a model from the demo, browser script picker, and recent settings
   await page.goto(`http://127.0.0.1:${servicePort}`);
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
 
   await page.getByRole("tab", { name: "AI 預標注" }).click();
   const panel = page.getByRole("region", { name: "AI 預標注" });
@@ -596,6 +594,7 @@ test("onboards a model from the demo, browser script picker, and recent settings
   await expect(panel.getByRole("heading", { name: "推論預覽" })).toBeFocused();
   await expect(page.getByLabel("影像清單", { exact: true }).getByRole("button", { name: /target\.png/ })).toHaveAttribute("aria-current", "true");
   await expect(panel.getByRole("list", { name: "預覽影像" })).toContainText("target.png");
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await expect(panel.getByRole("button", { name: "套用到 1 張影像" })).toBeEnabled();
   expect((await readdir(sourceDir)).sort()).toEqual(["sample.png", "target.png"]);
 
@@ -607,6 +606,7 @@ test("onboards a model from the demo, browser script picker, and recent settings
   await expect(trial).toBeDisabled();
   await trust.check();
   await trial.click();
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
   await expect(panel.getByText(/已套用 1 張/)).toBeVisible();
   expect(JSON.parse(await readFile(join(sourceDir, "sample.json"), "utf8")).shapes[0]).toMatchObject({
@@ -641,6 +641,7 @@ test("onboards a model from the demo, browser script picker, and recent settings
   expect(fileRequests).toEqual(["script"]);
   await trust.check();
   await trial.click();
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
   await expect(panel.getByText(/已套用 1 張/)).toBeVisible();
   expect(JSON.parse(await readFile(join(sourceDir, "target.json"), "utf8")).shapes[0].label).toBe("part");
@@ -672,7 +673,7 @@ test("previews and applies a custom Python batch without touching human labels",
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("button", { name: /b\.png/ })).toBeVisible();
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByRole("button", { name: "標籤管理" }).click();
@@ -701,6 +702,7 @@ test("previews and applies a custom Python batch without touching human labels",
   await page.getByRole("tab", { name: "物件" }).click();
   await expect(page.getByLabel("第 1 個框選類別")).toHaveCount(0);
   await page.getByRole("tab", { name: "AI 預標注" }).click();
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
   await expect(panel.getByText(/已套用 1 張/)).toBeVisible();
   await page.getByRole("tab", { name: "物件" }).click();
@@ -711,7 +713,8 @@ test("previews and applies a custom Python batch without touching human labels",
   expect(await readFile(join(sourceDir, "b.png"))).toEqual(PNG_FIXTURE);
   await writeFile(join(temporaryRoot, "my detector.ready"), "");
   await page.getByRole("tab", { name: "AI 預標注" }).click();
-  await panel.getByRole("button", { name: "重試 1 張失敗影像" }).click();
+  await panel.getByRole("button", { name: "重試 c.png" }).click();
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await expect(panel.getByRole("button", { name: "套用到 1 張影像" })).toBeEnabled();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
   await expect(panel.getByText(/已套用 1 張/)).toBeVisible();
@@ -747,7 +750,7 @@ test("confirms and applies a whole-dataset Python run in bounded batches", async
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByRole("button", { name: "標籤管理" }).click();
@@ -818,7 +821,7 @@ test("applies a Python whole-image classifier while preserving geometry and huma
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("button", { name: /b\.png/ })).toBeVisible();
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByRole("button", { name: "標籤管理" }).click();
@@ -849,6 +852,7 @@ test("applies a Python whole-image classifier while preserving geometry and huma
   expect(await readFile(join(sourceDir, "a.json"), "utf8")).toBe(sidecar);
   await page.getByRole("tab", { name: "AI 預標注" }).click();
   await panel.getByLabel(/defective → 整張影像分類/).selectOption("label:NG");
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
   await expect(panel.getByText(/已套用 1 張（1 個分類）/)).toBeVisible();
   await page.getByRole("tab", { name: "物件" }).click();
@@ -899,7 +903,7 @@ torch.jit.trace(Classifier().eval(), example).save(sys.argv[1], _extra_files={"c
   await page.goto(`http://127.0.0.1:${servicePort}`);
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByLabel("分類結果")).toHaveValue("");
   await page.getByRole("tab", { name: "AI 預標注" }).click();
   const panel = page.getByRole("region", { name: "AI 預標注" });
@@ -909,6 +913,7 @@ torch.jit.trace(Classifier().eval(), example).save(sys.argv[1], _extra_files={"c
   await panel.getByRole("button", { name: "試跑並預覽此圖" }).click();
   await expect(panel.getByText("NG · 100%")).toBeVisible();
   expect(JSON.parse(await readFile(sidecar, "utf8"))).toEqual(original);
+  await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
   await expect(panel.getByText(/已套用 1 張（1 個分類）/)).toBeVisible();
   const saved = JSON.parse(await readFile(sidecar, "utf8"));
@@ -968,8 +973,7 @@ test("runs real local YOLO CPU pre-labeling through the NativeApp same-origin Re
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
   await page.getByRole("button", { name: "選擇影像資料夾…" }).click();
   await expect(page.getByLabel("資料夾路徑")).toHaveValue(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Real local YOLO inference");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   expect(await page.evaluate(() => (window as Window & { __nativeAppPickerCalls?: string[][] }).__nativeAppPickerCalls))
     .toEqual([["openDirectory"]]);
@@ -990,6 +994,7 @@ test("runs real local YOLO CPU pre-labeling through the NativeApp same-origin Re
   await expect(page.getByText(/模型預覽：\d+ 個建議/)).toBeVisible({ timeout: 150_000 });
   const sidecarPath = join(sourceDir, imageName.replace(/\.[^.]+$/, ".json"));
   await expect(readFile(sidecarPath)).rejects.toMatchObject({ code: "ENOENT" });
+  await page.getByRole("button", { name: "全部採納", exact:true }).click();
   await page.getByRole("button", { name: "套用到 1 張影像" }).click();
   const completion = page.getByText(/已套用 1 張（\d+ 個建議）/);
   await expect(completion).toBeVisible({ timeout: 150_000 });
@@ -1052,7 +1057,7 @@ test("loads queue thumbnails on scroll, separates duplicate names, and keeps a f
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
 
   const rows = page.locator(".item-list").getByRole("button", { name: /same\.png/ });
   await expect(rows).toHaveCount(2);
@@ -1139,17 +1144,16 @@ test("renders every supported local image format and honors recursive scanning",
   const currentDataset = page.getByRole("combobox", { name: "目前資料集" }).locator("option:checked");
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Recursive image format matrix");
   await page.getByRole("checkbox", { name: "包含子資料夾" }).check();
   await page.getByRole("button", { name: "掃描預覽" }).click();
   const preview = page.getByRole("region", { name: "資料來源掃描結果" });
   await expect(preview.getByRole("status")).toContainText("9 張符合條件");
   await expect(preview).toContainText("nested/nested.jpeg");
   await expect(preview.locator("img")).toHaveCount(9);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
 
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
-  await expect(currentDataset).toHaveText("Recursive image format matrix · 9 張");
+  await expect(currentDataset).toHaveText(`${basename(sourceDir)} · 9 張`);
   for (const name of fileNames.slice(0, 9)) {
     const displayName = name.split(/[\\/]/).pop() ?? name;
     const button = page.getByRole("button", { name: new RegExp(displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
@@ -1167,11 +1171,10 @@ test("renders every supported local image format and honors recursive scanning",
 
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Root-only image format matrix");
   await page.getByRole("checkbox", { name: "包含子資料夾" }).uncheck();
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
-  await expect(currentDataset).toHaveText("Root-only image format matrix · 8 張");
+  await expect(currentDataset).toHaveText(`${basename(sourceDir)} · 8 張`);
   await expect(page.getByRole("button", { name: /root-0\.jpg/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /UPPER\.PNG/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /nested\.jpeg/ })).toHaveCount(0);
@@ -1180,7 +1183,127 @@ test("renders every supported local image format and honors recursive scanning",
   }
 });
 
-test("revisits the first 20 imported source thumbnails without rescanning the dataset", async ({ page }) => {
+test("filters scored objects and restores per-workspace settings after a service port changes", async ({ page }) => {
+  test.setTimeout(60_000);
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-confidence-e2e-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "scored images");
+  await mkdir(sourceDir);
+  const scores = [0.9, 0.2, 0, null, 0.2];
+  const image = await readFile(join(E2E_DIR, "fixtures", "image-format-matrix", "root-2.png"));
+  for (const [index, score] of scores.entries()) {
+    const name = `sample-${index}.png`;
+    await writeFile(join(sourceDir, name), image);
+    const shape = { label: "defect", shape_type: "rectangle", points: [[1, 1], [8, 8]], ...(score === null ? {} : { score }) };
+    await writeFile(join(sourceDir, `sample-${index}.json`), JSON.stringify({ version: "5.5.0", imagePath: name, imageWidth: 16, imageHeight: 12, flags: {}, shapes: [shape] }));
+  }
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集", exact: true }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+  await page.getByRole("button", { name: "篩選與排序" }).click();
+  const filter = page.getByRole("combobox", { name: "物件模型分數" });
+  await expect(filter).toBeEnabled();
+  await filter.selectOption("percentile");
+  await page.getByLabel("最低影像比例").fill("50");
+  await expect(page.getByText("3 張符合條件")).toBeVisible();
+  await expect(page.getByRole("button", { name: /sample-2\.png/ })).toContainText("最低分 0%");
+  await expect(page.getByRole("button", { name: /sample-1\.png/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /sample-4\.png/ })).toBeVisible();
+  const rows = page.locator(".item-list .item-row");
+  await expect(rows.nth(0)).toContainText("sample-2.png");
+  await expect(rows.nth(1)).toContainText("sample-1.png");
+  await page.getByRole("button", { name: "下一張影像" }).click();
+  await expect(page.getByRole("button", { name: /sample-2\.png/ })).toHaveAttribute("aria-current", "true");
+  await filter.selectOption("threshold");
+  const saved = page.waitForResponse((response) => response.url().includes("/confidence-preferences") && response.request().method() === "POST" && response.request().postData()?.includes('"threshold":30') === true);
+  await page.getByLabel("分數門檻").fill("30");
+  expect((await saved).ok()).toBeTruthy();
+  await expect(page.getByText("3 張符合條件")).toBeVisible();
+  await expect(page.getByRole("button", { name: /sample-1\.png/ })).toContainText("1 個低分物件");
+  await stopLocalService();
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("button", { name: "篩選與排序" }).click();
+  await expect(page.getByRole("combobox", { name: "物件模型分數" })).toHaveValue("threshold");
+  await expect(page.getByLabel("分數門檻")).toHaveValue("30");
+  await expect(page.getByText("3 張符合條件")).toBeVisible();
+  const previousWorkspace = await page.getByRole("combobox", { name: "目前資料集" }).inputValue();
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集", exact: true }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+  await expect(page.getByRole("combobox", { name: "目前資料集" })).not.toHaveValue(previousWorkspace);
+  await expect(page.getByRole("combobox", { name: "物件模型分數" })).toHaveValue("threshold");
+  await expect(page.getByLabel("分數門檻")).toHaveValue("30");
+  await page.getByRole("combobox", { name: "物件模型分數" }).selectOption("unscored");
+  await expect(page.getByText("1 張符合條件")).toBeVisible();
+  await expect(page.getByRole("button", { name: /sample-3\.png/ })).toContainText("無物件分數");
+});
+
+test("finds objects in an inclusive custom score range and restores it after restart", async ({ page }) => {
+  test.setTimeout(60_000);
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-score-range-e2e-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "range images");
+  await mkdir(sourceDir);
+  const fixtures: Array<[string, Array<number | null>]> = [
+    ["lower", [0.4]], ["upper", [0.6]], ["mixed", [0.1, 0.55]],
+    ["above", [0.61]], ["unscored", [null]], ["multiple", [0.45, 0.55]], ["exact", [0.5]],
+  ];
+  const image = await readFile(join(E2E_DIR, "fixtures", "image-format-matrix", "root-2.png"));
+  for (const [name, scores] of fixtures) {
+    await writeFile(join(sourceDir, `${name}.png`), image);
+    const shapes = scores.map((score) => ({ label: "defect", shape_type: "rectangle", points: [[1, 1], [8, 8]], ...(score === null ? {} : { score }) }));
+    await writeFile(join(sourceDir, `${name}.json`), JSON.stringify({ version: "5.5.0", imagePath: `${name}.png`, imageWidth: 16, imageHeight: 12, flags: {}, shapes }));
+  }
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集", exact: true }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+  await page.getByRole("button", { name: "篩選與排序" }).click();
+  const filter = page.getByRole("combobox", { name: "物件模型分數" });
+  await expect(filter).toBeEnabled();
+  await filter.selectOption("range");
+  await expect(page.getByLabel("區間下限")).toHaveValue("40");
+  await expect(page.getByLabel("區間上限")).toHaveValue("60");
+  await expect(page.getByText("5 張符合條件")).toBeVisible();
+  await expect(page.getByRole("button", { name: /lower\.png/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /upper\.png/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /mixed\.png/ })).toContainText("區間最低 55%");
+  await expect(page.getByRole("button", { name: /above\.png/ })).toHaveCount(0);
+  await page.getByRole("combobox", { name: "物件分數排序" }).selectOption("lowest");
+  await expect(page.locator(".item-list .item-row").first()).toContainText("lower.png");
+  await page.getByLabel("區間下限").fill("50");
+  await page.getByLabel("區間上限").fill("55");
+  await expect(page.getByText("5 張符合條件")).toBeVisible();
+  const saved = page.waitForResponse((response) => response.url().includes("/confidence-preferences") && response.request().method() === "POST" && response.request().postData()?.includes('"rangeMax":55') === true);
+  await page.getByRole("button", { name: "套用區間" }).click();
+  expect((await saved).ok()).toBeTruthy();
+  await expect(page.getByText("3 張符合條件")).toBeVisible();
+  await expect(page.getByRole("button", { name: /mixed\.png/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /exact\.png/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /multiple\.png/ })).toBeVisible();
+  await stopLocalService();
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("button", { name: "篩選與排序" }).click();
+  await expect(page.getByRole("combobox", { name: "物件模型分數" })).toHaveValue("range");
+  await expect(page.getByLabel("區間下限")).toHaveValue("50");
+  await expect(page.getByLabel("區間上限")).toHaveValue("55");
+  await expect(page.getByText("3 張符合條件")).toBeVisible();
+});
+
+test("keeps recent datasets accessible without an imported image preview", async ({ page }) => {
   test.setTimeout(40_000);
   await stopLocalService();
   temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-imported-preview-e2e-"));
@@ -1199,32 +1322,27 @@ test("revisits the first 20 imported source thumbnails without rescanning the da
   const sourceStage = workflow.getByRole("button", { name: "資料集", exact: true });
   await sourceStage.click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Imported inspection");
   await page.getByRole("button", { name: "掃描預覽" }).click();
   const scan = page.getByRole("region", { name: "資料來源掃描結果" });
   await expect(scan).toContainText("匯入前掃描結果");
   await expect(scan).toContainText("22 張符合條件");
   await expect(scan.locator("img")).toHaveCount(12);
 
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
-  await expect(page.getByRole("combobox", { name: "目前資料集" }).locator("option:checked")).toHaveText("Imported inspection · 22 張");
+  await expect(page.getByRole("combobox", { name: "目前資料集" }).locator("option:checked")).toHaveText("dataset · 22 張");
   await writeFile(join(sourceDir, "panel-00-after.png"), pixels);
 
   await sourceStage.click();
   await page.getByRole("button", { name: "資料來源", exact: true }).click();
-  await page.getByText("預覽已匯入影像", { exact: true }).click();
-  const imported = page.getByRole("region", { name: "已匯入資料集預覽" });
-  await expect(imported).toContainText("Imported inspection · 前 20 張（共 22 張）");
-  await expect(imported.locator("figcaption")).toHaveText(names.slice(0, 20));
-  await expect(imported.locator("figure").first().locator("img")).toBeVisible();
+  await expect(page.getByText("預覽已匯入影像", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /dataset.*22 張/ })).toBeVisible();
 
   await page.getByLabel("資料夾路徑").fill(sourceDir);
   await page.getByRole("button", { name: "掃描預覽" }).click();
   await expect(scan).toContainText("23 張符合條件");
   await expect(scan).toContainText("panel-00-after.png");
-  await expect(imported).toContainText("前 20 張（共 22 張）");
-  await expect(imported.locator("figcaption")).toHaveText(names.slice(0, 20));
+  await expect(page.getByText("預覽已匯入影像", { exact: true })).toHaveCount(0);
 });
 
 test("previews label merge impact before the real service rewrites sidecars", async ({ page }) => {
@@ -1268,8 +1386,7 @@ test("previews label merge impact before the real service rewrites sidecars", as
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Merge impact fixture");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await page.getByRole("button", { name: /panel-a\.png/ }).click();
   await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("scratch");
@@ -1348,7 +1465,7 @@ test("draws a label inherited from a sibling annotation when the workspace has n
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await page.getByLabel("搜尋影像名稱或資料夾").fill("target.png");
   await page.getByRole("button", { name: /target\.png/ }).click();
   const canvas = page.getByLabel("圖片與標注框");
@@ -1421,7 +1538,7 @@ sys.stdout.buffer.write(out.getvalue())
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   const canvas = page.getByLabel("圖片與標注框");
   await expect(canvas).toHaveAttribute("width", "40");
   await expect(canvas).toHaveAttribute("height", "80");
@@ -1474,6 +1591,276 @@ sys.stdout.buffer.write(out.getvalue())
   expect(await readFile(join(sourceDir, "new.jpg"))).toEqual(jpeg);
 });
 
+test("FND-02B keeps a long drag in one undo step and isolates history between images", async ({ page }) => {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-history-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "dataset");
+  await mkdir(sourceDir);
+  for (const name of ["a.png", "b.png"]) await writeFile(join(sourceDir, name), PNG_FIXTURE);
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+  const canvas = page.getByLabel("圖片與標注框");
+  const undo = page.getByRole("button", { name: "復原", exact: true });
+  const redo = page.getByRole("button", { name: "重做", exact: true });
+  const box = page.getByLabel("第 1 個框選類別");
+  await expect(canvas).toBeVisible();
+  const bounds = await canvas.boundingBox();
+  if (!bounds) throw new Error("Cannot locate the annotation canvas");
+  const { x, y, width, height } = bounds;
+  await page.mouse.move(x + width * 0.2, y + height * 0.2);
+  await page.mouse.down();
+  await page.mouse.move(x + width * 0.8, y + height * 0.8, { steps: 30 });
+  await expect(undo).toBeDisabled();
+  await page.mouse.up();
+  await expect(box).toBeVisible();
+  await undo.click();
+  await expect(box).toHaveCount(0);
+  await expect(undo).toBeDisabled();
+  await redo.click();
+  await expect(box).toBeVisible();
+  await page.mouse.move(x + width * 0.5, y + height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(x + width * 0.6, y + height * 0.6);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await undo.click();
+  await expect(box).toHaveCount(0);
+  await redo.click();
+  await page.getByRole("button", { name: "下一張影像" }).click();
+  await expect(page.getByRole("button", { name: /b\.png/ })).toHaveAttribute("aria-current", "true");
+  await expect(canvas).toBeVisible();
+  await expect(undo).toBeDisabled();
+  await expect(redo).toBeDisabled();
+  await canvas.press("Control+z");
+  await expect(box).toHaveCount(0);
+  expect(JSON.parse(await readFile(join(sourceDir, "a.json"), "utf8")).shapes).toHaveLength(1);
+  expect(await readdir(sourceDir)).not.toContain("b.json");
+});
+
+test("FND-02C explains embedded image protection and restores editing on the next image", async ({ page }) => {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-readonly-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "dataset");
+  await mkdir(sourceDir);
+  for (const name of ["a.png", "b.png"]) await writeFile(join(sourceDir, name), PNG_FIXTURE);
+  const sidecar = join(sourceDir, "a.json");
+  await writeFile(sidecar, JSON.stringify({
+    imagePath: "a.png", imageData: PNG_FIXTURE.toString("base64"), shapes: [],
+  }));
+  const digest = async () => createHash("sha256").update(await readFile(sidecar)).digest("hex");
+  const original = await digest();
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+  const add = page.getByRole("button", { name: "新增置中框" });
+  await expect(page.locator(".image-meta .save-state")).toHaveText("唯讀");
+  await expect(page.getByText(/含內嵌影像/)).toBeVisible();
+  await expect(add).toBeDisabled();
+  await page.getByLabel("圖片與標注框").press("Control+s");
+  await page.getByRole("button", { name: "下一張影像" }).click();
+  await expect(page.getByRole("button", { name: /b\.png/ })).toHaveAttribute("aria-current", "true");
+  await expect(add).toBeEnabled();
+  await add.click();
+  await expect(page.getByLabel("第 1 個框選類別")).toBeVisible();
+  expect(await digest()).toBe(original);
+});
+
+function waitForItemDetail(editor: Page) {
+  return editor.waitForResponse((response) =>
+    response.request().method() === "GET" && /^\/api\/manifests\/[^/]+\/items\/[^/]+$/.test(new URL(response.url()).pathname));
+}
+
+function waitForAnnotationWrite(editor: Page) {
+  return editor.waitForResponse((response) =>
+    response.request().method() === "PUT" && response.url().endsWith("/annotation"));
+}
+
+function trackWriteVersions(editor: Page) {
+  const versions: string[] = [];
+  editor.on("request", (request) => {
+    if (request.method() === "PUT" && request.url().endsWith("/annotation")) versions.push(request.headers()["if-match"]);
+  });
+  return versions;
+}
+
+async function openFirstItem(page: Page) {
+  servicePort = await freeLoopbackPort();
+  serviceProcess = await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集" }).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  const initial = waitForItemDetail(page);
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+  const item = await initial;
+  const { revision } = await item.json();
+  expect(revision).toMatch(/^[0-9a-f]{64}$/);
+  return { url: item.url(), revision };
+}
+
+test("FND-02A FND-03A rejects a stale second editor and reopens interleaved shapes after service restart", async ({ page, context }) => {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-interleaved-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "dataset");
+  await mkdir(sourceDir);
+  const image = join(sourceDir, "panel.png");
+  await writeFile(image, PNG_FIXTURE);
+  const imageHash = createHash("sha256").update(await readFile(image)).digest("hex");
+  const sidecar = join(sourceDir, "panel.json");
+  const a = { label: "dent", shape_type: "rectangle", points: [[1, 3], [8, 9]] };
+  const b = { label: "legacy", shape_type: "vendor_curve", points: [[13, 15], [15, 18]], custom: { radius: 3 } };
+  const c = { ...a, points: [[20, 15], [31, 24]], group_id: 0, flags: { verified: true }, score: 0.75, id: "external" };
+  const input = {
+    version: "2.4.0", imagePath: "panel.png", imageWidth: 64, imageHeight: 48, imageData: null,
+    flags: { reviewed: false }, metadata: { lot: "42" }, shapes: [a, b, c],
+  };
+  await writeFile(sidecar, JSON.stringify(input));
+  const { url, revision } = await openFirstItem(page);
+  const other = await context.newPage();
+  const otherWrites = trackWriteVersions(other);
+  const secondRead = waitForItemDetail(other);
+  await other.goto(page.url());
+  const sameItem = await secondRead;
+  expect(sameItem.url()).toBe(url);
+  expect((await sameItem.json()).revision).toBe(revision);
+
+  const select = page.getByRole("button", { name: "選取第 2 個框選" });
+  await select.click();
+  await page.getByLabel("圖片與標注框").press("ArrowRight");
+  const otherSelect = other.getByRole("button", { name: "選取第 2 個框選" });
+  await otherSelect.click();
+  await other.getByLabel("圖片與標注框").press("ArrowLeft");
+  const firstWrite = waitForAnnotationWrite(page);
+  await page.getByRole("button", { name: "保存標注", exact: true }).click();
+  const saved = await firstWrite;
+  expect(saved.status()).toBe(200);
+  expect(saved.request().headers()["if-match"]).toBe(`"${revision}"`);
+  const savedRevision = (await saved.json()).revision;
+  expect(savedRevision).toMatch(/^[0-9a-f]{64}$/);
+  expect(savedRevision).not.toBe(revision);
+  await expect(page.getByText("標注已保存")).toBeVisible();
+  const expected = { ...input, shapes: [a, b, { ...c, points: [[21, 15], [32, 24]] }] };
+  const savedBytes = await readFile(sidecar, "utf8");
+  expect(JSON.parse(savedBytes)).toEqual(expected);
+
+  const staleWrite = waitForAnnotationWrite(other);
+  await other.getByRole("button", { name: "保存標注", exact: true }).click();
+  const rejected = await staleWrite;
+  expect(rejected.url()).toBe(saved.url());
+  expect(rejected.request().headers()["if-match"]).toBe(`"${revision}"`);
+  expect(rejected.status()).toBe(409);
+  await expect(otherSelect).toHaveAttribute("aria-pressed", "true");
+  await expect(other.locator(".save-state")).toHaveText("尚未儲存");
+  await other.getByRole("button", { name: "檢視差異" }).click();
+  const dialog = other.getByRole("dialog", { name: /檢視差異/ });
+  await expect(dialog.getByRole("row", { name: /#3 · 座標/ }).getByRole("cell")).toHaveText([
+    "[[19,15],[30,24]]", "[[21,15],[32,24]]",
+  ]);
+  await dialog.getByRole("button", { name: "重新載入" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("放棄");
+  expect(await readFile(sidecar, "utf8")).toBe(savedBytes);
+  await dialog.getByRole("button", { name: "確認放棄草稿並重新載入" }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(other.locator(".save-state")).toHaveText("已同步");
+  await otherSelect.click();
+  await expect(other.getByRole("group", { name: "選取框位置與尺寸" })).toContainText("X21");
+  await other.close();
+  expect(otherWrites).toEqual([`"${revision}"`]);
+
+  await stopLocalService();
+  serviceProcess = await startLocalService();
+  const detail = waitForItemDetail(page);
+  await page.reload();
+  const restored = await detail;
+  expect(restored.url()).toBe(url);
+  const reopened = await restored.json();
+  expect(reopened.revision).toBe(savedRevision);
+  expect(reopened.annotation.shapes).toEqual(expected.shapes);
+  await select.click();
+  await expect(page.getByRole("group", { name: "選取框位置與尺寸" })).toContainText("X21");
+  expect(await readFile(sidecar, "utf8")).toBe(savedBytes);
+  expect(createHash("sha256").update(await readFile(image)).digest("hex")).toBe(imageHash);
+});
+
+test("FND-03B a failed disk write stays on the image and one manual retry survives restart", async ({ page }) => {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-disk-retry-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "dataset");
+  await mkdir(sourceDir);
+  const images = ["first.png", "second.png", "third.png"];
+  for (const name of images) await writeFile(join(sourceDir, name), PNG_FIXTURE);
+  const originalHash = createHash("sha256").update(PNG_FIXTURE).digest("hex");
+  const sidecar = join(sourceDir, "first.json");
+  const box = { label: "dent", shape_type: "rectangle", points: [[3, 5], [20, 30]] };
+  const input = {
+    version: "2.4.0", imagePath: images[0], imageWidth: 64, imageHeight: 48,
+    imageData: null, flags: { reviewed: true }, shapes: [box],
+  };
+  await writeFile(sidecar, JSON.stringify(input));
+  const { revision } = await openFirstItem(page);
+  const writes = trackWriteVersions(page);
+  const select = page.getByRole("button", { name: "選取第 1 個框選" });
+  const next = page.getByRole("button", { name: "下一張影像" });
+  const coords = page.getByRole("group", { name: "選取框位置與尺寸" });
+  await page.getByRole("checkbox", { name: "自動保存" }).check();
+  await select.click();
+  const mode = (await stat(sourceDir)).mode & 0o777;
+  try {
+    // Only the fixture directory becomes read-only. The service can still read and compare revisions.
+    await chmod(sourceDir, 0o555);
+    await page.getByLabel("圖片與標注框").press("ArrowRight");
+    const failure = waitForAnnotationWrite(page);
+    await next.click();
+    expect((await failure).status()).toBe(500);
+    await expect(page.getByRole("alert")).toContainText("切換圖片前無法保存");
+    await page.waitForTimeout(2000); // Two 900 ms autosave intervals must not trigger a retry.
+    expect(writes).toEqual([`"${revision}"`]);
+    await expect(page.locator(".image-header")).toContainText(images[0]);
+    await expect(page.locator(".save-state")).toHaveText("尚未儲存");
+    await expect(coords).toContainText("X4");
+    const unchanged = await readFile(sidecar, "utf8");
+    expect(unchanged).toBe(JSON.stringify(input));
+    expect(JSON.parse(unchanged)).toEqual(input);
+  } finally {
+    await chmod(sourceDir, mode);
+  }
+
+  const retry = waitForAnnotationWrite(page);
+  await next.click();
+  const success = await retry;
+  expect(success.status()).toBe(200);
+  await expect(page.locator(".image-header")).toContainText(images[1]);
+  await expect(page.locator(".save-state")).toHaveText("已同步");
+  expect(writes).toEqual([`"${revision}"`, `"${revision}"`]);
+  const expected = { ...input, shapes: [{ ...box, points: [[4, 5], [21, 30]] }] };
+  expect(JSON.parse(await readFile(sidecar, "utf8"))).toEqual(expected);
+  await stopLocalService();
+  serviceProcess = await startLocalService();
+  await page.reload();
+  await page.getByRole("button", { name: /first\.png/ }).click();
+  await select.click();
+  await expect(coords).toContainText("X4");
+  expect(JSON.parse(await readFile(sidecar, "utf8"))).toEqual(expected);
+  expect(writes).toHaveLength(2);
+  for (const name of images) {
+    expect(createHash("sha256").update(await readFile(join(sourceDir, name))).digest("hex")).toBe(originalHash);
+  }
+});
+
 test("preserves existing polygons when React saves a rectangle edit", async ({ page }) => {
   test.setTimeout(40_000);
   await stopLocalService();
@@ -1507,8 +1894,7 @@ test("preserves existing polygons when React saves a rectangle edit", async ({ p
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Polygon preservation");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("button", { name: /panel-a\.png/ })).toBeVisible();
 
   await workflow.getByRole("button", { name: "資料集" }).click();
@@ -1628,8 +2014,7 @@ test("imports and edits an LV SHA-addressed handoff through React", async ({ pag
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("LV handoff import");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   const pairContext = page.getByTestId("handoff-review-context");
   await expect(pairContext).toBeVisible();
@@ -1707,8 +2092,7 @@ test("opens a local dataset through the NativeApp same-origin folder bridge", as
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByRole("button", { name: "選擇影像資料夾…" }).click();
   await expect(page.getByLabel("資料夾路徑")).toHaveValue(sourceDir);
-  await page.getByLabel("資料集名稱").fill("NativeApp local dataset");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
 
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await expect(page.getByRole("button", { name: /nativeapp-image\.png/ })).toBeVisible();
@@ -1739,8 +2123,7 @@ test("exports stratified 60/20/20 splits by classification through React", async
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: /資料集/ }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Stratified export verification");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
 
   const seededItemCount = await page.evaluate(async () => {
@@ -1874,8 +2257,7 @@ test("covers rectangle handles, symmetric resize, keyboard editing, zoom, pan, a
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: /資料集/ }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByLabel("資料集名稱").fill("Canvas interaction coverage");
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await page.getByRole("button", { name: /panel-a\.png/ }).click();
 
@@ -2054,6 +2436,402 @@ test("covers rectangle handles, symmetric resize, keyboard editing, zoom, pan, a
   expect(await readPersistedBox()).toEqual(current);
 });
 
+const longEdgeLabel = "inspection-right-edge-" + "long-label-".repeat(8);
+
+function overlayBox(label: string, x: number, y: number, width: number, height: number, score?: number) {
+  return { shape_type: "rectangle", label, points: [[x, y], [x + width, y + height]], score };
+}
+
+async function openOverlayImage(page: Page, width: number, height: number, shapes: ReturnType<typeof overlayBox>[]) {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-overlay-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "images");
+  await mkdir(sourceDir);
+  const python = process.env.ANNOTATION_PYTHON ?? (process.platform === "win32" ? "py" : "python3");
+  const args = !process.env.ANNOTATION_PYTHON && process.platform === "win32" ? ["-3.14"] : [];
+  execFileSync(python, [...args, "-c", `
+import sys
+from PIL import Image, ImageDraw
+image = Image.new("RGB", (int(sys.argv[2]), int(sys.argv[3])), "#31554f")
+if image.size == (320, 240):
+    draw = ImageDraw.Draw(image)
+    for x in (54, 164):
+        draw.ellipse((x, 80, x + 68, 148), fill="#d6b25b")
+image.save(sys.argv[1])
+`, join(sourceDir, "panel.png"), String(width), String(height)], { timeout: 15_000 });
+  await writeFile(join(sourceDir, "panel.json"), JSON.stringify({
+    imagePath: "panel.png", imageWidth: width, imageHeight: height, shapes,
+  }));
+  await openFirstItem(page);
+  const frame = page.locator(".canvas-viewport");
+  const canvas = frame.locator("canvas.annotation-canvas");
+  await expect.poll(() => canvas.evaluate((node: HTMLCanvasElement) =>
+    node.getContext("2d")!.getImageData(0, 0, 1, 1).data[3])).toBe(255);
+  await expect(frame.locator(".canvas-outline-layer")).toHaveAttribute("viewBox", `0 0 ${width} ${height}`);
+  await expect(frame.locator(".canvas-box")).toHaveCount(shapes.length);
+  await frame.scrollIntoViewIfNeeded();
+  return { canvas, frame };
+}
+
+async function zoomOverlay(page: Page, steps: number, expected: string) {
+  await page.locator(".annotation-canvas").focus();
+  for (let index = 0; index < steps; index++) await page.keyboard.press("=");
+  await expect(page.locator(".zoom-controls [aria-live]")).toHaveText(expected);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+}
+
+async function captureOverlay(frame: Locator, name: string) {
+  const path = test.info().outputPath(name + ".png");
+  const image = await frame.screenshot({ path, animations: "disabled", scale: "device" });
+  const { width, height, dpr } = await frame.evaluate((node) => ({
+    width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height, dpr: devicePixelRatio,
+  }));
+  // Check PNG dimensions in device pixels, allowing for outward clipping of fractional edges.
+  expect(Math.abs(image.readUInt32BE(16) - width * dpr)).toBeLessThanOrEqual(2 * dpr);
+  expect(Math.abs(image.readUInt32BE(20) - height * dpr)).toBeLessThanOrEqual(2 * dpr);
+  await test.info().attach(name, { path, contentType: "image/png" });
+}
+
+async function recordOverlayMetrics(name: string, metrics: unknown) {
+  const path = test.info().outputPath(name + ".json");
+  await writeFile(path, JSON.stringify(metrics, null, 2) + "\n");
+  await test.info().attach(name, { path, contentType: "application/json" });
+}
+
+for (const dpr of [1, 2]) {
+  test.describe(`UI-03A at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+    test("aligns captions and outlines at fit, 214% and after pan, then restores original pixels", async ({ page }) => {
+      const boxes = [
+        overlayBox("defect", 50, 76, 76, 76, 0.20), overlayBox("defect", 160, 76, 76, 76, 0.55),
+        overlayBox(longEdgeLabel, 293, 28, 24, 25),
+      ];
+      const { canvas, frame } = await openOverlayImage(page, 320, 240, boxes);
+      expect(await page.evaluate(() => devicePixelRatio)).toBe(dpr);
+      await expect(page.getByLabel("第 3 個框選類別")).toHaveAttribute("title", longEdgeLabel);
+      const captions = frame.locator(".canvas-caption");
+      await expect(captions).toHaveText(["defect 20%", "defect 55%", longEdgeLabel]);
+      async function checkAlignment(stage: string) {
+        const measurement = await canvas.evaluate((node: HTMLCanvasElement, shapes) => {
+          const bounds = node.getBoundingClientRect();
+          const layer = node.parentElement!;
+          const labels = layer.querySelectorAll(".canvas-caption");
+          const edges = layer.querySelectorAll(".canvas-box");
+          const offsets = shapes.flatMap(({ points: [[x, y]] }, index) => {
+            const left = bounds.left + x * bounds.width / node.width;
+            const top = bounds.top + y * bounds.height / node.height;
+            const rect = edges[index].getBoundingClientRect();
+            const caption = labels[index].getBoundingClientRect();
+            // The last caption shifts left to stay inside the image.
+            return [rect.left - left, rect.top - top, caption.bottom - top, ...(index === 2 ? [] : [caption.left - left])];
+          });
+          const right = labels[2].getBoundingClientRect();
+          const first = labels[0].getBoundingClientRect();
+          return {
+            bitmap: [node.width, node.height], displayedWidth: bounds.width,
+            maxError: Math.max(...offsets.map(Math.abs)),
+            fonts: Array.from(labels, (label) => getComputedStyle(label).fontSize),
+            rightInside: right.right <= bounds.right + 1 && right.left >= bounds.left - 1,
+            readable: labels[2].scrollWidth <= labels[2].clientWidth || getComputedStyle(labels[2]).textOverflow === "ellipsis",
+            vector: getComputedStyle(edges[0]).vectorEffect,
+            pointer: document.elementFromPoint(first.left + 4, first.top + 4) === node,
+          };
+        }, boxes);
+        expect(measurement).toMatchObject({
+          bitmap: [320, 240], fonts: ["11px", "11px", "11px"], rightInside: true, readable: true,
+          vector: "non-scaling-stroke", pointer: true,
+        });
+        expect(measurement.maxError).toBeLessThanOrEqual(1);
+        await captureOverlay(frame, `UI-03A-dpr${dpr}-${stage}`);
+        return { stage, ...measurement };
+      }
+      const fit = await checkAlignment("fit");
+      await zoomOverlay(page, 8, "214%");
+      const zoom = await checkAlignment("zoom");
+      expect(zoom.displayedWidth / fit.displayedWidth).toBeCloseTo(1.1 ** 8, 3);
+      const before = await frame.evaluate((node) => [node.scrollLeft, node.scrollTop]);
+      await frame.evaluate((node) => node.scrollTo(55, 100));
+      await expect.poll(() => frame.evaluate((node) => [node.scrollLeft, node.scrollTop])).toEqual([55, 100]);
+      expect(before).not.toEqual([55, 100]);
+      const pan = await checkAlignment("pan");
+      await recordOverlayMetrics(`UI-03A-dpr${dpr}`, [fit, zoom, pan]);
+
+      const first = await frame.locator(".canvas-box").first().boundingBox();
+      if (!first) throw new Error("Missing first overlay rectangle");
+      await page.mouse.click(first.x + 10, first.y + 10);
+      await expect(page.getByRole("button", { name: "選取第 1 個框選" })).toHaveAttribute("aria-pressed", "true");
+      await page.getByText("輔助", { exact: true }).click();
+      await page.getByRole("button", { name: "原圖", exact: true }).click();
+      await expect(canvas).toHaveAccessibleName("原始影像");
+      await expect(frame.locator(".canvas-outline-layer, .canvas-caption-layer")).toHaveCount(0);
+      expect(await canvas.evaluate((node: HTMLCanvasElement) =>
+        Array.from(node.getContext("2d")!.getImageData(50, 76, 1, 1).data))).toEqual([49, 85, 79, 255]);
+      await page.getByRole("button", { name: "標注結果", exact: true }).click();
+      await expect(frame.locator(".canvas-box")).toHaveCount(3);
+      await expect(captions).toHaveText(["defect 20%", "defect 55%", longEdgeLabel]);
+    });
+  });
+}
+
+test("UI-03B reveals incoming captions while panning 250 boxes at nearly 10x, respecting hidden classes", async ({ page }) => {
+  const boxes = Array.from({ length: 250 }, (_, index) => {
+    const label = index === 0 ? "start" : index === 249 ? "finish" : index === 1 || index === 248 ? "hidden" : "defect";
+    return overlayBox(label, 6 + index % 25 * 40, 16 + Math.floor(index / 25) * 60, 28, 29);
+  });
+  const { frame } = await openOverlayImage(page, 1000, 600, boxes);
+  const captions = frame.locator(".canvas-caption-layer");
+  const start = captions.getByText("start", { exact: true });
+  const finish = captions.getByText("finish", { exact: true });
+  const hidden = captions.getByText("hidden", { exact: true });
+  await expect(hidden).toHaveCount(2);
+  await page.locator(".canvas-class-visibility summary").click();
+  const visibility = page.getByLabel("顯示「hidden」", { exact: true });
+  await visibility.uncheck();
+  await expect(frame.locator(".canvas-box")).toHaveCount(248);
+  await zoomOverlay(page, 24, "985%");
+  await frame.evaluate((node) => node.scrollTo(0, 0));
+  await expect(start).toBeInViewport();
+  await expect(finish).toHaveCount(0);
+  await expect(hidden).toHaveCount(0);
+  await captureOverlay(frame, "UI-03B-250-start");
+  await frame.evaluate((node) => node.scrollTo(node.scrollWidth, node.scrollHeight));
+  await expect(finish).toBeInViewport();
+  await expect(start).toHaveCount(0);
+  await expect(hidden).toHaveCount(0);
+  await expect(frame.locator(".canvas-box")).toHaveCount(248);
+  await captureOverlay(frame, "UI-03B-250-finish");
+  // The second hidden box is in this viewport. Revealing it distinguishes hiding from culling.
+  await visibility.check();
+  await expect(hidden).toHaveCount(1);
+  await expect(hidden).toBeInViewport();
+  await expect(frame.locator(".canvas-box")).toHaveCount(250);
+});
+
+test("UI-03B keeps the 8K bitmap at native resolution through maximum zoom", async ({ page }) => {
+  test.setTimeout(60_000);
+  const width = 7680, height = 4320;
+  const { canvas, frame } = await openOverlayImage(page, width, height, [
+    overlayBox("center", 3790, 2130, 100, 60),
+  ]);
+  const sample = () => frame.evaluate((node) => {
+    const buffers = Array.from(node.querySelectorAll("canvas"), (bitmap) => [bitmap.width, bitmap.height]);
+    const image = node.querySelector(".annotation-canvas")!.getBoundingClientRect();
+    const outline = node.querySelector(".canvas-outline-layer")!.getBoundingClientRect();
+    const viewport = node.getBoundingClientRect();
+    const offset = [image.x + image.width / 2 - viewport.x - viewport.width / 2,
+      image.y + image.height / 2 - viewport.y - viewport.height / 2];
+    return { buffers, image: [image.width, image.height], outline: [outline.width, outline.height], offset };
+  });
+  const fit = await sample();
+  await canvas.focus();
+  let maxPixels = 0;
+  // Check every increment and one extra beyond the cap, not just the final frame.
+  for (let step = 0; step < 40; step++) {
+    await page.keyboard.press("=");
+    const { buffers } = await sample();
+    expect(buffers).toEqual([[width, height]]);
+    maxPixels = Math.max(maxPixels, ...buffers.map(([w, h]) => w * h));
+  }
+  await expect(page.locator(".zoom-controls [aria-live]")).toHaveText("4000%");
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  const maximum = await sample();
+  await recordOverlayMetrics("UI-03B-8K", { fit, maximum, maxPixels });
+  expect(fit.buffers).toEqual([[width, height]]);
+  expect(maximum.outline).toEqual(maximum.image);
+  for (const axis of [0, 1]) expect(maximum.image[axis] / fit.image[axis]).toBeCloseTo(40, 2);
+  for (const offset of maximum.offset) expect(Math.abs(offset)).toBeLessThanOrEqual(1);
+  await expect(frame.locator(".canvas-box")).toBeInViewport();
+  await expect(frame.locator(".canvas-caption")).toBeInViewport();
+  await captureOverlay(frame, "UI-03B-8K-max");
+});
+
+async function openNavigationImages(page: Page) {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-navigation-images-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "images");
+  await mkdir(sourceDir);
+  const python = process.env.ANNOTATION_PYTHON ?? (process.platform === "win32" ? "py" : "python3");
+  const args = !process.env.ANNOTATION_PYTHON && process.platform === "win32" ? ["-3.14"] : [];
+  execFileSync(python, [...args, "-c", `
+import os, sys
+from PIL import Image
+for n in range(1, 5):
+    Image.new("RGB", (64, 48), (n * 40, 30, 20)).save(os.path.join(sys.argv[1], str(n) + ".png"))
+`, sourceDir], { timeout: 15_000 });
+  for (const [index, score] of [0.4, 0.45, 0.8, 0.55].entries()) {
+    await writeFile(join(sourceDir, `${index + 1}.json`), JSON.stringify({
+      imagePath: `${index + 1}.png`, imageWidth: 64, imageHeight: 48,
+      shapes: [{ label: "defect", shape_type: "rectangle", points: [[10, 10], [28, 28]], score }],
+    }));
+  }
+  return openFirstItem(page);
+}
+
+async function expectNavigationImage(page: Page, name: string, red: number) {
+  await expect(page.locator(".image-header .crumbs strong")).toHaveText(name);
+  await expect.poll(() => page.locator("canvas.annotation-canvas").evaluate((node: HTMLCanvasElement) =>
+    node.getContext("2d")!.getImageData(0, 0, 1, 1).data[0])).toBe(red);
+}
+
+test("UI-04A reuses decoded neighbours only after version verification and rejects replaced files", async ({ page }) => {
+  const images: string[] = [];
+  page.on("request", (request) => { if (request.url().endsWith("/image")) images.push(request.url()); });
+  // Wait for the actual decode, independent of network and machine speed.
+  await page.addInitScript(() => {
+    const alive = new Set<string>();
+    const decode = HTMLImageElement.prototype.decode;
+    HTMLImageElement.prototype.decode = async function () {
+      await decode.call(this);
+      if (this.naturalWidth !== 64) return;
+      alive.add(this.src);
+      document.documentElement.dataset.decoded = String(alive.size);
+    };
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = (url) => {
+      revoke(url);
+      alive.delete(url);
+      document.documentElement.dataset.decoded = String(alive.size);
+    };
+  });
+  const { url } = await openNavigationImages(page);
+  await expectNavigationImage(page, "1.png", 40);
+  await expect(page.locator("html")).toHaveAttribute("data-decoded", "2");
+  expect(images).toHaveLength(2);
+  const second = waitForItemDetail(page);
+  await page.keyboard.press("n");
+  const secondUrl = (await second).url();
+  await expectNavigationImage(page, "2.png", 80);
+  await expect(page.locator("html")).toHaveAttribute("data-decoded", "3");
+  expect(images.filter((image) => image === secondUrl + "/image")).toHaveLength(1);
+  await cp(join(sourceDir, "4.png"), join(sourceDir, "1.png"));
+  await page.keyboard.press("p");
+  await expectNavigationImage(page, "1.png", 160);
+  expect(images.filter((image) => image === url + "/image")).toHaveLength(3);
+  await page.getByPlaceholder(/搜尋檔名/).fill("1.png");
+  await expect(page.locator("html")).toHaveAttribute("data-decoded", "1");
+  await cp(join(sourceDir, "3.png"), join(sourceDir, "1.png"));
+  await page.getByRole("button", { name: /重新掃描/ }).click();
+  await expectNavigationImage(page, "1.png", 120);
+  await expect(page.locator("html")).toHaveAttribute("data-decoded", "1");
+});
+
+test("UI-04A ignores the first delayed detail after N N P, filtering and switching sources", async ({ page }) => {
+  await openNavigationImages(page);
+  await expectNavigationImage(page, "1.png", 40);
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const intercepted = new Promise<void>((resolve) => { started = resolve; });
+  let finished!: () => void;
+  const delivered = new Promise<void>((resolve) => { finished = resolve; });
+  await page.route(/\/api\/manifests\/[^/]+\/items\/[^/]+$/, async (route) => {
+    const response = await route.fetch();
+    started();
+    await hold;
+    await route.fulfill({ response });
+    finished();
+  }, { times: 1 });
+  try {
+    await page.keyboard.press("n");
+    await intercepted;
+    await expect(page.locator("canvas.annotation-canvas")).toHaveCount(0);
+    const third = waitForItemDetail(page);
+    await page.keyboard.press("n");
+    expect((await (await third).json()).item.name).toBe("3.png");
+    await page.keyboard.press("p");
+    await expectNavigationImage(page, "2.png", 80);
+    await page.getByPlaceholder(/搜尋檔名/).fill("4.png");
+    await expect(page.getByText("篩選之外")).toBeVisible();
+    const other = join(temporaryRoot, "other");
+    await mkdir(other);
+    await cp(join(sourceDir, "4.png"), join(other, "2.png"));
+    await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集", exact: true }).click();
+    await page.getByLabel("資料夾路徑").fill(other);
+    await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
+    await expectNavigationImage(page, "2.png", 160);
+  } finally {
+    release();
+  }
+  await delivered;
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expectNavigationImage(page, "2.png", 160);
+  await expect(page.locator(".image-meta")).toContainText("0 個圖形");
+  await expect(page.locator(".canvas-box")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("UI-04A retries corrupt prefetch on manual open and recovers a failed foreground decode", async ({ page }) => {
+  let reads = 0;
+  let original!: Buffer;
+  const corrupt = Buffer.from("broken png");
+  const prefetched = page.waitForResponse((response) => response.url().endsWith("/image") &&
+    response.headers()["content-length"] === String(corrupt.length));
+  await page.route("**/image", async (route) => {
+    ++reads;
+    if (reads === 2) {
+      const file = join(sourceDir, "2.png");
+      original = await readFile(file);
+      await writeFile(file, corrupt);
+      const response = await route.fetch();
+      expect(await response.body()).toEqual(corrupt);
+      return route.fulfill({ response });
+    }
+    await route.continue();
+  });
+  await openNavigationImages(page);
+  await expectNavigationImage(page, "1.png", 40);
+  expect(await (await prefetched).finished()).toBeNull();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.locator(".item-row").filter({ hasText: "2.png" }).click();
+  await expect(page.getByRole("button", { name: "重新載入影像" })).toBeVisible();
+  expect(reads).toBe(3);
+  await expect(page.locator("canvas.annotation-canvas")).toHaveCount(0);
+  await writeFile(join(sourceDir, "2.png"), original);
+  await page.getByRole("button", { name: "重新載入影像" }).click();
+  await expectNavigationImage(page, "2.png", 80);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("UI-04B keeps the outside image until saved, jumps to the first match and never escapes an empty queue", async ({ page }) => {
+  await openNavigationImages(page);
+  await expectNavigationImage(page, "1.png", 40);
+  await page.getByRole("button", { name: "篩選與排序" }).click();
+  await page.getByRole("combobox", { name: "物件模型分數" }).selectOption("range");
+  await page.getByLabel("區間下限").fill("45");
+  await page.getByLabel("區間上限").fill("55");
+  await page.getByRole("button", { name: "套用區間" }).click();
+  await expect(page.getByText("2 張符合條件")).toBeVisible();
+  await expect(page.getByText("篩選之外")).toBeVisible();
+  await expectNavigationImage(page, "1.png", 40);
+  const jump = page.getByRole("button", { name: "前往首張符合影像" });
+  await expect(jump).toBeVisible();
+  await page.getByRole("button", { name: /新增置中框/ }).click();
+  await page.route("**/annotation", (route) => route.fulfill({ status: 503, json: { error: "模擬保存失敗" } }), { times: 1 });
+  await jump.click();
+  await expect(page.getByRole("alert")).toContainText("模擬保存失敗");
+  await expectNavigationImage(page, "1.png", 40);
+  await expect(page.getByText("尚未儲存")).toBeVisible();
+  const saved = waitForAnnotationWrite(page);
+  await jump.click();
+  expect((await saved).ok()).toBeTruthy();
+  await expectNavigationImage(page, "2.png", 80);
+  await expect(page.locator(".image-navigator")).toContainText("1 / 2");
+  await page.keyboard.press("n");
+  await expectNavigationImage(page, "4.png", 160);
+  await page.getByPlaceholder(/搜尋檔名/).fill("no-image");
+  await expect(page.locator(".item-row")).toHaveCount(0);
+  await expect(jump).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "下一張影像" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "上一張影像" })).toBeDisabled();
+  await page.locator("canvas.annotation-canvas").focus();
+  for (const key of ["n", "p", "j", "k", "Shift+n"]) await page.keyboard.press(key);
+  await expectNavigationImage(page, "4.png", 160);
+});
+
 test("saves before dataset or stage changes, and keeps a draft when saving fails", async ({ page }) => {
   test.setTimeout(60_000);
   await stopLocalService();
@@ -2074,11 +2852,10 @@ test("saves before dataset or stage changes, and keeps a draft when saving fails
   await page.goto(`http://127.0.0.1:${servicePort}`);
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   const dataset = page.getByLabel("目前資料集");
-  for (const [index, name] of ["第一個資料集", "第二個資料集"].entries()) {
+  for (const [index, name] of ["first source", "second source"].entries()) {
     await workflow.getByRole("button", { name: /資料集/ }).click();
     await page.getByLabel("資料夾路徑").fill(sources[index]);
-    await page.getByLabel("資料集名稱").fill(name);
-    await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+    await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
     await expect(dataset.locator("option:checked")).toContainText(name);
   }
 
@@ -2106,9 +2883,9 @@ test("saves before dataset or stage changes, and keeps a draft when saving fails
       await route.continue();
     }
   });
-  await dataset.selectOption({ label: "第一個資料集 · 1 張" });
+  await dataset.selectOption({ label: "first source · 1 張" });
   await expect(page.getByText("切換資料集前無法保存：模擬保存失敗")).toBeVisible();
-  await expect(dataset.locator("option:checked")).toContainText("第二個資料集");
+  await expect(dataset.locator("option:checked")).toContainText("second source");
   await expect(page.getByLabel("第 1 個框選類別")).toBeVisible();
   await expect(page.getByText("尚未儲存")).toBeVisible();
 
@@ -2118,12 +2895,12 @@ test("saves before dataset or stage changes, and keeps a draft when saving fails
   expect(await unloadWasBlocked()).toBe(true);
 
   failSave = false;
-  await dataset.selectOption({ label: "第一個資料集 · 1 張" });
+  await dataset.selectOption({ label: "first source · 1 張" });
   await expect(page.locator(".image-header")).toContainText("first-image.png");
   expect(JSON.parse(await readFile(join(sources[1], "second-image.json"), "utf8")).shapes).toHaveLength(1);
   expect(await unloadWasBlocked()).toBe(false);
 
-  await dataset.selectOption({ label: "第二個資料集 · 1 張" });
+  await dataset.selectOption({ label: "second source · 1 張" });
   await expect(page.locator(".image-header")).toContainText("second-image.png");
   await expect(page.getByLabel("第 1 個框選類別")).toBeVisible();
   await drawBox(0.5);
@@ -2154,7 +2931,7 @@ test("next and previous stay in annotation and review filters across list pages"
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: /資料集/ }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   const row = (file: string) => page.getByRole("button", { name: new RegExp(`${file}\\.png`) });
   await expect(page.getByLabel("圖片與標注框")).toBeVisible();
   await workflow.getByRole("button", { name: "資料集", exact: true }).click();
@@ -2169,6 +2946,7 @@ test("next and previous stay in annotation and review filters across list pages"
   await row("part-01").click();
   await expect(imageHeader).toContainText("part-01.png");
   await page.getByLabel("目前類別").selectOption("dent");
+  await page.getByRole("button", { name: "篩選與排序" }).click();
   const statusFilter = page.getByLabel("影像篩選", { exact: true });
   await statusFilter.selectOption("pending");
   await expect(row("part-02")).toHaveCount(0);
@@ -2193,12 +2971,14 @@ test("next and previous stay in annotation and review filters across list pages"
   await expect(search).toBeFocused();
   await search.fill("does-not-exist");
   await page.getByLabel("分類篩選").selectOption("unclassified");
-  await page.getByLabel("AI 信心度").selectOption("low");
+  const scoreFilter = page.getByRole("combobox", { name: "物件模型分數" });
+  await scoreFilter.selectOption("threshold");
+  await expect(scoreFilter).toHaveValue("threshold");
   await page.getByRole("button", { name: "清除全部篩選" }).click();
   await expect(search).toHaveValue("");
   await expect(statusFilter).toHaveValue("all");
   await expect(page.getByLabel("分類篩選")).toHaveValue("all");
-  await expect(page.getByLabel("AI 信心度")).toHaveValue("all");
+  await expect(scoreFilter).toHaveValue("all");
   await expect(page.locator(".pagination")).toContainText("1 / 2");
 
   await workflow.getByRole("button", { name: /審核/ }).click();
@@ -2238,7 +3018,7 @@ test("rapid review follows a large filtered queue and protects notes when a deci
   const workflow = page.getByRole("navigation", { name: "工作流程" });
   await workflow.getByRole("button", { name: "資料集" }).click();
   await page.getByLabel("資料夾路徑").fill(sourceDir);
-  await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+  await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   await expect(page.getByRole("heading", { name: "標注工作台" })).toBeVisible();
   await workflow.getByRole("button", { name: "審核" }).click();
   await page.getByRole("button", { name: "逐張審核" }).click();
@@ -2385,15 +3165,14 @@ test("keeps an analysis slice through preview, review, restart, and exact CSV ex
   async function importFolder(path: string, name: string) {
     await workflow.getByRole("button", { name: "資料集", exact: true }).click();
     await page.getByLabel("資料夾路徑").fill(path);
-    await page.getByLabel("資料集名稱").fill(name);
     const workspace = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/workspace" && response.ok());
-    await page.getByRole("button", { name: /建立資料集並開始標注/ }).click();
+    await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
     await expect(dataset.locator("option:checked")).toContainText(name);
     return (await workspace).json() as Promise<{ items: Array<{ item_id: string; name: string }> }>;
   }
 
-  await importFolder(otherSource, "Other");
-  const { items } = await importFolder(sourceDir, "Analysis test");
+  await importFolder(otherSource, "other source");
+  const { items } = await importFolder(sourceDir, "analysis source");
   await workflow.getByRole("button", { name: "審核", exact: true }).click();
   await page.getByRole("button", { name: "逐張審核" }).click();
   const queue = page.getByLabel("影像清單", { exact: true });
@@ -2406,8 +3185,22 @@ test("keeps an analysis slice through preview, review, restart, and exact CSV ex
   const samples = analysis.getByRole("table", { name: "影像樣本" });
   await expect(samples.getByRole("row")).toHaveCount(8);
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.scrollTo(0, 0));
   await expect(analysis.getByRole("button", { name: "審核這批影像" })).toBeVisible();
+  await expect(samples.getByRole("button", { name: /預覽影像/ }).first()).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await analysis.getByRole("button", { name: "看分布" }).click();
+  await expect(analysis.getByRole("heading", { name: "資料分布", exact: true })).toBeFocused();
+  const classes = analysis.getByRole("region", { name: "標籤分布" });
+  const classSearch = classes.getByRole("searchbox", { name: "搜尋標籤分布" });
+  await classSearch.fill("DENT");
+  await expect(samples.getByRole("row")).toHaveCount(8);
+  await classes.getByRole("button", { name: "dent 1 張影像" }).click();
+  await expect(analysis.getByRole("heading", { name: "影像樣本" })).toBeFocused();
+  await expect(samples.getByRole("row")).toHaveCount(2);
+  await expect(samples.getByRole("row", { name: /e-other\.png/ })).toBeInViewport();
+  await analysis.getByRole("button", { name: /移除標籤篩選.*dent/ }).click();
+  await classSearch.clear();
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(samples.getByRole("row", { name: /f-negative\.png/ })).toContainText("已確認負樣本");
   await expect(analysis.getByRole("button", { name: "scratch 5 張影像" })).toBeVisible();
@@ -2493,7 +3286,7 @@ test("keeps an analysis slice through preview, review, restart, and exact CSV ex
   await expect(mixedRow).toContainText("已核准");
   await expect(reviewStatus).toHaveValue("pending");
 
-  await dataset.selectOption({ label: "Other · 1 張" });
+  await dataset.selectOption({ label: "other source · 1 張" });
   await expect(samples.getByRole("row", { name: /unrelated\.png/ })).toBeVisible();
   await expect(samples.getByRole("row")).toHaveCount(2);
   await expect(reviewStatus).toHaveValue("all");
@@ -2502,7 +3295,7 @@ test("keeps an analysis slice through preview, review, restart, and exact CSV ex
   await openSlices.click();
   await expect(sliceLibrary.getByText("目前沒有已儲存的切片。")).toBeVisible();
   await sliceLibrary.getByRole("button", { name: "關閉", exact: true }).click();
-  await dataset.selectOption({ label: "Analysis test · 7 張" });
+  await dataset.selectOption({ label: "analysis source · 7 張" });
   await expect(samples.getByRole("row")).toHaveCount(8);
 
   const originalPort = servicePort;
@@ -2548,7 +3341,8 @@ test("keeps an analysis slice through preview, review, restart, and exact CSV ex
   await expect(sliceLibrary.getByText("目前沒有已儲存的切片。")).toBeVisible();
 });
 
-test("imports a legacy image manifest together with its classification and review", async ({ page }) => {
+test("opens an imported legacy image manifest with its classification and review", async ({ page, request }) => {
+  await stopLocalService();
   temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-legacy-manifest-e2e-"));
   temporaryRoots.push(temporaryRoot);
   const legacyData = join(temporaryRoot, "old workspace");
@@ -2577,17 +3371,29 @@ service.review(manifest, item, "rejected", "舊版審核備註")
   appDataDir = join(temporaryRoot, "new workspace");
   servicePort = await freeLoopbackPort();
   serviceProcess = await startLocalService();
-  await page.goto(`http://127.0.0.1:${servicePort}`);
+  const origin = `http://127.0.0.1:${servicePort}`;
+  const session = await request.get(`${origin}/api/session`);
+  await expect(session).toBeOK();
+  const { token } = await session.json();
+  const headers = { "X-Annotation-Token": token };
+  const source = { database_path: legacyDatabase, image_root: images };
+  const preview = await request.post(`${origin}/api/legacy/manifests/preview`, { headers, data: source });
+  await expect(preview).toBeOK();
+  const { revision, manifests } = await preview.json();
+  expect(manifests).toMatchObject([{
+    name: "Legacy inspection", importable_items: 1, classification_count: 1, review_count: 1,
+  }]);
+  const imported = await request.post(`${origin}/api/legacy/manifests/import`, {
+    headers, data: { ...source, revision, manifest_ids: [manifests[0].manifest_id] },
+  });
+  await expect(imported).toBeOK();
+  expect(await imported.json()).toMatchObject({ imported: [{ name: "Legacy inspection" }], already_imported: [] });
+
+  await page.goto(origin);
   const nav = page.getByRole("navigation", { name: "工作流程" });
   await nav.getByRole("button", { name: "資料集", exact: true }).click();
-  await page.getByRole("button", { name: "匯入舊版紀錄" }).click();
-  await page.getByLabel("舊版 SQLite 檔案").fill(legacyDatabase);
-  await page.getByLabel("核准的媒體根資料夾").fill(images);
-  await page.getByRole("button", { name: "檢查舊版資料" }).click();
-  await expect(page.getByText("Legacy inspection", { exact: true })).toBeVisible();
-  await expect(page.getByText(/1 張有分類 · 1 張有審核紀錄/)).toBeVisible();
-  await page.getByRole("button", { name: "匯入已選紀錄" }).click();
-  await expect(page.getByText("已匯入 1 筆，0 筆先前已匯入。")).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "資料集工具" }).getByRole("button"))
+    .toHaveText(["資料來源", "統一標注佇列", "標籤管理"]);
   await nav.getByRole("button", { name: "標注工作台", exact: true }).click();
   await expect(page.getByLabel("分類結果")).toHaveValue("NG");
   await expect(page.getByLabel("第 1 個框選類別")).toHaveValue("scratch");
@@ -2598,7 +3404,7 @@ service.review(manifest, item, "rejected", "舊版審核備註")
   expect(await readFile(join(images, "legacy-part.json"))).toEqual(originalSidecar);
 });
 
-test("opens an imported legacy 009 work copy from the asset queue", async ({ page }) => {
+test("opens an imported legacy 009 work copy from the asset queue", async ({ page, request }) => {
   await stopLocalService();
   temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-legacy-queue-e2e-"));
   temporaryRoots.push(temporaryRoot);
@@ -2631,16 +3437,26 @@ CREATE TABLE frame_annotations (session_id INTEGER, frame_idx INTEGER, annotatio
   appDataDir = join(temporaryRoot, "new workspace");
   servicePort = await freeLoopbackPort();
   serviceProcess = await startLocalService();
-  await page.goto(`http://127.0.0.1:${servicePort}`);
+  const origin = `http://127.0.0.1:${servicePort}`;
+  const session = await request.get(`${origin}/api/session`);
+  await expect(session).toBeOK();
+  const { token } = await session.json();
+  const headers = { "X-Annotation-Token": token };
+  const source = { database_path: database, source_root: images };
+  const preview = await request.post(`${origin}/api/legacy/assets/preview`, { headers, data: source });
+  await expect(preview).toBeOK();
+  const { revision, sessions } = await preview.json();
+  expect(sessions).toMatchObject([{ session_id: 3, status: "已同步", frame_count: 1 }]);
+  const imported = await request.post(`${origin}/api/legacy/assets/import`, {
+    headers, data: { ...source, revision, session_ids: [3] },
+  });
+  await expect(imported).toBeOK();
+  expect(await imported.json()).toMatchObject({
+    imported: [{ session_id: 3, name: "Legacy 009 inspection" }], already_imported: [], errors: [],
+  });
+
+  await page.goto(origin);
   await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: "資料集", exact: true }).click();
-  await page.getByRole("button", { name: "匯入舊版紀錄" }).click();
-  await page.getByLabel("紀錄類型").selectOption("assets");
-  await page.getByLabel("舊版 SQLite 檔案").fill(database);
-  await page.getByLabel("核准的媒體根資料夾").fill(images);
-  await page.getByRole("button", { name: "檢查舊版資料" }).click();
-  await expect(page.getByText("已同步 · 1 筆標注", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "匯入已選紀錄" }).click();
-  await expect(page.getByText("已匯入 1 筆，0 筆先前已匯入。")).toBeVisible();
   await page.getByRole("button", { name: "統一標注佇列" }).click();
   await expect(page.getByText("舊版同步 2026-11-03", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "開啟 Legacy 009 inspection", exact: true }).click();
@@ -2655,4 +3471,618 @@ test.afterAll(async () => {
   await stopLocalService();
   for (const root of temporaryRoots) await rm(root, { recursive: true, force: true });
   if (serviceLogs) process.stderr.write(serviceLogs);
+});
+
+test("MSK-01A MSK-03A paints, erases, saves and reopens exact LabelMe mask pixels and checks export", async ({ page }) => {
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-mask-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "app data");
+  sourceDir = join(temporaryRoot, "images");
+  await mkdir(sourceDir);
+  const image = join(sourceDir, "ring.png");
+  const sidecar = join(sourceDir, "ring.json");
+  const python = process.env.ANNOTATION_PYTHON ?? "python3";
+  execFileSync(python, ["-c", "from PIL import Image; import sys; Image.new('RGB',(12,10),'navy').save(sys.argv[1])", image]);
+  const hash = async () => createHash("sha256").update(await readFile(image)).digest("hex");
+  const before = await hash();
+  // LabelMe 7.11.1 _image_codec.img_arr_to_b64, a uint8 0/1 raster.
+  const legacy = "iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAAAAABjWKqcAAAAGklEQVR4nGNkZGD4z8DE8J+BgYGJgZEBChgBJGoCB2w3nsIAAAAASUVORK5CYII=";
+  const ring = { label: "defect", shape_type: "mask", points: [[7, 6], [11, 9]], mask: legacy, group_id: 7, flags: {} };
+  const other = { ...ring, points: [[0, 0], [4, 3]], group_id: 8 };
+  const box = { label: "part", shape_type: "rectangle", points: [[0, 5], [4, 9]], flags: {} };
+  await writeFile(sidecar, JSON.stringify({ version: "7.11.1", imagePath: "ring.png", imageData: null,
+    imageWidth: 12, imageHeight: 10, flags: {}, shapes: [other, box, ring] }));
+  const { url } = await openFirstItem(page);
+  const canvas = page.locator(".annotation-canvas");
+  await expect(page.locator("image.canvas-mask")).toHaveCount(2);
+  const select = page.getByRole("button", { name: "選取第 3 個遮罩" });
+  await select.click();
+  const menu = page.locator(".mask-controls");
+  await menu.locator("summary").click();
+  await menu.getByLabel("遮罩筆徑").press("Home");
+  const atHole = async () => {
+    const bounds = (await canvas.boundingBox())!;
+    await page.mouse.click(bounds.x + bounds.width * 8.5 / 12, bounds.y + bounds.height * 7.5 / 10);
+  };
+  await menu.getByRole("button", { name: "筆刷" }).click();
+  await atHole();
+  await expect(page.getByText("尚未儲存", { exact: true })).toBeVisible();
+  const save = async () => {
+    const response = page.waitForResponse(r => r.request().method() === "PUT" && r.url() === url + "/annotation");
+    await page.getByRole("button", { name: "保存標注", exact: true }).click();
+    expect((await response).ok()).toBe(true);
+    await expect(page.getByText("已同步", { exact: true })).toBeVisible();
+    return JSON.parse(await readFile(sidecar, "utf8"));
+  };
+  const readPixels = () => JSON.parse(execFileSync(python, ["-c", `
+import sys, json, io, base64
+from PIL import Image
+s = json.load(open(sys.argv[1]))["shapes"][2]
+im = Image.open(io.BytesIO(base64.b64decode(s["mask"],validate=True)))
+assert im.mode == "L" and im.size == (5,4) and set(im.tobytes()) == {0,255}
+print(json.dumps([[x+7,y+6] for y in range(4) for x in range(5) if im.getpixel((x,y))]))
+`, sidecar], { encoding: "utf8" }));
+  await save();
+  expect(readPixels()).toHaveLength(10);
+  await menu.locator("summary").click();
+  await menu.getByRole("button", { name: "橡皮擦" }).click();
+  await atHole();
+  const saved = await save();
+  expect(saved.shapes).toEqual([other, box, { ...ring, mask: expect.any(String) }]);
+  const expected = [[7,6],[8,6],[9,6],[7,7],[9,7],[7,8],[8,8],[9,8],[11,9]];
+  expect(readPixels()).toEqual(expected);
+  const bytes = await readFile(sidecar);
+  await stopLocalService();
+  serviceProcess = await startLocalService();
+  const restored = waitForItemDetail(page);
+  await page.reload();
+  expect((await (await restored).json()).annotation.shapes).toEqual(saved.shapes);
+  await expect(page.locator("image.canvas-mask")).toHaveCount(2);
+  expect(readPixels()).toEqual(expected);
+  if (process.env.ANNOTATION_LABELME_PYTHON) {
+    const points = execFileSync(process.env.ANNOTATION_LABELME_PYTHON, ["-I", "-B", "-c", `
+import sys,json
+from importlib.metadata import version
+from labelme import _label_file
+assert version("labelme") == "7.11.1"
+s = _label_file.read_label_file(filename=sys.argv[1]).shapes[2]
+y,x = s["mask"].nonzero()
+print(json.dumps(list(zip((x+7).tolist(),(y+6).tolist()))))
+`, sidecar], { encoding: "utf8" });
+    expect(JSON.parse(points)).toEqual(expected);
+  }
+  await page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: /匯出/ }).click();
+  await expect(page.getByText(/ring.png.*COCO JSON/)).toBeVisible();
+  await expect(page.getByRole("button", { name: /檢查並開始匯出/ })).toBeDisabled();
+  expect(await hash()).toBe(before);
+  expect(await readFile(sidecar)).toEqual(bytes);
+});
+
+test("REV-01B REV-04A REV-04B verifies a negative, restarts, detects another editor's exclusion and exports the revised cohort", async ({ page, context }) => {
+  test.setTimeout(60_000);
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-work-state-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "state");
+  sourceDir = join(temporaryRoot, "images");
+  const destination = join(temporaryRoot, "release");
+  await mkdir(sourceDir);
+  for (const name of ["a", "b"]) await writeFile(join(sourceDir, name + ".png"), PNG_FIXTURE);
+  await writeFile(join(sourceDir, "b.json"), JSON.stringify({ shapes: [
+    { shape_type: "rectangle", label: "part", points: [[1, 1], [15, 15]] },
+  ] }));
+  await openFirstItem(page);
+  const panel = page.getByRole("group", { name: "工作狀態" });
+  await panel.getByRole("button", { name: "確認正常" }).click();
+  await expect(panel).toContainText("已確認正常");
+  await panel.getByRole("button", { name: "核驗" }).click();
+  await expect(panel).toContainText("已驗證");
+  await stopLocalService();
+  serviceProcess = await startLocalService();
+  await page.reload();
+  await expect(panel).toContainText("已驗證");
+  expect(JSON.parse(await readFile(join(sourceDir, "a.png.review.json"), "utf8"))).toMatchObject({
+    status: "approved", work_intent: "verify", negative_sample_revision: expect.any(String),
+  });
+  const origin = page.url();
+  const openExport = () => page.getByRole("navigation", { name: "工作流程" }).getByRole("button", { name: /匯出/ }).click();
+  const attest = async () => {
+    await page.getByRole("button", { name: "前往審核" }).click();
+    await page.getByLabel("我已完成必要抽查與異常處理").check();
+    await openExport();
+  };
+  await openExport();
+  await attest();
+  await page.getByLabel("匯出規則").selectOption("streamlit");
+  await expect(page.getByText(/相容模式可能包含未完成/)).toBeVisible();
+  await page.getByLabel("匯出規則").selectOption("qualified");
+  const count = page.locator(".preflight-metric").filter({ hasText: "符合所選格式" }).locator("strong");
+  await expect(count).toHaveText("2");
+  await page.getByLabel("資料夾路徑").fill(destination);
+  const other = await context.newPage();
+  await other.goto(origin);
+  await other.locator(".item-row").filter({ hasText: "b.png" }).click();
+  const second = other.getByRole("group", { name: "工作狀態" });
+  await expect(second).toContainText("已標註");
+  await second.getByText("更多判定").click();
+  await second.getByLabel("判定原因").fill("失焦無法判讀");
+  await second.getByRole("button", { name: "排除影像" }).click();
+  await expect(second.getByText("失焦無法判讀")).toBeVisible();
+  await other.close();
+  const start = page.getByRole("button", { name: /檢查並開始匯出/ });
+  const response = page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/exports"));
+  await start.click();
+  expect((await (await response).json()).mode).toBe("scope_changed");
+  await expect(stat(destination)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(count).toHaveText("1");
+  await expect(page.getByLabel("允許部分匯出")).not.toBeChecked();
+  await attest();
+  await expect(count).toHaveText("1");
+  await page.getByText("查看排除原因").click();
+  await expect(page.locator(".export-exclusions")).toContainText("b.png · 失焦無法判讀");
+  await page.getByLabel("允許部分匯出").check();
+  await start.click();
+  await expect(page.getByRole("heading", { name: "匯出完成" })).toBeVisible();
+  const data = JSON.parse(await readFile(join(destination, "coco_json", "all.json"), "utf8"));
+  expect(data.images.map((row: { file_name: string }) => row.file_name)).toEqual(["a.png"]);
+  expect(data.annotations).toEqual([]);
+});
+
+test("SAM-02B SAM-03A keeps the valid preview on rejection and reopens only the second same-label mask", async ({ page }) => {
+  test.setTimeout(120_000);
+  await stopLocalService();
+  temporaryRoot = await mkdtemp(join(tmpdir(), "annotation-sam-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir = join(temporaryRoot, "state");
+  sourceDir = join(temporaryRoot, "images");
+  await mkdir(sourceDir);
+  const image = join(sourceDir, "circles.png");
+  const sidecar = join(sourceDir, "circles.json");
+  const python = process.env.ANNOTATION_PYTHON ?? "python3";
+  const synthetic = execFileSync(python, ["-c", `
+import sys, io, base64
+from PIL import Image, ImageDraw
+image = Image.new("RGB", (320,240), "#324f49")
+for x in [42,157]:
+    ImageDraw.Draw(image).ellipse((x,65,x+88,153), fill="#dcb655")
+image.save(sys.argv[1])
+mask = Image.new("L",(89,89))
+ImageDraw.Draw(mask).ellipse((0,0,88,88), fill=255)
+f = io.BytesIO()
+mask.save(f, format="PNG")
+print(base64.b64encode(f.getvalue()).decode())
+`, image], { encoding: "utf8" }).trim();
+  const shapes = [151,36].map((x, i) => ({ label: "defect", group_id: i + 1, shape_type: "rectangle",
+    flags: {}, custom: { index: i }, points: [[x,60],[x+99,160]] }));
+  const original = JSON.stringify({ version: "7.11.1", imagePath: "circles.png", imageData: null, imageWidth: 320,
+    imageHeight: 240, flags: {}, shapes });
+  await writeFile(sidecar, original);
+  const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+  const imageHash = hash(await readFile(image));
+  const firstHash = hash(JSON.stringify(shapes[0]));
+  const real = process.env.ANNOTATION_E2E_REAL_SAM === "1";
+  if (!real) await page.route("**/sam/capabilities", route => route.fulfill({
+    json: { box: true, points: true, mask_prompt: true, reasons: [] },
+  }));
+  const prompts: unknown[] = [];
+  let candidate: { x: number; y: number; width: number; height: number; png_base64: string } | undefined;
+  await page.route("**/sam/proposals", async route => {
+    const prompt = route.request().postDataJSON();
+    prompts.push(prompt);
+    if (prompt.points.length) {
+      await route.fulfill({ status: 422, json: { error: "POINT_CONSTRAINT_VIOLATION" } });
+    } else if (real) {
+      const response = await route.fetch({ timeout: 95_000 });
+      candidate = (await response.json()).mask_patch;
+      await route.fulfill({ response });
+    } else {
+      candidate = { x: 42, y: 65, width: 89, height: 89, png_base64: synthetic };
+      await route.fulfill({ json: { ...prompt, proposal_id: "offline-" + prompts.length, provider: "offline",
+        mask_patch: candidate } });
+    }
+  });
+  await openFirstItem(page);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("選取第 2 個框選").click();
+  await button("SAM 遮罩").click();
+  const panel = page.locator(".inline-sam-panel");
+  await expect(panel).toContainText("取代第 2 個物件");
+  await expect(button("框提示")).toBeEnabled({ timeout: 30_000 });
+  await button("框提示").click();
+  const layer = page.locator(".sam-prompt-layer");
+  const preview = layer.locator("image");
+  await expect(preview).toBeVisible({ timeout: real ? 95_000 : 5_000 });
+  expect(prompts[0]).toMatchObject({ roi_xyxy: [36,60,135,160], points: [] });
+  const previous = await preview.getAttribute("href");
+  await button("背景點").click();
+  const bounds = (await layer.boundingBox())!;
+  await page.mouse.click(bounds.x + bounds.width * 0.63, bounds.y + bounds.height * 0.44);
+  await expect(panel.getByRole("alert")).toContainText("移除最近一點");
+  await expect(layer.locator("circle[data-invalid]")).toHaveCount(1);
+  expect(await preview.getAttribute("href")).toBe(previous);
+  await expect(button("接受遮罩 ↵")).toBeDisabled();
+  expect(await readFile(sidecar, "utf8")).toBe(original);
+  await button("移除最近一點").click();
+  await expect(button("接受遮罩 ↵")).toBeEnabled({ timeout: real ? 95_000 : 5_000 });
+  expect(prompts).toHaveLength(3);
+  expect(await readFile(sidecar, "utf8")).toBe(original);
+  await page.keyboard.press("Enter");
+  await expect(panel).toHaveCount(0);
+  await button("保存標注").click();
+  const read = async () => JSON.parse(await readFile(sidecar, "utf8")).shapes;
+  await expect.poll(async () => (await read())[1].shape_type).toBe("mask");
+  const saved = await read();
+  expect(saved).toEqual([shapes[0], { ...shapes[1], shape_type: "mask", points: expect.any(Array), mask: expect.any(String) }]);
+  await stopLocalService();
+  serviceProcess = await startLocalService();
+  const restored = waitForItemDetail(page);
+  await page.reload();
+  expect((await (await restored).json()).annotation.shapes).toEqual(saved);
+  await expect(page.locator("image.canvas-mask")).toHaveCount(1);
+  expect(hash(await readFile(image))).toBe(imageHash);
+  expect(hash(JSON.stringify((await read())[0]))).toBe(firstHash);
+  expect(candidate).toBeDefined();
+  execFileSync(python, ["-c", `
+import io, sys, json, base64
+from PIL import Image
+def raster(data,x,y,w,h):
+    patch = Image.open(io.BytesIO(base64.b64decode(data,validate=True)))
+    assert patch.size == (w,h) and patch.mode == "L" and patch.getbbox()
+    result = Image.new("L",(320,240))
+    result.paste(patch,(x,y))
+    return result.tobytes()
+s = json.load(open(sys.argv[1]))["shapes"][1]
+(x,y),(r,b) = s["points"]
+p = json.load(sys.stdin)
+assert raster(s["mask"],x,y,r-x+1,b-y+1) == raster(p["png_base64"],p["x"],p["y"],p["width"],p["height"])
+`, sidecar], { input: JSON.stringify(candidate) });
+});
+
+async function openExtensionStudio(page:Page, exif=false) {
+  temporaryRoot = await mkdtemp(join(tmpdir(),"annotation-extension-e2e-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir=join(temporaryRoot,"app data");
+  sourceDir=join(temporaryRoot,"test samples");
+  await mkdir(sourceDir);
+  execFileSync(process.env.ANNOTATION_PYTHON || "python3",["-c",
+    "from PIL import Image; import sys; Image.new('RGB',(32,24),(10,30,80)).save(sys.argv[1])",join(sourceDir,"a.png")]);
+  if(exif) execFileSync(process.env.ANNOTATION_PYTHON || "python3",["-c",
+    "from PIL import Image; import sys; meta=Image.Exif(); meta[274]=6; Image.new('RGB',(40,28),(20,20,20)).save(sys.argv[1],exif=meta)",join(sourceDir,"b.jpg")]);
+  await writeFile(join(sourceDir,"a.json"),JSON.stringify({imagePath:"a.png",imageWidth:32,imageHeight:24,
+    shapes:[{shape_type:"rectangle",label:"scratch",points:[[1,2],[4,5]]}]}));
+  servicePort=await freeLoopbackPort();
+  serviceProcess=await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation",{name:"工作流程"}).getByRole("button",{name:"資料集"}).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button",{name:/開啟資料夾並開始標注/}).click();
+  await page.getByRole("tab",{name:"設定"}).click();
+  await page.getByText("Python 擴充",{exact:true}).click();
+}
+
+async function addExtensionSample(page:Page,kind:string) {
+  const panel=page.locator(".extension-panel");
+  const name=kind+"_v1.py";
+  const download=page.waitForEvent("download");
+  await panel.getByRole("link",{name}).click({timeout:3000});
+  const file=await download;
+  expect(file.suggestedFilename()).toBe(name);
+  const path=join(temporaryRoot,name);
+  await file.saveAs(path);
+  await panel.getByLabel("加入 Python 單檔").setInputFiles(path);
+  const row=panel.locator("section").first();
+  await expect(row.getByRole("button",{name:"試跑目前影像"})).toBeDisabled();
+  await row.getByLabel(/我信任這個外掛/).check();
+  await row.getByRole("button",{name:"允許執行"}).click();
+  return row;
+}
+
+test("extension v1 runs three downloaded offline functions without changing pixels or annotations",async({page})=>{
+  await openExtensionStudio(page);
+  const hashes=async()=>Promise.all(["a.png","a.json"].map(async name=>
+    createHash("sha256").update(await readFile(join(sourceDir,name))).digest("hex")));
+  const before=await hashes();
+  for(const kind of ["enhance","predict","inspect"]){
+    const row=await addExtensionSample(page,kind);
+    await row.getByRole("button",{name:"試跑目前影像"}).click();
+    await expect(row.getByText(/試跑成功/)).toBeVisible();
+    if(kind==="enhance"){
+      const image=row.getByAltText("外掛強化結果");
+      await expect(image).toBeVisible();
+      expect(await image.evaluate(async(e:HTMLImageElement)=>{
+        await e.decode();
+        const canvas=document.createElement("canvas");
+        const ctx=canvas.getContext("2d")!;
+        ctx.drawImage(e,0,0);
+        return [e.naturalWidth,e.naturalHeight,...ctx.getImageData(0,0,1,1).data.slice(0,3)];
+      })).toEqual([32,24,20,40,90]);
+    }else if(kind==="predict") await expect(row.getByText(/scratch · 0.55/)).toBeVisible();
+    else await expect(row.getByText(/圖形 1 · 框太小/)).toBeVisible();
+    expect(await hashes()).toEqual(before);
+  }
+  await page.reload();
+  await page.getByRole("tab",{name:"設定"}).click();
+  await page.getByText("Python 擴充",{exact:true}).click();
+  await expect(page.getByRole("button",{name:"試跑目前影像"})).toHaveCount(3);
+  for(const button of await page.getByRole("button",{name:"試跑目前影像"}).all()) await expect(button).toBeDisabled();
+  expect(await hashes()).toEqual(before);
+});
+
+test("enhancement recipe separates display from model input across EXIF, comparison and restart",async({page})=>{
+  test.setTimeout(60_000);
+  await page.setViewportSize({width:1550,height:1020});
+  page.setDefaultTimeout(5000);
+  await openExtensionStudio(page,true);
+  await page.locator(".item-row").filter({hasText:"a.png"}).click();
+  const hashes=()=>Promise.all(["a.png","b.jpg","a.json"].map(async name=>
+    createHash("sha256").update(await readFile(join(sourceDir,name))).digest("hex")));
+  const before=await hashes();
+  const script=join(temporaryRoot,"pixels.py");
+  const record=join(temporaryRoot,"log.txt");
+  await writeFile(script,`import sys,json
+from PIL import Image
+with Image.open(sys.argv[-1]) as im:
+    with open(${JSON.stringify(record)},'a') as f: print(*im.size,im.getpixel((0,0))[0],file=f)
+print(json.dumps(dict(predictions=[dict(label="scratch",points=[[5,6],[9,11]],score=.9)])))`);
+  await addExtensionSample(page,"enhance");
+  const editor=page.locator(".recipe-editor");
+  await page.locator(".recipe-panel > summary").filter({hasText:"影像強化"}).click({timeout:2000});
+  await editor.getByLabel("配方名稱").fill("亮度測試");
+  await editor.getByLabel("新增步驟").selectOption("python:example.bright");
+  const save=page.waitForResponse(r=>r.url().endsWith("/enhancements")&&r.request().method()==="POST");
+  await editor.getByText("保存配方").click();
+  const saved=await (await save).json();
+  expect(saved.recipe.steps[0].params.offset).toEqual(10);
+  expect(JSON.stringify(saved)).not.toContain("permit");
+  await page.getByText("輔助",{exact:true}).click();
+  await page.getByRole("button",{name:"左右比較"}).click();
+  await expect(page.locator(".comparison-original img")).toBeVisible();
+  const preview=page.waitForResponse(r=>r.url().includes("/enhancements/preview")&&r.ok()&&r.request().postDataJSON().recipe.name==="亮度測試");
+  await page.getByRole("button",{name:/b\.jpg/}).first().click();
+  expect((await (await preview).json()).recipe_digest).toBe(saved.recipe_digest);
+  await expect(page.getByText("處理強化預覽中…")).toHaveCount(0);
+  await expect(page.getByText("重試強化")).toHaveCount(0);
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  const panel=page.getByRole("region",{name:"AI 預標注"});
+  await panel.getByLabel("模型來源").selectOption("python");
+  await panel.getByLabel("Python 腳本路徑").fill(script);
+  await panel.getByLabel("我信任這個本機腳本並允許執行").check();
+  await panel.locator("summary").filter({hasText:"推論選項"}).click();
+  await panel.getByLabel("處理既有物件標注").selectOption("append");
+  const run=async()=>{
+    const next=page.waitForResponse(r=>r.url().endsWith("prelabel/preview"));
+    await panel.getByText("試跑並預覽此圖").click();
+    const data=await (await next).json();
+    expect(data.items[0].status).toBe("ready");
+    await panel.getByText("調整推論設定").click();
+    return data.recipe_digest;
+  };
+  await expect(panel.getByLabel("推論輸入")).toHaveValue("");
+  expect(await run()).toBeNull();
+  await panel.getByLabel("推論輸入").selectOption(saved.recipe_id);
+  expect(await run()).toBe(saved.recipe_digest);
+  await page.getByRole("tab",{name:"設定"}).click();
+  await editor.getByLabel("offset").fill("20");
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  expect(await run()).toBe(saved.recipe_digest);
+  expect((await readFile(record,"utf8")).trim().split("\n")).toEqual(["28 40 20","28 40 30","28 40 30"]);
+  await stopLocalService();
+  servicePort=await freeLoopbackPort();
+  serviceProcess=await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation",{name:"工作流程"}).getByRole("button",{name:"資料集"}).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button",{name:/開啟資料夾並開始標注/}).click();
+  await page.getByRole("tab",{name:"設定"}).click();
+  await page.locator(".recipe-panel > summary").filter({hasText:"影像強化"}).click();
+  await expect(editor.getByLabel("已存配方")).toHaveValue(saved.recipe_id);
+  await expect(editor.getByText(/重新授權/)).toBeVisible();
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  await expect(panel.getByLabel("推論輸入")).toHaveValue("");
+  expect(await hashes()).toEqual(before);
+  await expect(readFile(join(sourceDir,"b.json"))).rejects.toThrow(/ENOENT/);
+});
+
+test("candidate review retains both proposals, applies only the second and never writes in auto mode",async({page})=>{
+  page.setDefaultTimeout(6000);
+  await openExtensionStudio(page);
+  const path=join(sourceDir,"a.json");
+  const before=await readFile(path,"utf8");
+  const original=await readFile(join(sourceDir,"a.png"));
+  const script=join(temporaryRoot,"offline.py");
+  await writeFile(script,`import json
+print(json.dumps(dict(candidate_floor=.25,all_classes=True,postprocess_matches=True,coverage="complete",
+    predictions=[dict(label="defect",score=.59999,points=[[5,6],[9,10]]),
+                 dict(label="defect",score=.95,points=[[12,8],[20,19]])])))`);
+  const workflow=page.getByRole("navigation",{name:"工作流程"});
+  await workflow.getByRole("button",{name:"資料集"}).click();
+  await page.getByRole("button",{name:"標籤管理"}).click();
+  await page.getByLabel("框選標籤").fill("scratch");
+  await page.getByRole("button",{name:/保存工作區設定/}).click();
+  await expect(page.getByText("工作區設定已保存")).toBeVisible();
+  await workflow.getByRole("button",{name:"標注工作台"}).click();
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  const panel=page.getByRole("region",{name:"AI 預標注"});
+  await panel.getByLabel("模型來源").selectOption("python");
+  await panel.getByLabel("Python 腳本路徑").fill(script);
+  await panel.getByLabel("我信任這個本機腳本並允許執行").check();
+  await panel.locator("summary").filter({hasText:"推論選項"}).click();
+  await panel.getByLabel("處理既有物件標注").selectOption("append");
+  let writes=0;
+  page.on("request",req=>{if(req.url().endsWith("/prelabel/apply")) writes++;});
+  await panel.getByLabel("自動預覽並預取後 5 張").check();
+  await expect(panel.getByText(/唯讀預覽 · 2/)).toBeVisible();
+  await expect(page.locator(".canvas-suggestions-layer rect")).toHaveCount(2);
+  await panel.getByText("取消預取").click();
+  expect(writes).toBe(0);
+  expect(await readFile(path,"utf8")).toBe(before);
+  const call=page.waitForResponse(r=>r.url().endsWith("/prelabel/preview"));
+  await panel.getByText("試跑並預覽此圖").click();
+  const result=await (await call).json();
+  await panel.getByLabel(/defect → 專案標籤/).selectOption("label:scratch");
+  await panel.getByLabel("採納候選物件 2 defect").check();
+  await expect(panel.getByLabel("採納候選物件 1 defect")).not.toBeChecked();
+  expect(await readFile(path,"utf8")).toBe(before);
+  await panel.getByRole("button",{name:"套用到 1 張影像"}).click();
+  await expect(panel.getByText(/已套用 1 張/)).toBeVisible();
+  const stored=JSON.parse(await readFile(path,"utf8"));
+  expect(stored.shapes).toHaveLength(2);
+  expect(stored.shapes[0]).toEqual(JSON.parse(before).shapes[0]);
+  expect(stored.shapes[1]).toMatchObject({label:"scratch",points:[[12,8],[20,19]],score:.95,
+    annotation_source:{candidate_id:result.items[0].predictions[1].candidate_id,predicted_label:"defect",run_id:result.run_id}});
+  expect(writes).toBe(1);
+  await stopLocalService();
+  serviceProcess=await startLocalService();
+  await page.reload();
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  await expect(panel.getByLabel("自動預覽並預取後 5 張")).not.toBeChecked();
+  await panel.getByText("候選紀錄",{exact:true}).click();
+  await panel.getByLabel("推論批次").selectOption(result.run_id);
+  await expect(panel.getByText(/2 筆候選/)).toBeVisible();
+  await expect(panel.getByText(/defect · /)).toHaveCount(2);
+  expect(await readFile(join(sourceDir,"a.png"))).toEqual(original);
+  expect(JSON.parse(await readFile(path,"utf8"))).toEqual(stored);
+  await expect(readFile(join(sourceDir,"a.png.review.json"))).rejects.toThrow(/ENOENT/);
+});
+
+test("QC-03B checks 100 of 101, locates, dismisses, restores and flags only on request",async({page})=>{
+  page.setDefaultTimeout(6000);
+  await stopLocalService();
+  temporaryRoot=await mkdtemp(join(tmpdir(),"annotation-quality-"));
+  temporaryRoots.push(temporaryRoot);
+  sourceDir=join(temporaryRoot,"images");
+  appDataDir=join(temporaryRoot,"data");
+  await mkdir(sourceDir);
+  for(let i=0;i<101;i++) await writeFile(join(sourceDir,String(i).padStart(3,"0")+".png"),PNG_FIXTURE);
+  await writeFile(join(sourceDir,"001.json"),JSON.stringify({shapes:[
+    {label:"scratch",shape_type:"rectangle",points:[[1,2],[10,12]]},
+    {label:"scratch",shape_type:"rectangle",points:[[21,12],[23,18]]}]}));
+  const snapshot=async()=>Promise.all((await readdir(sourceDir)).sort().map(async name=>
+    [name,createHash("sha256").update(await readFile(join(sourceDir,name))).digest("hex")]));
+  const before=await snapshot();
+  const batches:number[]=[];
+  const flags:string[]=[];
+  page.on("request",req=>{
+    if(req.url().endsWith("/quality/check")) batches.push(req.postDataJSON().item_ids.length);
+    if(req.method()==="PUT" && req.url().endsWith("/review")) flags.push(req.postDataJSON().action);
+  });
+  await openFirstItem(page);
+  await page.getByRole("tab",{name:"設定"}).click();
+  await page.locator("summary").filter({hasText:"品質檢查"}).click();
+  const qc=page.getByRole("region",{name:"品質檢查"});
+  await qc.getByText("檢查清單 101 張").click();
+  await expect(qc.getByText(/已檢查 100 \/ 101/)).toBeVisible();
+  await qc.getByText("取消檢查").click();
+  await expect(qc.getByText(/未完成 1$/)).toBeVisible();
+  await qc.getByText("定位物件 2").click();
+  await expect(page.locator(".image-header")).toContainText("001.png");
+  await expect(page.locator(".canvas-outline-layer .canvas-box[data-selected=true]")).toHaveAttribute("x","21");
+  await qc.getByText("忽略提示").click();
+  await qc.getByText("還原提示").click();
+  await expect(qc.getByText("忽略提示")).toBeVisible();
+  expect(await snapshot()).toEqual(before);
+  expect(flags).toEqual([]);
+  await qc.getByText("轉待確認").click();
+  await expect.poll(()=>flags).toEqual(["flag"]);
+  await expect.poll(()=>readdir(sourceDir)).toContain("001.png.review.json");
+  expect((await snapshot()).filter(([name])=>name!=="001.png.review.json")).toEqual(before);
+  expect(batches).toEqual([100]);
+  expect(flags).toEqual(["flag"]);
+});
+
+test("QUE-01A QUE-04A compares saved scores with full-run rules and navigates ranked pages",async({page})=>{
+  test.setTimeout(60000);
+  await stopLocalService();
+  temporaryRoot=await mkdtemp(join(tmpdir(),"annotation-queues-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir=join(temporaryRoot,"data");
+  sourceDir=join(temporaryRoot,"scores");
+  await mkdir(sourceDir);
+  const table:Record<string,Array<number|null>>={A:[.4],B:[.6],C:[.5,.95],D:[.2,.55],E:[.39],F:[],G:[.5,null],H:[.55]};
+  for(const [key,scores] of Object.entries(table)){
+    await writeFile(join(sourceDir,key+".png"),PNG_FIXTURE);
+    await writeFile(join(sourceDir,key+".json"),JSON.stringify({shapes:scores.map((score,n)=>({
+      label:n?"other":"defect",shape_type:"rectangle",points:[[2+n*16,3],[14+n*16,20]],...(score===null?{}:{score})}))}));
+  }
+  const {url}=await openFirstItem(page);
+  const mid=new URL(url).pathname.split("/")[3];
+  const dataset=page.getByLabel("目前資料集");
+  await expect(dataset).toHaveValue(mid);
+  // Offline evidence only. D contains a score below the declared floor and G a null.
+  // Seed the isolated history directly so production candidate validation stays strict.
+  execFileSync(process.env.ANNOTATION_PYTHON??"python3",["-c",`
+from pathlib import Path
+from annotation_web.service import AnnotationService
+import sys,json
+svc=AnnotationService(Path(sys.argv[1]))
+mid=sys.argv[2]
+table=json.loads(sys.argv[3])
+with svc.prediction_runs.connection() as db:
+    for item in svc.workspace(mid)["items"]:
+        iid=item["item_id"]
+        key=item["name"][0]
+        cs=[dict(candidate_id="c"+str(n),score=s,label="other" if n else "defect",shape_type="rectangle",
+                 points=[[2+16*n,3],[14+16*n,20]]) for n,s in enumerate(table[key])]
+        row=dict(manifest_id=mid,item_id=iid,run_id="offline",model_id="detector",provider="python",
+                 model_digest="a"*64,options_digest="b"*64,candidate_floor=.5 if key=="H" else .25,
+                 task="detection",coverage="complete",status="ready" if cs else "empty",recipe_digest=None,iou=None,
+                 label_map={"defect":"defect","other":None},image_revision=svc.item_detail(mid,iid)["image_revision"],
+                 created_at="2026-01-01T00:00:00Z",candidates=cs)
+        db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)",(mid,"offline",iid,"detector",row["created_at"],json.dumps(row)))
+`,appDataDir,mid,JSON.stringify(table)],{cwd:REPO_ROOT});
+  const rows=page.locator(".item-list .item-row");
+  async function check(keys:string){
+    await expect(rows).toHaveCount(keys.length);
+    for(const [i,k] of [...keys].entries()) await expect(rows.nth(i)).toContainText(k+".png");
+  }
+  const snapshot=async()=>{
+    const pref=join(appDataDir,"confidence-preferences-v1");
+    const files=[...(await readdir(sourceDir)).map(n=>join(sourceDir,n)),
+      ...(await readdir(pref)).map(n=>join(pref,n)),join(appDataDir,"prediction-runs-v1.sqlite3")];
+    return Promise.all(files.sort().map(async f=>[basename(f),createHash("sha256").update(await readFile(f)).digest("hex")]));
+  };
+  await page.locator(".filter-toggle").click();
+  const saved=page.waitForResponse(r=>r.url().includes("/confidence-preferences")&&r.request().method()==="POST");
+  await page.getByRole("combobox",{name:"物件模型分數",exact:true}).selectOption("range");
+  expect((await saved).ok()).toBeTruthy();
+  await check("ABCDGH");
+  const before=await snapshot();
+  await page.locator(".filter-toggle").click();
+  const toggle=page.getByRole("button",{name:"樣本佇列",exact:true});
+  const submit=page.getByRole("button",{name:"套用佇列"});
+  await toggle.click();
+  await page.getByLabel("推論批次",{exact:true}).selectOption("offline");
+  await submit.click();
+  await check("BDA");
+  await expect(page.getByText("無法判定 2 張")).toBeVisible();
+  await page.getByLabel("警報條件").selectOption("gte");
+  await submit.click();
+  await check("DA");
+  await page.getByText("退出佇列").click();
+  await check("ABCDGH");
+  expect(await snapshot()).toEqual(before);
+  const second=join(temporaryRoot,"neighbours");
+  await mkdir(second);
+  for(let i=0;i<22;i++) await writeFile(join(second,String(i).padStart(2,"0")+".png"),PNG_FIXTURE);
+  await page.getByRole("navigation",{name:"工作流程"}).getByRole("button",{name:"資料集",exact:true}).click();
+  await page.getByLabel("資料夾路徑").fill(second);
+  await page.getByRole("button",{name:/開啟資料夾並開始標注/}).click();
+  await expect(page.locator(".image-header")).toContainText("00.png");
+  await toggle.click();
+  await page.getByLabel("佇列類型").selectOption("unlabeled");
+  await submit.click();
+  await expect(page.getByText(/全集命中 22 張/)).toBeVisible();
+  await toggle.click();
+  await rows.nth(19).click();
+  await expect(page.locator(".image-header")).toContainText("19.png");
+  await page.keyboard.press("n");
+  await expect(page.locator(".image-header")).toContainText("20.png");
+  await expect(page.locator(".item-row[aria-current=true]")).toContainText("20.png");
+  await expect(page.locator(".pagination")).toContainText("2 / 2");
+  await expect(rows).toHaveCount(2);
+  await dataset.selectOption(mid);
+  await check("ABCDGH");
+  await expect(page.getByText("退出佇列")).toHaveCount(0);
+  expect(await snapshot()).toEqual(before);
 });

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from . import mask_codec
+
+import base64
+import io
 import importlib
 import json
 import math
@@ -13,7 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -54,6 +58,19 @@ class PreviewItem:
     classification: dict[str, Any] | None = None
     previous_classification: str = ""
     overwrites_approved: bool = False
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+
+    candidate_floor: float | None = None
+    coverage: str = "unknown"
+    history_error: str = ""
+    heatmap: bytes | None = None
+    heatmap_revision: str = ""
+
+    @property
+    def run_status(self) -> str:
+        if self.status in ("skipped", "error"):
+            return self.status
+        return "ready" if self.candidates else "empty"
 
     def labels(self) -> list[str]:
         if self.classification is not None:
@@ -66,6 +83,11 @@ class PreviewItem:
             "name": self.name,
             "status": self.status,
             "predictions": self.predictions,
+            "candidate_floor": self.candidate_floor,
+            "coverage": self.coverage,
+            **({"heatmap":True} if self.heatmap else {}),
+            **({"history_error": self.history_error} if self.history_error else {}),
+            "run_status": self.run_status,
             **({"message": self.message} if self.message else {}),
             **({"classification": self.classification} if self.classification is not None else {}),
             **({"previous_classification": self.previous_classification} if self.previous_classification else {}),
@@ -82,6 +104,42 @@ class ModelPreview:
     expires: float
     items: dict[str, PreviewItem]
     task: PredictionTask = "detection"
+    run_id: str = ""
+    model_digest: str | None = None
+    recipe_digest: str | None = None
+    session: object | None = None
+
+
+@dataclass
+class Continuation:
+    run_id: str
+    session: object | None
+    manifest_id: str
+    options_digest: str
+    expires: float
+    items: set[str] = field(default_factory=set)
+
+
+@dataclass
+class ProviderResult:
+    value: Any
+    metadata: dict[str, Any]
+
+    def coverage(self, requested: float, *, region: bool = False) -> tuple[float | None, str]:
+        meta = self.metadata
+        declared = meta.get("candidate_floor")
+        if declared is not None and (type(declared) not in (int, float) or not 0 <= declared <= 1):
+            raise PrelabelError("模型回報的收集下限無效。")
+        floor = max(declared, requested) if declared is not None else None
+        # An explicit whole-image, all-class guarantee is required for negative evidence.
+        if (region or meta.get("coverage") == "partial" or meta.get("top_k") is not None
+                or meta.get("truncated") or meta.get("all_classes") is False
+                or meta.get("postprocess_matches") is False or meta.get("class_filter")):
+            return floor, "partial"
+        if (floor is not None and meta.get("coverage") == "complete" and meta.get("all_classes") is True
+                and meta.get("postprocess_matches") is True):
+            return floor, "complete"
+        return floor, "unknown"
 
 
 def python_interpreter(value: str) -> str:
@@ -170,10 +228,16 @@ def predict_with_python(script: Path, interpreter: str, image: Path, task: Predi
                 if task == "classification":
                     raise PrelabelError("Python 分類腳本需回傳 classification 物件，內含 label 和 score。")
                 raise PrelabelError("Python 腳本需回傳含有 predictions 陣列的 JSON 物件。")
-            return value[key]
+            if ("heatmap" in value or (isinstance(value[key],list) and any(
+                    isinstance(s,dict) and ("mask_patch" in s or s.get("shape_type")=="mask") for s in value[key]))):
+                raise PrelabelError("影像資料請使用 predict 外掛，不支援透過標準輸出傳送。")
+            return ProviderResult(value[key], value)
 
 
-def yolo_predictor(model_path: Path, confidence: float, task: PredictionTask = "detection") -> Callable[[Path], Any]:
+def yolo_predictor(model_path: Path, confidence: float, task: PredictionTask = "detection", *,
+                   iou: float | None = None) -> Callable[[Path], Any]:
+    if iou is not None and (task != "detection" or type(iou) not in (int, float) or not 0 <= iou <= 1):
+        raise PrelabelError("YOLO 偵測的 IoU 必須介於 0 和 1。")
     model = None
 
     def predict(image: Path) -> Any:
@@ -188,7 +252,7 @@ def yolo_predictor(model_path: Path, confidence: float, task: PredictionTask = "
             except Exception as exc:
                 raise PrelabelError("無法載入 YOLO 模型。請確認檔案完整且格式受支援。") from exc
 
-        prediction = model(str(image), conf=confidence, verbose=False)[0]
+        prediction = model(str(image), conf=confidence, verbose=False, **({"iou": iou} if iou is not None else {}))[0]
         if task == "classification":
             probabilities = getattr(prediction, "probs", None)
             if probabilities is None:
@@ -196,7 +260,7 @@ def yolo_predictor(model_path: Path, confidence: float, task: PredictionTask = "
             class_id = int(probabilities.top1)
             names = model.names
             label = names.get(class_id, class_id) if isinstance(names, dict) else names[class_id]
-            return {"label": str(label), "score": float(probabilities.top1conf)}
+            return ProviderResult({"label": str(label), "score": float(probabilities.top1conf)}, {"top_k": 1})
         boxes = prediction.boxes
         if boxes is None:
             raise PrelabelError("這個 YOLO 模型未回傳偵測框。請選擇偵測或分割模型。")
@@ -217,7 +281,7 @@ def yolo_predictor(model_path: Path, confidence: float, task: PredictionTask = "
                 points = [[x1, y1], [x2, y2]]
                 shape_type = "rectangle"
             shapes.append({"label": label, "score": float(box.conf[0]), "points": points, "shape_type": shape_type})
-        return shapes
+        return ProviderResult(shapes, {"candidate_floor": confidence, "coverage": "partial"})
 
     return predict
 
@@ -348,10 +412,28 @@ def validate_classification(value: Any, confidence: float) -> dict[str, Any] | N
         label.encode("utf-8")
     except UnicodeError as exc:
         raise PrelabelError("整張分類的 label 需為有效的 UTF-8 文字。") from exc
-    return {"label": label.strip(), "score": round(score, 4)} if score >= confidence else None
+    return {"label": label.strip(), "score": score} if score >= confidence else None
 
 
-def validate_predictions(value: Any, width: int, height: int, confidence: float) -> list[dict[str, Any]]:
+def validate_heatmap(raw, size):
+    """Accept only a complete single grayscale plane. Strip all ancillary PNG metadata."""
+    try:
+        if (not isinstance(raw,dict) or set(raw)!={"png_base64"} or not isinstance(raw["png_base64"],str)
+                or len(raw["png_base64"])>MAX_PREVIEW_BYTES or size[0]*size[1]>mask_codec.MAX_MASK_PIXELS):
+            raise ValueError
+        data=base64.b64decode(raw["png_base64"],validate=True)
+        mask_codec._check_png(data,size)
+        with Image.open(io.BytesIO(data),formats=["PNG"]) as image:
+            if image.n_frames!=1 or image.mode!="L" or image.size!=size:
+                raise ValueError
+            buffer=io.BytesIO()
+            Image.frombytes("L",size,image.tobytes()).save(buffer,format="PNG")
+            return buffer.getvalue()
+    except (OSError,ValueError,SyntaxError,Image.DecompressionBombError) as exc:
+        raise PrelabelError("熱圖須為與原圖同尺寸的單張 8-bit 灰階 PNG。") from exc
+
+
+def validate_predictions(value: Any, width: int, height: int, confidence: float, *, normalized=False) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > 500:
         raise PrelabelError("predictions 必須是最多 500 個項目的陣列。")
     predictions = []
@@ -366,6 +448,22 @@ def validate_predictions(value: Any, width: int, height: int, confidence: float)
             if type(score) not in (int, float) or not 0 <= score <= 1:
                 raise ValueError
             shape_type = shape.get("shape_type", "rectangle")
+            if shape_type == "mask":
+                label.encode("utf-8")
+                if normalized:
+                    patch = mask_codec.labelme_patch_fields(shape)
+                else:
+                    patch = shape.get("mask_patch")
+                    if ("mask" in shape or "points" in shape or not isinstance(patch,dict)
+                            or set(patch) != {"x","y","width","height","png_base64"}):
+                        raise ValueError
+                candidate = mask_codec.mask_patch_to_labelme(patch,width,height,
+                                                            shape=dict(label=label.strip(),score=score))
+                if score >= confidence:
+                    predictions.append(candidate)
+                continue
+            if "mask_patch" in shape or "mask" in shape:
+                raise ValueError
             raw_points = shape.get("points")
             if not isinstance(raw_points, list) or not (
                 (shape_type == "rectangle" and len(raw_points) == 2)
@@ -392,5 +490,5 @@ def validate_predictions(value: Any, width: int, height: int, confidence: float)
         except (TypeError, ValueError, OverflowError) as exc:
             raise PrelabelError(f"第 {index} 筆預測的標籤、信心度或像素座標無效。") from exc
         if score >= confidence:
-            predictions.append({"label": label.strip(), "score": round(score, 4), "points": points, "shape_type": shape_type})
+            predictions.append({"label": label.strip(), "score": score, "points": points, "shape_type": shape_type})
     return predictions

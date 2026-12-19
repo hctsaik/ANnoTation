@@ -1,0 +1,14 @@
+schema: spec-driven
+
+context: |
+  Annotation 是本機優先的 React/TypeScript + Python 影像標註工作台。使用繁體中文撰寫規格與介面。
+  先讀 openspec/README.md 的順序、openspec/project.md 的資料契約，再讀指定 change。
+  正式介面保留資料集、標注工作台、匯出。不得拿 full-workflow 的隱藏頁當作正式入口。
+  維持原圖不變，保護人工標註、既有 LabelMe 欄位、NativeApp 授權及外部編輯衝突檢查。
+  不要從已安裝的 release、其他專案或暫存資料夾整包覆蓋此工作樹。
+rules:
+  specs:
+    - 每條需求使用 SHALL 或 MUST。每個情境有唯一代碼、WHEN 和可觀察的 THEN。
+  tasks:
+    - 使用未勾選的數字編號。每項列出檔案或符號、單一交付物、驗收方式及情境代碼。
+    - 依 openspec/README.md 的交接規則，一次只實作被指定的一個任務，通過驗證才勾選。

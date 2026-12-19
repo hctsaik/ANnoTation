@@ -1,0 +1,7 @@
+.cv-edit { padding: 10px 14px; height: 100dvh; overflow: auto; background:#f4f7fb; }
+.cv-edit-head,.cv-edit-head form { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.cv-edit-head { margin-bottom:10px; gap:16px; }
+.cv-edit-head .cv-edit-save { margin-left:auto; background:#3659bc; color:white; font-weight:650; }
+.cv-edit-head [role=alert] { color:#9c392b; }
+.cv-edit .canvas-frame { height:clamp(240px,calc(100dvh - 275px),85dvh); max-height:none; min-height:240px; }
+.cv-edit .canvas-panel { width:100%; }

@@ -1,0 +1,54 @@
+.analysis-class-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+}
+
+.analysis-class-controls input,
+.analysis-class-controls select {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 8px;
+  color: var(--analysis-ink);
+  background-color: var(--analysis-paper);
+  border: 1px solid var(--analysis-line);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.analysis-class-controls input::placeholder {
+  color: var(--analysis-subtle);
+}
+
+.analysis-class-chart .analysis-class-count {
+  margin: 7px 0 5px;
+  color: var(--analysis-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.analysis-class-chart .analysis-bars {
+  max-height: 154px;
+}
+
+.analysis-class-chart .analysis-bar {
+  grid-template-columns: minmax(72px, 36%) minmax(0, 1fr) 7ch;
+}
+
+.analysis-class-chart .analysis-bar-track > span {
+  min-width: 2px;
+}
+
+@media (pointer: coarse) {
+  .analysis-class-controls input,
+  .analysis-class-controls select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .analysis-class-chart .analysis-bars {
+    max-height: 187px;
+  }
+}

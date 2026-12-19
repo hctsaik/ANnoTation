@@ -285,15 +285,21 @@ def negative_sample_revision(file_path: str) -> str:
     return f"{image_stat.st_size}:{image_stat.st_mtime_ns}:{sidecar_digest}"
 
 
-def _read_export_review(file_path: str | None) -> dict:
-    if not file_path:
-        return {}
-    path = Path(file_path)
-    try:
-        review = json.loads(path.with_name(path.name + ".review.json").read_bytes())
-    except (OSError, UnicodeError, ValueError):
-        return {}
-    return review if isinstance(review, dict) else {}
+def _review_exclusion(review: dict, *, legacy: bool = False) -> str:
+    if review["work_state"] == "excluded":
+        return "excluded"
+    if review["work_state"] == "needs_review":
+        if review.get("legacy_rejected"):
+            return "" if legacy else "review_rejected"
+        return "needs_review"
+    return ""
+
+
+def _excluded_example(item: dict, review: dict, reason: str) -> dict:
+    example = {"name": Path(item.get("file_path") or item["item_id"]).name, "reason": reason}
+    if review.get("work_reason"):
+        example["work_reason"] = review["work_reason"]
+    return example
 
 
 def _exportable_shapes(raw: list[dict], parsed: list[dict], item: dict) -> bool:
@@ -318,8 +324,22 @@ def _exportable_shapes(raw: list[dict], parsed: list[dict], item: dict) -> bool:
     return True
 
 
+def _mask_conflict(item: dict, raw: object, formats: list[str]) -> dict | None:
+    # ImageFolder consumes only image-level classes. The other current writers
+    # emit object geometry but cannot preserve a bitmap, even alongside a box.
+    unsupported = [fmt for fmt in formats if fmt != "imagefolder"]
+    if unsupported and isinstance(raw, list) and any(
+        isinstance(shape, dict) and (
+            shape.get("shape_type") == "mask" or shape.get("mask") is not None or shape.get("mask_patch") is not None
+        ) for shape in raw
+    ):
+        return {"item_id": item["item_id"], "name": Path(item.get("file_path") or item["item_id"]).name,
+                "formats": unsupported}
+    return None
+
+
 def plan_react_export(
-    items: list[dict], classifications: dict[str, str], formats: list[str], *, reviews: dict[str, dict] | None = None,
+    items: list[dict], classifications: dict[str, str], formats: list[str], *, reviews: dict[str, dict],
 ) -> tuple[dict, dict]:
     """Plan and snapshot the exact rows and annotation shapes used by each selected format."""
     includes_detection = any(fmt in {"coco_json", "yolo_txt", "pascal_voc"} for fmt in formats)
@@ -329,14 +349,14 @@ def plan_react_export(
     exclusions: dict[str, int] = {}
     examples: list[dict] = []
     scope_hash = hashlib.sha256(json.dumps(formats).encode("utf-8"))
+    mask_conflicts = []
     annotated = negative = classified = 0
     for item in items:
         item_id = item["item_id"]
         file_path = item.get("file_path", "")
-        review = reviews[item_id] if reviews is not None else _read_export_review(file_path)
+        review = reviews[item_id]
         classification = str(classifications.get(item_id) or "").strip()
-        annotation = _load_xany_annotation(file_path)
-        raw = annotation.get("shapes", []) if isinstance(annotation, dict) else None
+        raw = review["raw"]
         shapes: list[dict] = []
         if isinstance(raw, list):
             try:
@@ -344,16 +364,15 @@ def plan_react_export(
             except (AttributeError, TypeError, ValueError, OverflowError):
                 pass
         has_shapes = isinstance(raw, list) and _exportable_shapes(raw, shapes, item)
-        verified_negative = False
-        revision = ""
-        if review.get("status") == "approved" and review.get("negative_sample_revision"):
-            revision = negative_sample_revision(file_path)
-            verified_negative = bool(revision and revision == review["negative_sample_revision"])
-        reason = ""
+        verified_negative = review["review_negative"]
+        reason = _review_exclusion(review)
         if not file_path or not Path(file_path).is_file():
             reason = "missing_image"
-        elif review.get("status") == "rejected":
-            reason = "review_rejected"
+        elif reason:
+            pass
+        elif conflict := _mask_conflict(item, raw, formats):
+            mask_conflicts.append(conflict)
+            reason = "unsupported_mask"
         elif raw and not has_shapes and (includes_detection or not classification):
             reason = "unsupported_annotation"
         elif requires_classification and not classification:
@@ -363,14 +382,14 @@ def plan_react_export(
         elif not (has_shapes or verified_negative or classification):
             reason = "unfinished"
         scope_hash.update(json.dumps(
-            [item_id, review.get("status"), classification, reason, revision if verified_negative else "",
+            [item_id, review["work_revision"], review["work_state"], classification, reason,
              shapes if has_shapes else [], item.get("width"), item.get("height"), item.get("jpeg_orientation")],
             ensure_ascii=False,
         ).encode("utf-8"))
         if reason:
             exclusions[reason] = exclusions.get(reason, 0) + 1
             if len(examples) < 10:
-                examples.append({"name": Path(file_path).name if file_path else item_id, "reason": reason})
+                examples.append(_excluded_example(item, review, reason))
             continue
         included_ids.append(item_id)
         shapes_map[item_id] = shapes if has_shapes else []
@@ -387,23 +406,36 @@ def plan_react_export(
         "excluded_items": len(items) - len(included_ids),
         "excluded_by_reason": exclusions,
         "excluded_examples": examples,
+        "mask_conflicts": mask_conflicts,
         "revision": scope_hash.hexdigest(),
     }, shapes_map
 
 
 def plan_streamlit_export(
-    items: list[dict], classifications: dict[str, str], formats: list[str], *, reviews: dict[str, dict] | None = None,
+    items: list[dict], classifications: dict[str, str], formats: list[str], *, reviews: dict[str, dict],
 ) -> tuple[dict, dict]:
     """Keep the legacy dataset membership and CSV rows, including empty annotations."""
     shapes_map = {}
     scope_hash = hashlib.sha256(json.dumps(["streamlit", formats]).encode("utf-8"))
+    mask_conflicts = []
     annotated = negative = classified = 0
     malformed = []
+    exclusions: dict[str, int] = {}
+    examples = []
     for item in items:
         item_id = item["item_id"]
-        path = item.get("file_path", "")
-        annotation = _load_xany_annotation(path)
-        raw = annotation.get("shapes", []) if isinstance(annotation, dict) else None
+        review = reviews[item_id]
+        raw = review["raw"]
+        reason = _review_exclusion(review, legacy=True)
+        if not reason and (conflict := _mask_conflict(item, raw, formats)):
+            mask_conflicts.append(conflict)
+            reason = "unsupported_mask"
+        scope_hash.update(json.dumps([item_id, review["work_state"], review["work_revision"], reason]).encode())
+        if reason:
+            exclusions[reason] = exclusions.get(reason, 0) + 1
+            if len(examples) < 10:
+                examples.append(_excluded_example(item, review, reason))
+            continue
         parse_error = False
         try:
             shapes = _parse_shapes(raw)
@@ -413,25 +445,24 @@ def plan_streamlit_export(
             parse_error = True
         shapes_map[item_id] = shapes
         classification = classifications.get(item_id, "")
-        review = reviews[item_id] if reviews is not None else _read_export_review(path)
         annotated += bool(raw)
         classified += bool(classification)
-        negative += bool(review.get("status") == "approved" and review.get("negative_sample_revision") and
-                         review["negative_sample_revision"] == negative_sample_revision(path))
+        negative += int(review["review_negative"])
         scope_hash.update(json.dumps([
-            item_id, classification, raw, review.get("status"), parse_error,
+            item_id, classification, raw, review["review_status"], parse_error,
             item.get("width"), item.get("height"), item.get("jpeg_orientation"),
         ]).encode("utf-8"))
     return {
         "total_items": len(items),
-        "included_items": len(items),
+        "included_items": len(shapes_map),
         "annotated_items": annotated,
         "negative_items": negative,
         "classified_items": classified,
-        "excluded_items": 0,
-        "excluded_by_reason": {},
-        "excluded_examples": [],
-        "confirmation_items": len(items) - annotated,
+        "excluded_items": len(items) - len(shapes_map),
+        "excluded_by_reason": exclusions,
+        "excluded_examples": examples,
+        "mask_conflicts": mask_conflicts,
+        "confirmation_items": len(shapes_map) - annotated - negative,
         "malformed_items": malformed,
         "revision": scope_hash.hexdigest(),
     }, shapes_map
@@ -439,44 +470,39 @@ def plan_streamlit_export(
 
 def _plan_react_export_scope(
     items: list[dict], classifications: dict[str, str], formats: list[str], policy: str, approved_only: bool,
+    *, manifest_id: str, review_reader,
 ) -> tuple[dict, dict]:
     planner = plan_streamlit_export if policy == "streamlit" else plan_react_export
-    if not approved_only:
-        return planner(items, classifications, formats)
-
-    approved_items = []
     reviews = {}
+    cohort = []
+    classification_only = "imagefolder" in formats and set(formats) <= {"imagefolder", "csv"}
     for item in items:
-        path = item.get("file_path")
-        if not path:
-            continue
-        review = _read_export_review(path)
-        if review.get("status") != "approved":
-            continue
-        negative_revision = review.get("negative_sample_revision")
-        if negative_revision and negative_revision != negative_sample_revision(path):
-            continue
-        approved_items.append(item)
-        reviews[item["item_id"]] = review
-
-    scope, shapes = planner(approved_items, classifications, formats, reviews=reviews)
-    if policy == "streamlit":
-        scope["confirmation_items"] -= scope["negative_items"]
-    revision = hashlib.sha256(json.dumps([
-        "approved_only", scope["revision"],
-        [(item_id, review.get("negative_sample_revision")) for item_id, review in reviews.items()],
-    ]).encode("utf-8")).hexdigest()
-    return {**scope, "approved_only": True, "source_total_items": len(items), "revision": revision}, shapes
+        iid = item["item_id"]
+        review = review_reader(manifest_id, item, classifications.get(iid, ""))
+        reviews[iid] = review
+        approved = review["review_status"] == "approved" if classification_only else review["work_state"] == "verified"
+        if not approved_only or approved:
+            cohort.append(item)
+    scope, shapes = planner(cohort, classifications, formats, reviews=reviews)
+    if approved_only:
+        # Changes outside the cohort can also change eligibility.
+        scope.update(approved_only=True, source_total_items=len(items))
+        scope["revision"] = hashlib.sha256(json.dumps([
+            "approved_only", scope["revision"],
+            [(iid, row["work_state"], row["work_revision"]) for iid, row in reviews.items()],
+        ]).encode("utf-8")).hexdigest()
+    return scope, shapes
 
 
 def preview_react_export(
     manifest_id: str, formats: list[str], *, classifications: dict[str, str] | None = None,
-    policy: str = "qualified", approved_only: bool = False,
+    policy: str = "qualified", approved_only: bool = False, review_reader,
 ) -> dict:
     items = [_export_image_item(item) for item in _mdb.get_manifest_items(_cfg.get_manifest_db_path(), manifest_id)]
     if classifications is None:
         classifications = _cfg.load_classifications(manifest_id)
-    return _plan_react_export_scope(items, classifications, formats, policy, approved_only)[0]
+    return _plan_react_export_scope(items, classifications, formats, policy, approved_only,
+                                    manifest_id=manifest_id, review_reader=review_reader)[0]
 
 
 # ─── Split 邏輯 ────────────────────────────────────────────────────────────────
@@ -945,7 +971,7 @@ def _fill_csv_split(csv_path: str, split_groups: dict[str, list[str]]) -> None:
 
 # ─── 主流程 ───────────────────────────────────────────────────────────────────
 
-def execute_logic(params: dict, *, classification_lookup: dict[str, str] | None = None) -> dict:
+def execute_logic(params: dict, *, classification_lookup: dict[str, str] | None = None, review_reader=None) -> dict:
     """
     params:
         manifest_id: str
@@ -1011,12 +1037,15 @@ def execute_logic(params: dict, *, classification_lookup: dict[str, str] | None 
     if react_scope is not None:
         plan, scoped_shapes = _plan_react_export_scope(
             items, classifications, export_formats, react_scope.get("policy", "qualified"),
-            react_scope.get("approved_only") is True,
+            react_scope.get("approved_only") is True, manifest_id=manifest_id, review_reader=review_reader,
         )
         _base["scope"] = plan
         if react_scope.get("revision") and react_scope["revision"] != plan["revision"]:
             return {**_base, "mode": "scope_changed",
                     "error": "資料集內容已變更。請重新確認匯出範圍。"}
+        if legacy_policy and plan.get("mask_conflicts"):
+            return {**_base, "mode": "scope_blocked",
+                    "error": "Streamlit 相容匯出無法保留遮罩。請改用符合格式的影像或取消不支援的格式。"}
         if not plan["included_items"]:
             return {**_base, "mode": "scope_blocked", "error": "所選格式目前沒有可匯出的影像。"}
         if plan.get("malformed_items"):

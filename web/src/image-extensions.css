@@ -1,0 +1,51 @@
+.image-extension-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.image-extension-remove {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  font-size: 16px;
+}
+
+.image-extension-add {
+  display: grid;
+  gap: 5px;
+  margin-top: 10px;
+  color: var(--control-text);
+  font-size: 12px;
+}
+
+.image-extension-add > div {
+  display: flex;
+  gap: 6px;
+  width: min(100%, 20rem);
+}
+
+.form-stack .local-source-formats .image-extension-add input {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.image-extension-add > div > button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.image-extension-add small {
+  color: var(--hint-text);
+  line-height: 1.4;
+}
+
+.image-extension-add [role="alert"] {
+  color: #9b1c1c;
+}
