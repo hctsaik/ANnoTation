@@ -10,6 +10,8 @@ export type RecentModel = {
   name: string;
   pythonPath: string;
   confidence: number;
+  floor?: number;
+  iou?: number;
 };
 
 export function recentModelKey(model: RecentModel) {
@@ -24,6 +26,8 @@ function isRecentModel(value: unknown): value is RecentModel {
     typeof model.source === "string" && model.source.length > 0 && model.source.length <= 4096 &&
     typeof model.name === "string" && model.name.length <= 255 &&
     typeof model.pythonPath === "string" && model.pythonPath.length <= 4096 &&
+    (model.iou === undefined || (typeof model.iou === "number" && model.iou >= 0 && model.iou <= 1)) &&
+    (model.floor === undefined || (typeof model.floor === "number" && model.floor >= 0 && model.floor <= (model.confidence ?? 0))) &&
     typeof model.confidence === "number" && model.confidence >= 0 && model.confidence <= 1;
 }
 
@@ -32,7 +36,7 @@ export function readRecentModels(): RecentModel[] {
     const data: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
     if (!Array.isArray(data)) return [];
     return data.filter(isRecentModel).slice(0, MAX_MODELS)
-      .map(({ provider, task, source, name, pythonPath, confidence }) => ({ provider, task, source, name, pythonPath, confidence }));
+      .map(({ provider, task, source, name, pythonPath, confidence, floor, iou }) => ({ provider, task, source, name, pythonPath, confidence, floor, iou }));
   } catch {
     return [];
   }

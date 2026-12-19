@@ -418,6 +418,62 @@ class AnnotationService:
             raise ServiceError(404, "Dataset not found")
         return manifest
 
+    @staticmethod
+    def _valid_resume(value: Any) -> bool:
+        return (
+            isinstance(value, dict)
+            and set(value) == {"manifest_id", "item_id", "label", "zoom", "x", "y"}
+            and all(isinstance(value[k], str) and _ID_PATTERN.fullmatch(value[k]) for k in ("manifest_id", "item_id"))
+            and isinstance(value["label"], str) and len(value["label"]) <= 256
+            and all(type(value[k]) in (int, float) and 0 <= value[k] <= 1 for k in ("x", "y"))
+            and type(value["zoom"]) in (int, float) and 0.25 <= value["zoom"] <= 40
+        )
+
+    def last_work(self) -> dict | None:
+        path = self.data_dir / "last-work-v1.json"
+        try:
+            if path.is_symlink() or path.stat().st_size > 8192:
+                return None
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if self._valid_resume(value) else None
+        except (OSError, ValueError, RecursionError):
+            return None
+
+    def remember_work(self, manifest_id: str, body: dict) -> dict:
+        if not self._valid_resume(body) or body["manifest_id"] != manifest_id:
+            raise ServiceError(400, "無效的工作位置。")
+        with self._annotation_lock:
+            self._raw_item(manifest_id, body["item_id"])
+            try:
+                _atomic_json(self.data_dir / "last-work-v1.json", body)
+            except OSError as exc:
+                raise ServiceError(409, "無法記住工作位置，請檢查磁碟空間。") from exc
+        return {"saved": True}
+
+    def folder_access(self, manifest: dict) -> str:
+        folder = (manifest.get("source_config") or {}).get("folder_path")
+        if self.folder_grant_resolver is None or not folder:
+            return "local"
+        grant = self._review_grants.get(Path(folder))
+        if grant and grant.get("folder_grant_id"):
+            try:
+                if self._local_source_settings(grant)[0] == Path(folder):
+                    return "authorized"
+            except ServiceError:
+                pass
+        return "renew"
+
+    def renew_folder_access(self, manifest_id: str, body: dict) -> dict:
+        manifest = self._manifest(manifest_id)
+        folder = (manifest.get("source_config") or {}).get("folder_path")
+        if not folder or self.folder_grant_resolver is None or set(body) != {"folder_grant_id"}:
+            raise ServiceError(400, "請用 NativeApp 選取原影像資料夾。")
+        root, _, _ = self._local_source_settings(body)
+        if root != Path(folder):
+            raise ServiceError(409, "選到不同的資料夾，請重新選取原影像資料夾。")
+        self._review_grants[root] = {"folder_grant_id": body["folder_grant_id"]}
+        return {"folder_access": "authorized"}
+
     def _folder_scope(self, manifest_id: str) -> str:
         manifest = self._manifest(manifest_id)
         # Reopening a folder creates a new manifest.  Keep its preferences
@@ -1550,6 +1606,7 @@ class AnnotationService:
         return {
             "manifest_id": manifest_id,
             "manifest_name": result.get("manifest_name", manifest_id),
+            "folder_access": self.folder_access(manifest),
             "total": len(items),
             "annotated": annotated,
             "pending": len(items) - annotated,

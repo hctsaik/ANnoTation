@@ -1746,6 +1746,19 @@ describe("ANnoTation workflow shell", () => {
     return { canvas, b, menu, annotation };
   }
 
+  it("keeps the selected rectangle when switching from unavailable inline SAM to Segmentation", async () => {
+    mocks.api.samCapabilities.mockRejectedValueOnce(new Error("請在 NativeApp 授權影像資料夾後再試。"));
+    await openMixedHandoff();
+    fireEvent.click(screen.getByRole("button", {name:"選取第 1 個框選"}));
+    fireEvent.click(screen.getByRole("button", {name:"SAM 遮罩"}));
+    const useExternal = await screen.findByRole("button", {name:"改用 ↗ Segmentation"});
+    expect(mocks.openSegmentation).not.toHaveBeenCalled();
+    fireEvent.click(useExternal);
+    await waitFor(() => expect(mocks.openSegmentation).toHaveBeenCalledOnce());
+    expect(mocks.api.prepareSegmentationHandoff).toHaveBeenCalledExactlyOnceWith("demo", "img-a", 0, initialRevision);
+    expect(mocks.api.saveAnnotation).not.toHaveBeenCalled();
+  });
+
   it("Studio sends exactly the selected polygon through the existing native SAM handoff", async () => {
     const { b } = await openMixedHandoff();
     fireEvent.click(b);
@@ -2084,6 +2097,7 @@ describe("ANnoTation workflow shell", () => {
     mocks.pickExecutable.mockResolvedValue("C:\\Tools\\labelme.exe");
     render(<App />);
     await screen.findByRole("heading", { name: "標注工作台" });
+    await screen.findByLabelText("圖片與標注框");
     const stages = within(screen.getByRole("navigation", { name: "工作流程" }));
 
     fireEvent.click(stages.getByRole("button", { name: /資料集/ }));

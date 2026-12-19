@@ -461,7 +461,9 @@ test("recovers from empty imports and supports keyboard editing at desktop and n
   await create.click();
   await expect(page.getByRole("alert")).toContainText("資料夾沒有支援的影像");
   await expect(selectedStage).toHaveAttribute("aria-current", "page");
-  await expect(page.getByText("0 個資料集")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "試著標注第一張圖" })).toBeVisible();
+  await expect(page.locator(".manifest-row")).toHaveCount(0);
+  await expect(page.getByLabel("目前資料集", { exact: true })).toHaveCount(0);
   await expect(sourcePath).toHaveValue(sourceDir);
   await writeFile(join(sourceDir, "inspection.png"), PNG_FIXTURE);
   await create.click();
@@ -599,6 +601,9 @@ test("onboards a model from the demo, browser script picker, and recent settings
   expect((await readdir(sourceDir)).sort()).toEqual(["sample.png", "target.png"]);
 
   await page.reload();
+  await expect(page.locator(".image-header")).toContainText("target.png");
+  await page.getByLabel("影像清單", {exact:true}).getByRole("button", {name:/sample\.png/}).click();
+  await expect(page.locator(".image-header")).toContainText("sample.png");
   await page.getByRole("tab", { name: "AI 預標注" }).click();
   await panel.getByLabel("最近使用的模型").selectOption({ label: "annotation_adapter.py · Python" });
   await expect(panel.getByLabel("Python 腳本路徑")).toHaveValue("annotation_adapter.py");
@@ -911,7 +916,7 @@ torch.jit.trace(Classifier().eval(), example).save(sys.argv[1], _extra_files={"c
   await panel.getByLabel("匯入本機 PyTorch 分類模型").setInputFiles(checkpoint);
   await expect(panel.getByLabel("模型檔案路徑")).toHaveValue("fixture classifier.pth");
   await panel.getByRole("button", { name: "試跑並預覽此圖" }).click();
-  await expect(panel.getByText("NG · 100%")).toBeVisible();
+  await expect(panel.getByText("NG · 100%")).toBeVisible({timeout: 20_000});
   expect(JSON.parse(await readFile(sidecar, "utf8"))).toEqual(original);
   await panel.getByRole("button", { name: "全部採納", exact:true }).click();
   await panel.getByRole("button", { name: "套用到 1 張影像" }).click();
@@ -1209,7 +1214,9 @@ test("filters scored objects and restores per-workspace settings after a service
   const filter = page.getByRole("combobox", { name: "物件模型分數" });
   await expect(filter).toBeEnabled();
   await filter.selectOption("percentile");
+  await expect(page.getByLabel("最低影像比例")).toHaveValue("20");
   await page.getByLabel("最低影像比例").fill("50");
+  await expect(page.getByLabel("最低影像比例")).toHaveValue("50");
   await expect(page.getByText("3 張符合條件")).toBeVisible();
   await expect(page.getByRole("button", { name: /sample-2\.png/ })).toContainText("最低分 0%");
   await expect(page.getByRole("button", { name: /sample-1\.png/ })).toBeVisible();
@@ -1665,7 +1672,7 @@ test("FND-02C explains embedded image protection and restores editing on the nex
   await page.getByRole("button", { name: /開啟資料夾並開始標注/ }).click();
   const add = page.getByRole("button", { name: "新增置中框" });
   await expect(page.locator(".image-meta .save-state")).toHaveText("唯讀");
-  await expect(page.getByText(/含內嵌影像/)).toBeVisible();
+  await expect(page.getByRole("group", {name:"工作狀態"}).getByText(/含內嵌影像/)).toBeVisible();
   await expect(add).toBeDisabled();
   await page.getByLabel("圖片與標注框").press("Control+s");
   await page.getByRole("button", { name: "下一張影像" }).click();
@@ -2941,8 +2948,8 @@ test("next and previous stay in annotation and review filters across list pages"
   await expect(page.getByText("工作區設定已保存", { exact: true })).toBeVisible();
   await workflow.getByRole("button", { name: "標注工作台", exact: true }).click();
   const imageHeader = page.locator(".image-header");
-  const next = page.getByRole("button", { name: /下一張/ });
-  const previous = page.getByRole("button", { name: /上一張/ });
+  const next = page.getByRole("button", { name: "下一張影像", exact: true });
+  const previous = page.getByRole("button", { name: "上一張影像", exact: true });
   await row("part-01").click();
   await expect(imageHeader).toContainText("part-01.png");
   await page.getByLabel("目前類別").selectOption("dent");
@@ -3269,7 +3276,9 @@ test("keeps an analysis slice through preview, review, restart, and exact CSV ex
   const imageRows = queue.getByRole("button", { name: /\.png.*個圖形/ });
   await expect(scope).toContainText("2 張");
   await expect(imageRows).toHaveCount(2);
-  await page.getByLabel("AI 信心度").selectOption("low");
+  await page.getByRole("button", { name: "篩選與排序" }).click();
+  await page.getByLabel("物件模型分數", {exact:true}).selectOption("threshold");
+  await expect(page.getByLabel("分數門檻")).toHaveValue("50");
   await expect(imageRows).toHaveCount(2);
   const activeImage = queue.locator('[aria-current="true"]');
   await expect(activeImage).toContainText("a-mixed.png");

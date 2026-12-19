@@ -1,3 +1,5 @@
+import { FirstRunPractice } from "./FirstRunPractice";
+import { useWorkPosition } from "./workPosition";
 import { QualityPanel } from "./QualityPanel";
 import { SampleQueues, queueReason } from "./SampleQueues";
 import type { Recipe, SampleResult } from "./api";
@@ -5,7 +7,7 @@ import { ExtensionPanel, type ExtensionAccessList } from "./ExtensionPanel";
 import { EnhancementPanel } from "./EnhancementPanel";
 import { displayMask } from "./maskBitmap";
 import type { SamConnection } from "./InlineSamPanel";
-import { WORK_STATES, type WorkAction } from "./types";
+import { WORK_STATES, type WorkAction, type CanvasView } from "./types";
 import { StudioFiltersPanel, type StudioMode, type Region } from "./StudioControls";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
@@ -213,6 +215,7 @@ export default function App() {
   const desktopHost = isDesktopHost();
   const filePickerHost = desktopHost || isNativeAppHost();
   const directoryPicker = useDirectoryPicker();
+  const [practice, setPractice] = useState(false);
   const [manifests, setManifests] = useState<Manifest[]>([]);
   const [manifestId, setManifestId] = useState("");
   const [lockedLabels, setLockedLabels] = useState<ReadonlySet<string>>(() => new Set());
@@ -230,14 +233,18 @@ export default function App() {
   const [imageLoading, setImageLoading] = useState(false);
   const [gestureActive, setGestureActive] = useState(false);
   const [closeWarning, setCloseWarning] = useState<string | null>(null);
+  const advanceAfterSave = useRef<null | { item: string; next: string; revision: number }>(null);
   const [savingInPlace, setSavingInPlace] = useState(false);
   const [saveConflict, setSaveConflict] = useState<"pending" | "comparing" | null>(null);
   const busy = blockingOperation || gestureActive || savingInPlace || saveConflict === "comparing";
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const position = useWorkPosition(setNotice);
+  const returnedObject = useRef<{manifest: string; item: string; index: number} | null>(null);
   const [segmentationAvailable, setSegmentationAvailable] = useState(false);
+  const [fallbackRequest, setFallbackRequest] = useState<{ item: string; id?: string }>();
   const [segmentationActive, setSegmentationActive] = useState(false);
-  const segmentationTask = useRef<SegmentationTask | null>(null);
+  const segmentationTask = useRef<(SegmentationTask & {view?: CanvasView; activeLabel?: string}) | null>(null);
   const segmentationWorking = useRef(false);
   const receiveSegmentationResult = useRef<(result: SegmentationResult) => Promise<void>>(async () => {});
   const [panel, setPanel] = useState<DataPanel>("source");
@@ -291,6 +298,14 @@ export default function App() {
     return saved === "standard" || saved === "balanced" ? saved : "image";
   });
   const [displayRecipe, setDisplayRecipe] = useState<{manifest: string; recipe: Recipe} | null>(null);
+  const extensionPanel = useRef<HTMLDetailsElement>(null);
+  function openExtensions() {
+    setCanvasFocus(false);
+    showPanel("inspector", true);
+    setInspector("settings");
+    if (extensionPanel.current) extensionPanel.current.open = true;
+    requestAnimationFrame(() => extensionPanel.current?.querySelector("summary")?.focus());
+  }
   const recipePanel = useRef<HTMLDetailsElement>(null);
   const [recipeList,setRecipeList]=useState<{id:string;rows:import("./api").SavedRecipe[]}>();
   const onRecipes=useCallback((rows:import("./api").SavedRecipe[])=>setRecipeList({id:manifestId,rows}),[manifestId]);
@@ -407,6 +422,17 @@ export default function App() {
     return () => { active = false; };
   }, [folderAccess]);
 
+  async function renewFolder() {
+    const selected = await directoryPicker.pick("dataset");
+    if (!selected) return false;
+    if (typeof selected === "string" || !selected.grantId) throw new Error("請從 NativeApp 選取原影像資料夾。");
+    await api.renewFolder(manifestId, selected.grantId);
+    setWorkspace(old => old?.manifest_id === manifestId ? { ...old, folder_access: "authorized" } : old);
+    setError("");
+    setNotice("已重新授權原影像資料夾，工作位置與標註已保留。");
+    return true;
+  }
+
   async function choosePath(kind: "dataset" | "export" | "tool") {
     try {
       if (kind === "tool") {
@@ -435,13 +461,23 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    api.manifests().then(({ manifests: found }) => {
+    api.manifests().then(({ manifests: found, resume }) => {
       if (!active) return;
+      position.enabled.current = resume !== undefined;
+      // A newly assigned NativeApp/LV batch always takes precedence over an older bookmark.
+      if (resume && resume.manifest_id === found[0]?.manifest_id) {
+        lastImageByManifest.current.set(resume.manifest_id, resume.item_id);
+        activeClassByManifest.current.set(resume.manifest_id, resume.label);
+        position.latest.current = resume;
+        position.remember(resume);
+      }
       setManifests(found);
       if (found[0]) {
         // Hand the pending read to the workspace before clearing the startup guard.
         setOperation("reading");
         setManifestId(found[0].manifest_id);
+      } else {
+        setStage("data");
       }
       setLoading(false);
     }).catch((reason: unknown) => {
@@ -870,6 +906,18 @@ export default function App() {
       imagePrefetch.clear();
     }
   }, [stage, confidenceReady, manifestId, selectedId, selectedDetailReady, imagePrefetch, filteredItems]);
+  useEffect(() => {
+    if (!selectedDetailReady || stage !== "workspace" || !manifestId || !selectedId) return;
+    position.remember({
+      manifest_id: manifestId, item_id: selectedId,
+      label: activeClassByManifest.current.get(manifestId) ?? "",
+      ...(position.currentView(manifestId, selectedId) ?? { zoom: 1, x: 0.5, y: 0.5 }),
+    }, true);
+    if (returnedObject.current?.item === selectedId && returnedObject.current.manifest === manifestId) {
+      returnedObject.current = null;
+    }
+  }, [selectedDetailReady, stage, manifestId, selectedId, canvasRevision]);
+
   const classSourceLabels = selectedDetailReady ? detail?.item.class_source_labels : undefined;
   const canvasFolder = currentItem ? currentItem.relative_folder ?? "" : null;
   const canvasLabels = useMemo(() => {
@@ -988,6 +1036,11 @@ export default function App() {
         }
         if (command === "save") {
           if (dirty && !busy && !linkedTaskCompleted) saveFromEditor();
+          return;
+        }
+        if (command === "saveAndAdvance") {
+          if ((compact && drawer) || event.repeat) return false;
+          saveAndAdvance();
           return;
         }
         if (command === "verifyAndAdvance") {
@@ -1213,12 +1266,18 @@ export default function App() {
     setSavingInPlace(true);
     setError("");
     try {
-      await persistCurrentAnnotation({ showNotice: !automatic });
+      const saved = await persistCurrentAnnotation({ showNotice: !automatic });
+      const queued = advanceAfterSave.current;
+      if (saved && queued && queued.item === selectedId && queued.next === nextItem?.item_id &&
+          queued.revision === annotationEditRevision.current && annotationSession.current === session) {
+        selectItem(queued.next, filteredItems.indexOf(nextItem), true);
+      }
     } catch (reason) {
       if (annotationSession.current !== session) return;
       setError(`${automatic ? "自動保存失敗" : "保存標注失敗"}：${shortError(reason)}`);
     } finally {
       if (annotationSession.current === session) {
+        advanceAfterSave.current = null;
         annotationSaveInFlight.current = false;
         setSavingInPlace(false);
       }
@@ -1262,6 +1321,13 @@ export default function App() {
     const current = () => !controller.signal.aborted && session === annotationSession.current &&
       edit === annotationEditRevision.current && target === canvasSelection.current.selection?.id;
     return {
+      renewFolder: directoryPicker.available && folderAccess === "grant" ? async () => {
+        if (!await renewFolder() || !current()) return;
+        return api.samCapabilities(manifestId, selectedId, controller.signal);
+      } : undefined,
+      external: segmentationAvailable && !segmentationReason ? () => {
+        if (current()) setFallbackRequest({ item: selectedId, id: target });
+      } : undefined,
       confirmStart: () => !saveConflict && !annotationSaveInFlight.current &&
         (!dirty || window.confirm("使用 SAM 前須先保存目前的標註。要保存並繼續嗎？")),
       async prepare() {
@@ -1336,6 +1402,14 @@ export default function App() {
     canvas?.focus({ preventScroll: true });
   }
 
+  useEffect(() => {
+    if (!fallbackRequest || gestureActive || canvasHandoffBlock) return;
+    setFallbackRequest(undefined);
+    if (selectedId === fallbackRequest.item && shapeSelection?.id === fallbackRequest.id && !segmentationReason)
+      void sendToSegmentation();
+    else setError(segmentationReason || "目前物件已變更，請重新選取。");
+  }, [fallbackRequest, gestureActive, canvasHandoffBlock, selectedId, segmentationReason]);
+
   async function sendToSegmentation() {
     if (!segmentationAvailable || !detail || segmentationReason || busy
       || segmentationTask.current || segmentationWorking.current || annotationSaveInFlight.current) return;
@@ -1369,7 +1443,8 @@ export default function App() {
       if (!extension || image.size > 32 * 1024 * 1024) throw new Error("Segmentation 可接收 32 MiB 以內的 PNG 或 JPEG。");
       const transferName = originalName.replace(/\.[^.]+$/, "") + extension;
       const task = { taskId, manifestId, itemId: selectedId, originalName, transferName };
-      segmentationTask.current = task;
+      segmentationTask.current = { ...task, view: position.currentView(manifestId, selectedId),
+        activeLabel: activeClassByManifest.current.get(manifestId) };
       setSegmentationActive(true);
       await openSegmentation(task, image, { ...annotation, imagePath: transferName });
     } catch (reason) {
@@ -1397,6 +1472,12 @@ export default function App() {
         ...annotation, imagePath: task.originalName,
       }, label);
       if (!saved.saved) throw new Error("Annotation 未確認遮罩已保存。");
+      returnedObject.current = typeof saved.first_shape_index === "number"
+        ? { manifest: task.manifestId, item: task.itemId, index: saved.first_shape_index } : null;
+      if (task.activeLabel) activeClassByManifest.current.set(task.manifestId, task.activeLabel);
+      if (task.view) position.remember({manifest_id: task.manifestId, item_id: task.itemId,
+        label: task.activeLabel ?? "", ...task.view}, true);
+      resumeCanvasFor.current = { itemId: task.itemId, from: document.activeElement };
       setStage("workspace");
       if (task.manifestId === manifestId) {
         const [updatedWorkspace, updatedDetail] = await Promise.all([
@@ -1889,6 +1970,21 @@ export default function App() {
     }
   }
 
+  function saveAndAdvance() {
+    if (stage !== "workspace" || !selectedDetailReady || gestureActive || blockingOperation ||
+        saveConflict || annotationReadOnly || segmentationActive || currentModelOverlay?.review) return;
+    if (savingInPlace && nextItem) {
+      advanceAfterSave.current = { item: selectedId, next: nextItem.item_id, revision: annotationEditRevision.current };
+      return;
+    }
+    if (!nextItem) {
+      if (dirty) void saveInPlace(false);
+      else setNotice("已是目前清單最後一張。");
+      return;
+    }
+    chooseItem(nextItem.item_id, "canvas");
+  }
+
   function saveFromEditor() {
     if (stage !== "workspace" || !annotationAutoAdvance || !nextItem) {
       void saveInPlace(false);
@@ -1975,6 +2071,7 @@ export default function App() {
     if (!manifestId || !itemId || linkedTaskCompleted) return;
     void afterSavingAnnotation(() => {
       if (request.scope === "single" && itemId !== selectedId) selectItem(itemId, filteredItems.findIndex((item) => item.item_id === itemId));
+      setCanvasFocus(false);
       setInspector("model");
       showPanel("inspector", true);
       if (compact) showPanel("queue", false);
@@ -2170,25 +2267,29 @@ export default function App() {
             {stage === "workspace" && manifestId && !analysisSlice && <div className="workbench-totals" aria-label="資料集進度">
               <span><strong>{(workspace?.annotated ?? 0).toLocaleString()}</strong> / {imageCount.toLocaleString()} 張已標注</span>
               {imageCount > 0 && <progress aria-label="標注完成度" value={workspace?.annotated ?? 0} max={imageCount} />}
+              <span className="pending-count">待標註 {pendingAnnotations.length.toLocaleString()} 張</span>
               <span><strong>{allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong> 張已分類</span>
             </div>}
           </div><div className="workbench-actions">
+            {stage === "workspace" && workspace?.folder_access === "renew" && <button className="grant-renew" type="button"
+              disabled={busy || directoryPicker.pending} title="本機 SAM 需要原影像資料夾的存取權，重新授權會保留現有標註"
+              onClick={() => void renewFolder().catch(reason => setError(shortError(reason)))}>重新授權資料夾</button>}
             {pendingAnnotations.length > 0 && <button className="secondary-button continue-annotation" type="button" onClick={continueAnnotation}
               disabled={busy || linkedTaskCompleted} title={constrainedQueue ? "前往目前篩選中的第一張待標注影像" : "前往第一張待標注影像"}>
               {pendingAnnotations.length === 1 ? "標注最後 1 張" : `繼續標注（${pendingAnnotations.length}）`}
             </button>}
-            <button className="quiet-button" onClick={() => {
+            <button className="quiet-button studio-refresh" title="重新掃描資料夾" onClick={() => {
               void refreshWorkspace().then(() => setThumbnailRevision((current) => current + 1));
-            }} disabled={!manifestId || busy || dirty} type="button">↻ 重新掃描</button>
+            }} disabled={!manifestId || busy || dirty} type="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg><span>↻ 重新掃描</span></button>
             {stage === "workspace" && manifestId && <div className="workbench-layout-controls" role="group" aria-label="工作台版面">
               <button hidden={canvasFocus} ref={panels.queueToggle} className="panel-toggle queue-toggle" type="button"
                 aria-controls="annotation-image-queue" aria-expanded={queueOpen} title={queueOpen ? "收合影像清單" : "展開影像清單"}
                 onClick={() => panels.toggle("queue")}>{compact ? "影像清單" : "影像側欄"}</button>
-              <button className="canvas-focus-toggle" aria-pressed={canvasFocus} aria-controls="annotation-workbench"
+              <button className="canvas-focus-toggle" title={canvasFocus ? "還原工作台" : "專注畫布"} aria-pressed={canvasFocus} aria-controls="annotation-workbench"
                 onClick={() => {
                   setCanvasFocus(!canvasFocus);
                   if (!canvasFocus) editorColumn.current?.querySelector("canvas")?.focus({ preventScroll: true });
-                }} disabled={busy} type="button"><span className="canvas-focus-icon" aria-hidden="true">⛶</span>{canvasFocus ? "還原工作台" : "專注畫布"}</button>
+                }} disabled={busy} type="button"><span className="canvas-focus-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M2 7V2h5m4 0h5v5m0 4v5h-5m-4 0H2v-5"/></svg></span>{canvasFocus ? "還原工作台" : "專注畫布"}</button>
               <button hidden={canvasFocus} ref={panels.inspectorToggle} className="panel-toggle inspector-toggle" type="button"
                 aria-controls="annotation-inspector" aria-expanded={inspectorOpen} title={inspectorOpen ? "收合檢查器" : "展開檢查器"}
                 onClick={() => panels.toggle("inspector")}>檢查器</button>
@@ -2290,7 +2391,7 @@ export default function App() {
             onOpenImage={(nextManifestId, itemId) => void openImportedDataset({ manifest_id: nextManifestId }, itemId)}
             onOpenVideo={(sessionId) => { setRequestedVideoSession(sessionId); setVideoVisited(true); setPanel("video"); }} />
             : panel === "source" ? <div className="data-layout">
-            <section className="card source-card"><div className="card-title"><span className="card-icon mint">＋</span><div><h2>{sourceMode === "local" ? "開啟本機影像資料夾" : sourceMode === "remote" ? "從遠端 Service 載入資料集" : "載入 iWISC 標註任務"}</h2><p>{sourceMode === "local" ? "選擇含有圖片的資料夾作為工作來源" : sourceMode === "remote" ? "先連線取得資料集清單，再下載選取的資料集" : "選擇外部系統與任務，認領後將影像載入本機工作區"}</p></div></div>
+            <section className="card source-card"><div className="card-title"><span className="card-icon mint" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"><path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/><path d="M2 10h20"/></svg></span><div><h2>{sourceMode === "local" ? "開啟本機影像資料夾" : sourceMode === "remote" ? "從遠端 Service 載入資料集" : "載入 iWISC 標註任務"}</h2><p>{sourceMode === "local" ? "選擇含有圖片的資料夾作為工作來源" : sourceMode === "remote" ? "先連線取得資料集清單，再下載選取的資料集" : "選擇外部系統與任務，認領後將影像載入本機工作區"}</p></div></div>
               <form onSubmit={createDataset} className="form-stack">
                 <label>來源類型<select aria-label="來源類型" value={sourceMode} onChange={(event) => { const value = event.target.value as "local" | "remote" | "iwisc"; setSourceMode(value); setRemoteDatasets([]); setRemoteDatasetId(""); setIwiscTasks([]); setIwiscTasksLoaded(false); setSelectedIwiscAntId(""); }}><option value="local">本機資料夾</option><option value="remote">遠端 Service</option><option value="iwisc">iWISC 任務</option></select></label>
                 {sourceMode === "local" ? <>
@@ -2364,10 +2465,28 @@ export default function App() {
               </form>
               <div className="source-note"><span>i</span><p>{sourceMode === "local" ? "圖片路徑只在本機服務中使用，不會傳送到外部伺服器。" : sourceMode === "remote" ? "遠端資料會下載至本機工作區，再由本機服務建立資料集。" : "iWISC 只在後端連接外部系統；任務影像下載至本機工作區後再由 React 開啟。"}</p></div>
             </section>
-            <section className="card manifest-card"><div className="section-title"><div><h2>最近使用</h2><p>選擇資料集以繼續工作</p></div><span className="count-pill">{manifests.length} 個資料集</span></div>
+            <section className="card manifest-card">
+              {sourceMode==="local" && (practice || !manifests.length) ? <>
+                <div className="section-title"><div><h2>試著標注第一張圖</h2><p>不用準備資料夾，練習結果不會寫入檔案。</p></div>
+                  {manifests.length>0 && <button type="button" className="text-action practice-return" onClick={()=>setPractice(false)}>返回最近使用</button>}
+                </div>
+                <FirstRunPractice disabled={busy || sourceLocked || directoryPicker.pending} canPick={sourcePickerAvailable}
+                  onStart={()=>{
+                    if (sourcePickerAvailable) void choosePath("dataset");
+                    else document.querySelector<HTMLInputElement>(".source-card .directory-path-field input")?.focus();
+                  }}/>
+              </> : <>
+              <div className="section-title"><div><h2>最近使用</h2><p>選擇資料集以繼續工作</p></div>
+                {sourceMode==="local" && <button type="button" className="secondary-button" onClick={()=>setPractice(true)}>新手練習</button>}
+                <span className="count-pill">{manifests.length} 個資料集</span></div>
+              {currentManifest && selectedId && <button type="button" className="resume-work" disabled={busy}
+                onClick={() => chooseManifest(manifestId, true)}>
+                <strong>繼續上次工作</strong><span>{currentManifest.name} · {currentItem?.name}</span><b aria-hidden="true">→</b>
+              </button>}
               {manifests.length === 0 ? <div className="empty-card"><span>▦</span><h3>還沒有資料集</h3><p>{folderAccess === "path" && !directoryPicker.available ? "輸入本機資料夾路徑開始標注。" : "選擇影像資料夾開始標注。"}</p></div> : <div className="manifest-list">{manifests.map((item) => <button key={item.manifest_id} className={`manifest-row ${manifestId === item.manifest_id ? "current" : ""}`} onClick={() => chooseManifest(item.manifest_id, true)} disabled={busy} type="button">
                 <span className="dataset-file-icon">▧</span><span className="manifest-name"><strong>{item.name}</strong><small>{item.source_type === "folder" ? "本機資料夾" : item.source_type}</small></span><span className="manifest-count">{item.item_count.toLocaleString()} <small>張</small></span><span className="row-arrow">›</span>
               </button>)}</div>}
+              </>}
             </section>
           </div> : <div className="labels-layout">
             <section className="card label-config"><div className="section-title"><div><h2>類別設定</h2><p>供 Canvas 標注工具與快速分類使用</p></div></div>
@@ -2377,7 +2496,7 @@ export default function App() {
               <label>工具執行檔路徑（選填）<input value={toolExecutable} onChange={(event) => setToolExecutable(event.target.value)} placeholder="留空時使用系統已安裝的工具" /></label>
               <button className="primary-button" disabled={!manifestId || busy} onClick={() => void saveSettings()} type="button">保存工作區設定 <span>→</span></button>
             </section>
-            <section className="card label-stats"><div className="section-title"><div><h2>標籤使用狀況</h2><p>{labelAnalysis?.total_items ?? imageCount} 張圖片的掃描結果</p></div><button className="quiet-button" onClick={() => api.labels(manifestId).then(setLabelAnalysis).catch((reason: unknown) => setError(shortError(reason)))} type="button">↻ 重新掃描</button></div>
+            <section className="card label-stats"><div className="section-title"><div><h2>標籤使用狀況</h2><p>{labelAnalysis?.total_items ?? imageCount} 張圖片的掃描結果</p></div><button className="quiet-button" onClick={() => api.labels(manifestId).then(setLabelAnalysis).catch((reason: unknown) => setError(shortError(reason)))} type="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg><span>↻ 重新掃描</span></button></div>
               {labelAnalysis?.label_map && Object.keys(labelAnalysis.label_map).length ? <div className="label-table"><div className="label-table-head"><span>標籤</span><span>框數 / 圖片</span><span>操作</span></div>{Object.entries(labelAnalysis.label_map).map(([label, imageCount]) => <div className="label-table-row" key={label}><span className="label-tag">{label}</span><span>{labelAnalysis.label_counts[label] ?? 0}<small>{imageCount} 張圖片</small></span><div><button className="text-action" onClick={() => { setRenameFrom(label); setRenameTo(label); }} type="button">改名</button><button className="text-action danger-text" onClick={() => { if (window.confirm(`確定刪除「${label}」？這會影響 ${imageCount} 張圖片。`)) void updateLabels("delete", { label }); }} type="button">刪除</button></div></div>)}</div> : <div className="empty-card compact"><span>◇</span><h3>尚無框選標籤</h3><p>開始標注後，標籤統計會顯示在這裡。</p></div>}
               {labelAnalysis?.near_dupes?.length ? <div className="duplicate-list"><h3>可能相近的標籤</h3>{labelAnalysis.near_dupes.map(([first, second, similarity]) => <p key={`${first}:${second}`}><span>{first}</span><i>↔</i><span>{second}</span>{typeof similarity === "number" && <small>相似度 {similarity.toLocaleString("zh-TW", { style: "percent", maximumFractionDigits: 1 })}</small>}</p>)}</div> : null}
               {renameFrom && <div className="inline-edit"><h3>重新命名標籤</h3><p className="field-help">將更新 {labelAnalysis?.label_map[renameFrom] ?? 0} 張圖片中的標籤。</p><div className="inline-fields"><input aria-label="原標籤" value={renameFrom} onChange={(event) => setRenameFrom(event.target.value)} /><span>→</span><input aria-label="新標籤" value={renameTo} onChange={(event) => setRenameTo(event.target.value)} /></div><div className="inline-actions"><button className="quiet-button" onClick={() => setRenameFrom("")} type="button">取消</button><button className="primary-button small-button" disabled={!renameTo.trim() || renameTo === renameFrom} onClick={() => { void updateLabels("rename", { old: renameFrom, new: renameTo }); setRenameFrom(""); }} type="button">確認改名</button></div></div>}
@@ -2540,12 +2659,12 @@ export default function App() {
                     <div className="image-header-actions">
                       <div className="image-navigator" role="group" aria-label="切換影像">
                         <button className="quiet-button" aria-label="上一張影像" aria-keyshortcuts={stage === "workspace" ? shortcuts.aria("previousImage") : undefined} title={stage === "workspace" ? `上一張 · ${shortcuts.label("previousImage")}` : "上一張"} disabled={busy || !previousItem}
-                          onClick={() => chooseItem(previousItem?.item_id ?? "")} type="button">‹{stage === "workspace" && <kbd aria-hidden="true">{shortcuts.label("previousImage")}</kbd>}</button>
+                          onClick={() => chooseItem(previousItem?.item_id ?? "", "canvas")} type="button">‹{stage === "workspace" && <kbd aria-hidden="true">{shortcuts.label("previousImage")}</kbd>}</button>
                         <span aria-live="polite" title={selectedQueueIndex < 0 ? "目前圖片不在篩選結果中" : undefined}>
                           {selectedQueueIndex < 0 ? "篩選之外" : `${selectedQueueIndex + 1} / ${filteredItems.length}`}
                         </span>
                         <button className="quiet-button" aria-label="下一張影像" aria-keyshortcuts={stage === "workspace" ? shortcuts.aria("nextImage") : undefined} title={stage === "workspace" ? `${dirty ? "保存後開啟下一張" : "下一張"} · ${shortcuts.label("nextImage")}\n下一張待標注 · ${shortcuts.label("nextPending")}` : "下一張"} disabled={busy || !nextItem}
-                          onClick={() => chooseItem(nextItem?.item_id ?? "")} type="button">{stage === "workspace" && <kbd aria-hidden="true">{shortcuts.label("nextImage")}</kbd>}›</button>
+                          onClick={() => chooseItem(nextItem?.item_id ?? "", "canvas")} type="button">{stage === "workspace" && <kbd aria-hidden="true">{shortcuts.label("nextImage")}</kbd>}›</button>
                       </div>
                       {stage === "workspace" && selectedQueueIndex < 0 && filteredItems.length > 0 &&
                         <button className="secondary-button compact-button" type="button" aria-label="前往首張符合影像"
@@ -2562,7 +2681,11 @@ export default function App() {
                           onChange={(event) => changeAnnotationAutoSave(event.target.checked)} />
                         <span>自動保存</span>
                       </label>
-                      <button className="primary-button compact-button" {...shortcuts.button("save", "保存標注")} onClick={saveFromEditor} disabled={!dirty || busy || annotationReadOnly} type="button">保存標注</button>
+                      <button className={stage === "workspace" && nextItem ? "quiet-button save-only" : "primary-button compact-button"} {...shortcuts.button("save", "保存標注")} onClick={saveFromEditor} disabled={!dirty || busy || annotationReadOnly} type="button" aria-label="保存標注">保存<span className="save-long">標注</span></button>
+                      {stage === "workspace" && nextItem && <button className="primary-button flow-next" type="button"
+                        aria-keyshortcuts="Enter" title="保存並開啟下一張 · Enter"
+                        disabled={busy || !selectedDetailReady || !!saveConflict || annotationReadOnly || segmentationActive || !!currentModelOverlay?.review}
+                        aria-label="保存並下一張" onClick={saveAndAdvance}>保存<span className="save-long">並下一張</span><span className="save-short">換圖</span> <kbd aria-hidden="true">↵</kbd></button>}
                     </div>
                   </div>
                   {imageUrl ? <AnnotationCanvas sam={samConnection()} key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} imageSize={detail.item} annotation={detail.annotation} labels={canvasLabels} studio={stage === "workspace"}
@@ -2582,8 +2705,10 @@ export default function App() {
                         setCanvasFocus(false); showPanel("inspector", true); setInspector("model");
                       }
                     } : undefined}
+                    onPreviewImage={stage === "workspace" && !annotationReadOnly
+                      ? () => previewQueue({ scope: "single", itemIds: [selectedId] }) : undefined}
                     onSegment={stage === "workspace" && segmentationAvailable ? () => void sendToSegmentation() : undefined}
-                    segmentBlock={segmentationReason || (busy ? "處理中" : "")}
+                    segmentBlock={segmentationActive ? "Segmentation 編修中，請先儲存並返回或取消交接。" : segmentationReason || (busy ? "處理中" : "")}
                     clipboard={stage === "workspace" ? { manifestId, revision: detail.revision, snapshot: vectorSnapshot,
                       onCopy: copySelectedObjects, blocked: !!saveConflict || !!savingInPlace } : undefined}
                     shortcuts={shortcuts} classificationCount={workspace?.classification_labels.length} onGestureChange={setGestureActive}
@@ -2592,6 +2717,14 @@ export default function App() {
                     onDocumentOrderChange={setCanvasShapeIds} onSelectionChange={setShapeSelection}
                     onHandoffBlockChange={setCanvasHandoffBlock}
                     objectListTarget={stage === "workspace" && !canvasFocus ? objectListTarget : undefined}
+                    initialView={position.currentView(manifestId, selectedId)}
+                    initialShapeIndex={returnedObject.current?.manifest === manifestId && returnedObject.current.item === selectedId
+                      ? returnedObject.current.index : undefined}
+                    onViewChange={(view, label) => {
+                      if (stage === "workspace" && selectedDetailReady) {
+                        position.remember({ manifest_id: manifestId, item_id: selectedId, label, ...view });
+                      }
+                    }}
                     initialLabel={activeClassByManifest.current.get(manifestId)} onActiveLabelChange={(label) => activeClassByManifest.current.set(manifestId, label)}
                     takeInitialFocus={() => {
                       const request = resumeCanvasFor.current;
@@ -2658,6 +2791,11 @@ export default function App() {
                         {reviewDrafts.current.has(reviewDraftKey) && <button type="button" disabled={busy} onClick={() => changeReviewNote(detail.item.review_comment ?? "")}>放棄原因草稿</button>}
                       </details>}
                     </div>}
+                    {selectedDetailReady && !canvasLabels.length && !dirty && !annotationReadOnly && !workspace?.annotated &&
+                      <div className="first-label-tip">目前可用預設類別 object。
+                        <button type="button" className="text-action" disabled={busy}
+                          onClick={()=>changeStage("data","labels")}>設定自己的類別 →</button>
+                      </div>}
                     <div className="annotation-inspector-objects" ref={setObjectListTarget} />
                     {selectedDetailReady && (shapeSelection || vectorSnapshot || copyError) && <div className="vector-copy-actions">
                       {shapeSelection && <button type="button" className="quiet-button" aria-label="複製選取物件"
@@ -2680,7 +2818,7 @@ export default function App() {
                     </section>
                   </div>
                   <div className="annotation-inspector-panel" id="inspector-panel-model" role="tabpanel" aria-labelledby="inspector-tab-model" hidden={inspector !== "model"}>
-                  <ModelPanel key={manifestId} documentVersion={selectedDetailReady ? JSON.stringify([detail?.image_revision,detail?.revision,detail?.work_revision]) : ""} access={extensionAccess} recipes={recipeList?.id===manifestId ? recipeList.rows : []} onRecipes={onRecipes} region={region?.item === selectedId ? region.bounds : null}
+                  <ModelPanel key={manifestId} openExtensions={openExtensions} reviewRange={[confidenceSettings.rangeMin ?? 40, confidenceSettings.rangeMax ?? 60]} documentVersion={selectedDetailReady ? JSON.stringify([detail?.image_revision,detail?.revision,detail?.work_revision]) : ""} access={extensionAccess} recipes={recipeList?.id===manifestId ? recipeList.rows : []} onRecipes={onRecipes} region={region?.item === selectedId ? region.bounds : null}
                     lockedLabels={lockedLabels} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} datasetItems={allItems} labels={workspace?.labels ?? []} classificationLabels={workspace?.classification_labels ?? []}
                     busy={busy || workspace?.manifest_id !== manifestId} dirty={dirty} readOnly={annotationReadOnly} setBusy={(active) => setOperation(active ? "processing" : null)}
                     queuePreviewRequest={queuePreviewRequest?.manifestId === manifestId ? queuePreviewRequest : null}
@@ -2698,9 +2836,9 @@ export default function App() {
                   </details>}
                   {manifestId && <details key={manifestId} ref={recipePanel} className="inspector-card recipe-panel">
                     <summary>影像強化</summary>
-                    <EnhancementPanel onRecipes={onRecipes} access={extensionAccess} manifestId={manifestId} onDisplay={setDisplayRecipe} />
+                    <EnhancementPanel openExtensions={openExtensions} onRecipes={onRecipes} access={extensionAccess} manifestId={manifestId} onDisplay={setDisplayRecipe} />
                   </details>}
-                  <details className="inspector-card recipe-panel" onToggle={e=>setExtensionsOpen(e.currentTarget.open)}>
+                  <details ref={extensionPanel} className="inspector-card recipe-panel" onToggle={e=>setExtensionsOpen(e.currentTarget.open)}>
                     <summary>Python 擴充</summary>
                     {extensionsOpen && <ExtensionPanel access={extensionAccess} onAccess={setExtensionAccess}
                       current={selectedDetailReady && detail && !dirty && !busy ? {

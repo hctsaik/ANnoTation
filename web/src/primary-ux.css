@@ -1,0 +1,84 @@
+/* Folder and local practice share the same entry point. */
+.data-layout .manifest-card .section-title { flex-wrap: wrap; gap: 9px; }
+.data-layout .manifest-card .section-title > div { flex: 1 1 160px; }
+.data-layout .manifest-card .section-title button { font-size: 13px; white-space: nowrap; }
+.first-practice { margin-top: 20px; }
+.first-practice svg { display: block; width: 100%; background: #f2f6fc; border-radius: 10px; user-select: none; }
+.practice-frame[data-drawing=true] svg { pointer-events: none; }
+.practice-frame[data-drawing=true] { touch-action: none; cursor: crosshair; }
+.first-practice p { margin: 16px 0 12px; font-size: 14px; color: var(--control-text); }
+.practice-steps, .practice-actions, .practice-steps span { display: flex; gap: 8px; align-items: center; }
+.practice-steps { gap: 14px; margin-bottom: 14px; }
+.practice-steps span { font-size: 13px; font-weight: 600; color: var(--hint-text); }
+.practice-steps b { display: grid; place-items: center; border-radius: 50%; width: 22px; height: 22px; font-size: 12px; background: var(--studio-rail); }
+.practice-steps [aria-current] { color: var(--studio-accent-strong); }
+.practice-steps [aria-current] b { background: var(--studio-accent-strong); color: white; }
+.practice-steps [data-done=true] b { color: #116645; background: #dcf6ec; }
+.practice-actions button { min-height: 38px; gap: 9px; }
+.practice-actions kbd { border: 1px solid #ffffff80; padding: 1px 5px; border-radius: 4px; }
+.studio-refresh svg { display: none; }
+@media (min-width: 1024px) {
+  .studio-topbar .workbench-totals .pending-count { display: none; }
+  .studio-topbar .workbench-actions .studio-refresh,
+  .studio-topbar .workbench-layout-controls button:not([hidden]) {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 32px; min-width: 32px; padding: 0; gap: 0; font-size: 0; border: none;
+  }
+  .studio-topbar .workbench-actions .studio-refresh svg,
+  .studio-topbar .workbench-layout-controls .canvas-focus-icon,
+  .studio-topbar .workbench-layout-controls .panel-toggle::before { display: block; }
+  .studio-topbar .workbench-layout-controls { gap: 3px; padding-left: 6px; border-left: 1px solid var(--studio-line); }
+  .annotation-studio .tool-switch { gap: 3px; padding-inline-end: 6px; border-radius: 0; border-right: 1px solid var(--studio-line); }
+  .annotation-studio .canvas-toolbar .tool-switch button { gap: 4px; border-radius: 6px; }
+  .annotation-studio .tool-switch button kbd { opacity: .72; font: 600 10px ui-monospace, monospace; }
+  .annotation-studio .canvas-toolbar .canvas-edit-controls { gap: 4px; }
+  .annotation-studio .canvas-toolbar .segmentation-link { color: var(--studio-accent-strong); }
+  .annotation-studio .studio-strip .label-slots { padding-left: 6px; border-left: 1px solid var(--studio-line); }
+  .annotation-studio .studio-strip button[aria-label="切換影像強化"] { border-left: 1px solid var(--studio-line); border-radius: 0; }
+  .annotation-studio .studio-strip .canvas-class-search input { width: 88px; }
+  .annotation-studio .studio-strip .canvas-class-search:focus-within input { width: 125px; }
+  .annotation-studio .workbench-grid:has(#inspector-tab-model[aria-selected=true]) {
+    --annotation-inspector-width: clamp(290px, 22vw, 360px);
+  }
+}
+.review-overview { margin: 10px 0; font-size: 12px; }
+.review-overview > div { display: flex; justify-content: space-between; color: var(--model-muted); font-variant-numeric: tabular-nums; }
+.review-overview strong { color: var(--ink); }
+.review-overview .review-bar { justify-content: start; height: 5px; overflow: hidden; margin: 7px 0 10px; background: var(--studio-rail); border-radius: 8px; }
+.review-bar i:first-child { background: var(--model-accent); }
+.review-bar i + i { background: #8997ac; }
+.review-overview button { width: 100%; font-size: 12px; min-height: 32px; }
+.model-preview .review-list { margin: 8px 0 12px; padding: 0; border: 0; max-height: none; overflow: visible; }
+.review-list legend { color: var(--ink); font-size: 12px; font-weight: 650; }
+.review-scroller { max-height: clamp(155px, 30vh, 390px); overflow: auto; padding: 2px; margin: 4px -2px; }
+.review-list .decision-row { gap: 6px; padding: 3px 6px; border: 1px solid var(--studio-line); border-left-width: 3px; }
+.review-list .decision-row + .decision-row { margin-top: 5px; }
+.review-list .decision-row[data-state=accept] { border-left-color: #197451; }
+.review-list .decision-row label { cursor: pointer; }
+.review-list .decision-row button { min-height: 32px; font-size: 12px; }
+.review-list input { accent-color: var(--model-accent); flex-shrink: 0; width: 16px; height: 16px; margin: 0; scroll-margin-block: 45px 135px; }
+.review-label { display: grid; gap: 3px; min-width: 0; }
+.review-list small { font-size: 11px; }
+.review-score { margin-left: auto; font-weight: 650; font-variant-numeric: tabular-nums; min-width: 38px; text-align: end; }
+.review-score i, .review-score b { display: block; height: 3px; background: #d7e2f1; border-radius: 3px; }
+.review-score i { margin-top: 4px; }
+.review-score b { background: #587db9; }
+.model-panel .review-apply { position: sticky; bottom: 0; z-index: 2; background: var(--paper); border-top: 1px solid var(--studio-line); padding: 6px 0; box-shadow: 0 -6px 10px -9px #192d51aa; }
+.model-panel .review-apply p { margin: 2px 0; font-size: 12px; }
+.model-panel .review-apply button { margin-top: 5px; width: 100%; }
+.model-panel .model-batch-selection strong { flex-basis: 100%; font-size: 12px; }
+#inspector-panel-model { scroll-padding-bottom: 115px; }
+.source-card .form-stack > label > select {
+  width: 100%; min-height: 38px; padding: 6px 10px; color: var(--ink);
+  border-radius: 7px; border: 1px solid var(--studio-line); background: var(--paper); font-size: 14px;
+}
+.review-overview .review-bar { background: #e0e8f3; }
+.review-list .decision-row label { min-width: 0; }
+.review-list .decision-row .review-score { overflow-wrap: anywhere; }
+.review-list .decision-row .review-label { flex: 1; }
+@media (max-width: 440px) {
+  .practice-steps { gap: 9px; }
+  .practice-steps span { gap: 5px; }
+}
+.first-label-tip { background: var(--studio-accent-light); border-radius: 7px; color: var(--control-text); padding: 9px 11px; font-size: 12px; }
+.first-label-tip button { display: block; padding: 5px 0 0; }

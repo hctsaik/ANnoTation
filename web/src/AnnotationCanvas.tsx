@@ -21,7 +21,12 @@ import type { Annotation, Shape } from "./types";
 import "./annotation-canvas-tools.css";
 import "./annotation-canvas-viewport.css";
 
+import type { CanvasView } from "./types";
+
 type Props = {
+  initialView?: CanvasView;
+  initialShapeIndex?: number;
+  onViewChange?: (view: CanvasView, label: string) => void;
   sam?: SamConnection;
   onOpenEnhancements?: () => void;
   displayRecipe?: { manifest: string; revision: string; recipe: Recipe; access?:import("./ExtensionPanel").ExtensionAccessList };
@@ -29,6 +34,7 @@ type Props = {
   region?: Region | null;
   onRegion?: (bounds: Region | null) => void;
   onSegment?: () => void;
+  onPreviewImage?: () => void;
   segmentBlock?: string;
   itemKey: string;
   clipboard?: { manifestId: string; revision: string; snapshot: VectorSnapshot | null; onCopy: () => void; blocked?: boolean };
@@ -178,9 +184,10 @@ type ResizeHandle = "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "nw";
 
 function zoomFraction(position: number, length: number, previous?: number) {
   if (!length) return 0.5;
-  // Browsers round scroll offsets. Reusing the exact fraction within half a
-  // pixel avoids amplifying this rounding on every successive zoom step.
-  if (previous !== undefined && Math.abs(previous * length - position) <= 0.5) return previous;
+  // A centered image can start half a CSS pixel off. Avoid multiplying that
+  // offset by up to 40 when zooming through fractional viewport dimensions.
+  if (Math.abs(position - length / 2) <= 0.55) return 0.5;
+  if (previous !== undefined && Math.abs(previous * length - position) <= 0.55) return previous;
   return position / length;
 }
 
@@ -346,7 +353,7 @@ function ClassLockIcon({ locked }: { locked: boolean }) {
   </svg>;
 }
 
-function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements, sam, studioMode, region, onRegion, onSegment, segmentBlock, clipboard, shortcuts = defaultShortcuts, classificationCount = 0, itemKey, imageUrl, annotation, imageSize, labels, lockedLabels = EMPTY_LOCKS, onLockedLabelsChange, initialLabel, onActiveLabelChange, onHandoffBlockChange, onDocumentOrderChange, onSelectionChange, onGestureChange, takeInitialFocus, objectListTarget, studio = false, readOnly: documentReadOnly = false, interactionLocked = false, readOnlyMessage, showStoredShapes = true, suggestionShapes, suggestionReview, suggestionDemo = false, onChange }: Props) {
+function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocus, heatmap, displayRecipe, onOpenEnhancements, sam, studioMode, region, onRegion, onSegment, onPreviewImage, segmentBlock, clipboard, shortcuts = defaultShortcuts, classificationCount = 0, itemKey, imageUrl, annotation, imageSize, labels, lockedLabels = EMPTY_LOCKS, onLockedLabelsChange, initialLabel, onActiveLabelChange, onHandoffBlockChange, onDocumentOrderChange, onSelectionChange, onGestureChange, takeInitialFocus, objectListTarget, studio = false, readOnly: documentReadOnly = false, interactionLocked = false, readOnlyMessage, showStoredShapes = true, suggestionShapes, suggestionReview, suggestionDemo = false, onChange }: Props) {
   const readOnly = documentReadOnly || interactionLocked;
   const hintId = useId();
   const classResultsId = useId();
@@ -365,7 +372,8 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
   const firstEdgeClick = useRef<{ object: ObjectLayer; edge: number } | null>(null);
   const panRef = useRef<{ pointerId: number; clientX: number; clientY: number; scrollLeft: number; scrollTop: number } | null>(null);
   const spaceDownRef = useRef(false);
-  const zoomRef = useRef(1);
+  const startView = useRef(initialView);
+  const zoomRef = useRef(initialView?.zoom ?? 1);
   const zoomFrame = useRef<number | null>(null);
   const zoomAnchor = useRef<{ imageX: number; imageY: number; localX: number; localY: number } | null>(null);
   const guideRef = useRef<SVGGElement>(null);
@@ -419,7 +427,8 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
   const [failedMasks, setFailedMasks] = useState(() => new Set<Shape>());
   const [maskLayers, setMaskLayers] = useState(() => new Map<Shape, DisplayMask>());
   const captionCount = objects.length + (suggestionShapes?.length ?? 0);
-  const [batch, setBatch] = useState(() => singleSelection(null));
+  const [batch, setBatch] = useState(() => singleSelection(
+    initialShapeIndex === undefined ? null : doc.shapeIds[initialShapeIndex] ?? null));
   const selectedId = batch.primaryId;
   const multiple = batch.ids.size > 1;
   const [selectedVertex, setSelectedVertex] = useState<number | null>(null);
@@ -467,7 +476,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
     setTool(studioMode === "label" ? "draw" : "select");
     setPanMode(false);
   }, [studioMode]);
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(initialView?.zoom ?? 1);
   const [panMode, setPanMode] = useState(false);
   const [spacePan, setSpacePan] = useState(false);
   const [fitSize, setFitSize] = useState({ width: 0, height: 0 });
@@ -690,16 +699,8 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
     image.onload = () => {
       imageRef.current = image;
       enhancedImageRef.current = null;
+      // Always trigger the first paint, even when the item already had dimensions.
       setDimensions({ width: image.naturalWidth, height: image.naturalHeight });
-      zoomAnchor.current = null;
-      zoomRef.current = 1;
-      setZoom(1);
-      setPanMode(false);
-      panRef.current = null;
-      if (frameRef.current) {
-        frameRef.current.scrollLeft = 0;
-        frameRef.current.scrollTop = 0;
-      }
     };
     image.src = imageUrl;
     return () => {
@@ -712,6 +713,23 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
     // A canvas is remounted when the selected image changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [itemKey, imageUrl]);
+
+  const positionListener = useRef(onViewChange);
+  useLayoutEffect(() => { positionListener.current = onViewChange; });
+  function publishView() {
+    const frame = frameRef.current;
+    if (!frame || !studio || !imageRef.current || !fitSize.width) return;
+    const ratio = (value: number, max: number) => max > 0 ? Math.max(0, Math.min(1, value / max)) : 0.5;
+    positionListener.current?.({
+      zoom: zoomRef.current,
+      x: ratio(frame.scrollLeft, frame.scrollWidth - frame.clientWidth),
+      y: ratio(frame.scrollTop, frame.scrollHeight - frame.clientHeight),
+    }, activeLabel);
+  }
+  useEffect(() => {
+    const id = requestAnimationFrame(publishView);
+    return () => cancelAnimationFrame(id);
+  }, [zoom, activeLabel, fitSize]);
 
   useEffect(() => {
     const frame = frameRef.current;
@@ -743,6 +761,11 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
       reflowFrame = requestAnimationFrame(() => {
         const nextMaxX = Math.max(0, frame.scrollWidth - frame.clientWidth);
         const nextMaxY = Math.max(0, frame.scrollHeight - frame.clientHeight);
+        if (startView.current && frame.clientWidth && frame.clientHeight) {
+          scrollRatioX = startView.current.x;
+          scrollRatioY = startView.current.y;
+          startView.current = undefined;
+        }
         const changedMode = comparing !== !!originalFrame.current;
         comparing = !!originalFrame.current;
         frame.scrollLeft = changedMode ? centerX * frame.scrollWidth - frame.clientWidth / 2 : nextMaxX * scrollRatioX;
@@ -1910,9 +1933,13 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
     const angle = Math.atan2(b[1]-a[1], b[0]-a[0]);
     const mid = [(a[0]+b[0])/2, (a[1]+b[1])/2];
     const offset = (d: number) => [mid[0]+Math.sin(angle)*d*displayPixel, mid[1]-Math.cos(angle)*d*displayPixel];
-    const outside = offset(24);
-    const knob = outside.every((v,i) => v >= 6*displayPixel && v <= (i ? dimensions.height : dimensions.width)-6*displayPixel)
-      ? outside : offset(-24);
+    // Keep the rotation handle clear of the drag target on small boxes near the image edge.
+    const center = [(a[0]+corners[2][0])/2, (a[1]+corners[2][1])/2];
+    const knob = [24, 18, 12, 8, -12, -24, -36].map(offset).find(([x,y]) =>
+      x >= 6*displayPixel && x <= dimensions.width-6*displayPixel &&
+      y >= 6*displayPixel && y <= dimensions.height-6*displayPixel &&
+      [center, ...corners].every(([u,v]) => Math.hypot(x-u, y-v) >= 12*displayPixel));
+    if (!knob) return null;
     return { corners, mid, knob, angle };
   })();
   const activeColor = labelColor(activeLabel);
@@ -2013,7 +2040,11 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
           onMouseEnter: () => outlines.current.get(id)?.setAttribute("data-hovered", "true"),
           onMouseLeave: () => outlines.current.get(id)?.removeAttribute("data-hovered"),
         };
-        const score = studio && typeof shape.score === "number" && <span className="object-score">{Math.round(shape.score*100)}%</span>;
+        const source = shape.annotation_source;
+        const model = source && typeof source === "object" && "model_name" in source && typeof source.model_name === "string"
+          ? source.model_name : undefined;
+        const score = studio && (model || typeof shape.score === "number") && <span className="object-score"
+          title={model ? "已套用模型 · " + model : undefined}>{model && "AI "}{typeof shape.score === "number" && Math.round(shape.score*100) + "%"}</span>;
         if (!box) return <div {...hover} className={`box-row shape-info-row ${active ? "selected" : ""}`} role="listitem" data-shape-id={id}
           data-hidden={hidden || undefined} key={id}>
           {rowControls}
@@ -2047,6 +2078,32 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
     </div>}
   </div>;
   const panning = panMode || spacePan;
+  const classControls = <>
+          <label className="label-picker">類別
+            {studio && <span className="class-swatch" aria-hidden="true" style={{ backgroundColor: activeColor.stroke }} />}
+            <select aria-label="目前類別" aria-keyshortcuts={shortcuts.aria("assignLabel", { count: availableLabels.length })} value={activeLabel} onChange={(event) => {
+              if (canTarget(event.target.value)) chooseActiveLabel(event.target.value);
+              if (studio) canvasRef.current?.focus({ preventScroll: true });
+            }} disabled={editingDisabled}>
+              {availableLabels.map((label) => <option key={label} value={label} disabled={lockedLabels.has(label)}>{label}{lockedLabels.has(label) && " · 已鎖定"}</option>)}
+            </select>
+          </label>
+          <div className="canvas-class-search" onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) updateClassQuery("");
+          }}>
+            <input ref={classSearchRef} type="search" role="combobox" aria-label="搜尋框選類別" aria-keyshortcuts={shortcuts.aria("findClass")}
+              aria-autocomplete="list" aria-expanded={activeClassResult >= 0} aria-controls={activeClassResult >= 0 ? classResultsId : undefined}
+              aria-activedescendant={activeClassResult >= 0 ? `${classResultsId}-${activeClassResult}` : undefined}
+              placeholder="搜尋類別…" value={classQuery} onChange={(event) => updateClassQuery(event.target.value)}
+              onKeyDown={onClassSearchKeyDown} disabled={editingDisabled} />
+            {activeClassResult >= 0 ? <div ref={classResultsRef} className="canvas-class-results" id={classResultsId}
+              role="listbox" aria-label="符合的框選類別">
+              {matchingLabels.map((label, index) => <button type="button" role="option" tabIndex={-1} id={`${classResultsId}-${index}`}
+                key={label} aria-selected={index === activeClassResult} disabled={editingDisabled}
+                onMouseDown={(event) => event.preventDefault()} onClick={() => finishClassSearch(label)}>{label}</button>)}
+            </div> : literalQuery && <div className="canvas-class-results"><p role="status">找不到符合的類別</p></div>}
+          </div>
+  </>;
 
   return (
     <section className="canvas-panel" aria-label="圖片標注編輯器">
@@ -2088,6 +2145,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
           <button type="button" disabled={!canCycle} onClick={() => cycleSelection(-1)} aria-label="複查上個物件">‹</button>
           <button type="button" disabled={!canCycle} onClick={() => cycleSelection(1)} aria-label="複查下個物件">下一物件 ›</button>
         </div>}
+        {classControls}
         <div className="label-slots" role="group" aria-label="快速類別">
           {[...new Set([...orderedLabels.slice(0, 9), ...recents.filter(l => availableLabels.includes(l))])].map((label, index) =>
             <button key={label} type="button" title={label} aria-label={"快速套用 " + label} aria-pressed={activeLabel === label}
@@ -2097,7 +2155,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
               <i style={{ background: labelColor(label).stroke }}/><kbd>{index < 9 ? index + 1 : "↺"}</kbd><span>{label}</span>
             </button>)}
         </div>
-        <details className="strip-options"><summary>快捷鍵</summary><div>
+        <details className="strip-options"><summary title="設定類別數字鍵">快捷鍵</summary><div>
           <strong>數字鍵對應</strong>
           {orderedLabels.slice(0, 9).map((label, index) => <label key={index}>{index+1}
             <select aria-label={"數字鍵 " + (index+1)} value={label} onChange={e => changeSlot(index, e.target.value)}>
@@ -2119,10 +2177,12 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
           <small>在畫布按住 Shift+C 比較原始影像</small>
           {!recipe && <button type="button" onClick={() => adjustEnhancement(defaultEnhancement)}>還原預設</button>}
         </div></details>
+        {onPreviewImage && <button type="button" className="quick-predict" disabled={objectLocked}
+          onClick={onPreviewImage} title="用目前模型預覽這張影像，確認前不會寫入標註">AI 預框</button>}
         {onRegion && <button type="button" aria-pressed={tool === "roi"} disabled={objectLocked}
           onClick={() => chooseTool(tool === "roi" ? "select" : "roi")}>區域預框</button>}
         {region && <button type="button" aria-label="清除區域" onClick={() => onRegion?.(null)}>×</button>}
-        {onSegment && <button type="button" title={segmentBlock || "送到 Segmentation 編修遮罩"} disabled={!!segmentBlock} onClick={onSegment}>↗ Segmentation</button>}
+
         {clipboard?.snapshot && !paste && <button type="button" className="quiet-button paste-trigger"
         aria-label="貼上物件" {...shortcuts.button("pasteVectors", "貼上物件")} disabled={objectLocked || clipboard.blocked}
         onClick={startPaste}>貼上 {clipboard.snapshot.shapes.length} 個 · {shortcuts.label("pasteVectors")}</button>}
@@ -2139,16 +2199,17 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
                 <circle cx="3" cy="4" r="1.6" fill="currentColor" />
               </svg> 多邊形
             </button>}
-            {studio && <select className="primitive-tools" aria-label="其他圖形" disabled={objectLocked || !showAnnotations}
+            <button className={!originalOnly && !panning && tool === "select" ? "active" : ""} aria-pressed={!originalOnly && !panning && tool === "select"} {...shortcuts.button("select", "選取")} onClick={() => chooseTool("select")} disabled={objectLocked} type="button"><span aria-hidden="true">↖</span> 選取 {studio && <kbd aria-hidden="true">{shortcuts.label("select")}</kbd>}</button>
+            {studio && <button className={panning ? "active" : ""} aria-pressed={panning} aria-keyshortcuts={shortcuts.aria("togglePan")} title={`平移 · ${shortcuts.hint("togglePan")} 或按住${shortcuts.label("holdPan")}`} onClick={togglePan} type="button"><span aria-hidden="true">✥</span> 平移 <kbd aria-hidden="true">{shortcuts.label("togglePan")}</kbd></button>}
+            {studio && <select className="primitive-tools" title="更多圖形工具" aria-label="其他圖形" disabled={objectLocked || !showAnnotations}
               value={primitive(tool) ? tool : ""} onChange={e=>chooseTool(e.target.value as Primitive)}>
               <option value="" disabled>其他圖形</option>
               {Object.entries(primitiveLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}
             </select>}
-            <button className={!originalOnly && !panning && tool === "select" ? "active" : ""} aria-pressed={!originalOnly && !panning && tool === "select"} {...shortcuts.button("select", "選取")} onClick={() => chooseTool("select")} disabled={objectLocked} type="button"><span aria-hidden="true">↖</span> 選取 {studio && <kbd aria-hidden="true">{shortcuts.label("select")}</kbd>}</button>
-            {studio && <button className={panning ? "active" : ""} aria-pressed={panning} aria-keyshortcuts={shortcuts.aria("togglePan")} title={`平移 · ${shortcuts.hint("togglePan")} 或按住${shortcuts.label("holdPan")}`} onClick={togglePan} type="button"><span aria-hidden="true">✥</span> 平移 <kbd aria-hidden="true">{shortcuts.label("togglePan")}</kbd></button>}
           </div>
           {studio && sam && <button type="button" className="quiet-button" disabled={objectLocked || multiple || selectionLost || primitive(selection?.kind) || selection?.kind === "obb" ||
             (!!selectedId && !selection) || !!labelEditBlock(selection?.shape.label ?? activeLabel, editPolicy)} onClick={beginSam}>SAM 遮罩</button>}
+          {onSegment && <button className="segmentation-link" type="button" title={segmentBlock || "送到 Segmentation 編修遮罩"} disabled={!!segmentBlock} onClick={onSegment}>↗ Segmentation</button>}
           {studio && <details className="canvas-view-menu mask-controls">
             <summary>{tool === "mask-new" ? "新增遮罩" : tool === "brush" ? "筆刷" : tool === "erase" ? "橡皮擦" : "遮罩"}</summary>
             <div>
@@ -2167,30 +2228,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
                 disabled={!showAnnotations} onChange={e => setMaskOpacity(Number(e.target.value))} /> {maskOpacity}%</label>
             </div>
           </details>}
-          <label className="label-picker">類別
-            {studio && <span className="class-swatch" aria-hidden="true" style={{ backgroundColor: activeColor.stroke }} />}
-            <select aria-label="目前類別" aria-keyshortcuts={shortcuts.aria("assignLabel", { count: availableLabels.length })} value={activeLabel} onChange={(event) => {
-              if (canTarget(event.target.value)) chooseActiveLabel(event.target.value);
-              if (studio) canvasRef.current?.focus({ preventScroll: true });
-            }} disabled={editingDisabled}>
-              {availableLabels.map((label) => <option key={label} value={label} disabled={lockedLabels.has(label)}>{label}{lockedLabels.has(label) && " · 已鎖定"}</option>)}
-            </select>
-          </label>
-          <div className="canvas-class-search" onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) updateClassQuery("");
-          }}>
-            <input ref={classSearchRef} type="search" role="combobox" aria-label="搜尋框選類別" aria-keyshortcuts={shortcuts.aria("findClass")}
-              aria-autocomplete="list" aria-expanded={activeClassResult >= 0} aria-controls={activeClassResult >= 0 ? classResultsId : undefined}
-              aria-activedescendant={activeClassResult >= 0 ? `${classResultsId}-${activeClassResult}` : undefined}
-              placeholder="搜尋類別…" value={classQuery} onChange={(event) => updateClassQuery(event.target.value)}
-              onKeyDown={onClassSearchKeyDown} disabled={editingDisabled} />
-            {activeClassResult >= 0 ? <div ref={classResultsRef} className="canvas-class-results" id={classResultsId}
-              role="listbox" aria-label="符合的框選類別">
-              {matchingLabels.map((label, index) => <button type="button" role="option" tabIndex={-1} id={`${classResultsId}-${index}`}
-                key={label} aria-selected={index === activeClassResult} disabled={editingDisabled}
-                onMouseDown={(event) => event.preventDefault()} onClick={() => finishClassSearch(label)}>{label}</button>)}
-            </div> : literalQuery && <div className="canvas-class-results"><p role="status">找不到符合的類別</p></div>}
-          </div>
+          {!clipboard && classControls}
           {!studio && <>{centerAction}{cleanupAction}</>}
         </div>
         <div className="canvas-view-controls">
@@ -2270,6 +2308,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
         className={`canvas-frame canvas-viewport${zoom > 1 ? " zoomed" : ""}${panning ? " pan-mode" : ""}`}
         onScroll={() => {
           mirrorScroll();
+          publishView();
           if (captionCount > 200) setCaptionScrollRevision((revision) => revision + 1);
         }}
       >
@@ -2288,8 +2327,8 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
             width={dimensions.width}
             height={dimensions.height}
             style={fitSize.width && fitSize.height ? {
-              width: fitSize.width * zoom,
-              height: fitSize.height * zoom,
+              width: "100%",
+              height: "100%",
               maxWidth: "none",
               maxHeight: "none",
             } : undefined}
@@ -2479,7 +2518,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
         <summary>畫布快捷鍵</summary>
         <dl>
           {studio && <>
-            <div><dt>換圖與保存</dt><dd><kbd>{shortcuts.hint("previousImage")}</kbd>／<kbd>{shortcuts.hint("nextImage")}</kbd> 上一張／下一張 · <kbd>{shortcuts.hint("nextPending")}</kbd> 下一張待標注 · <kbd>{shortcuts.hint("save")}</kbd> 保存 · <kbd>{shortcuts.hint("findImage")}</kbd> 搜尋影像 · <kbd>{shortcuts.hint("externalTool")}</kbd> 外部工具</dd></div>
+            <div><dt>換圖與保存</dt><dd><kbd>Enter</kbd> 保存並下一張 · <kbd>Shift＋Enter</kbd> 核驗並下一張 · <kbd>{shortcuts.hint("previousImage")}</kbd>／<kbd>{shortcuts.hint("nextImage")}</kbd> 上一張／下一張 · <kbd>{shortcuts.hint("nextPending")}</kbd> 下一張待標注 · <kbd>{shortcuts.hint("save")}</kbd> 保存 · <kbd>{shortcuts.hint("findImage")}</kbd> 搜尋影像 · <kbd>{shortcuts.hint("externalTool")}</kbd> 外部工具</dd></div>
             {classificationCount > 0 && <div><dt>整張影像分類</dt><dd><kbd>{shortcuts.label("classify", classificationCount)}</kbd> 套用影像分類</dd></div>}
           </>}
           {clipboard && <div><dt>物件與影像</dt><dd><kbd>{shortcuts.hint("copyVectors")}</kbd> 複製 · <kbd>{shortcuts.hint("pasteVectors")}</kbd> 預覽貼上 · 按住 <kbd>{shortcuts.hint("compareOriginal")}</kbd> 比較原始影像</dd></div>}

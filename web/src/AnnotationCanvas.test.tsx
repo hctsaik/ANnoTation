@@ -80,7 +80,8 @@ async function studioCanvas() {
   canvasBounds(canvas);
   vi.spyOn(canvas.closest(".canvas-frame")!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 124, 104));
   fireEvent(window, new Event("resize"));
-  await waitFor(() => expect(canvas).toHaveStyle({ width: "100px" }));
+  await waitFor(() => expect(canvas.parentElement).toHaveStyle({ width: "100px", height: "80px" }));
+  expect(canvas).toHaveStyle({width: "100%", height:"100%"});
   return canvas;
 }
 
@@ -1787,7 +1788,8 @@ describe("AnnotationCanvas", () => {
     fireEvent.click(within(rows[0]).getByRole("button", { name: /選取/ }));
     fireEvent.keyDown(canvas, { key: "z" });
     expect(screen.getByText("200%")).toBeVisible();
-    expect(parseFloat(canvas.style.width)).toBeCloseTo(200);
+    expect(canvas.style.width).toBe("100%");
+    expect(parseFloat(canvas.parentElement!.style.width)).toBeCloseTo(200);
     fireEvent.keyDown(canvas, { key: "Escape" });
     fireEvent.keyDown(canvas, { key: "v" });
     frame.scrollLeft = frame.scrollTop = 0;
@@ -2009,7 +2011,8 @@ describe("AnnotationCanvas", () => {
     const scale = 1.1;
     expect(canvas).toHaveAttribute("width", "100");
     expect(canvas).toHaveAttribute("height", "80");
-    expect(parseFloat(canvas.style.width)).toBeCloseTo(100 * scale);
+    expect(canvas.style.width).toBe("100%");
+    expect(parseFloat(canvas.parentElement!.style.width)).toBeCloseTo(100 * scale);
     const size = Number(corner.getAttribute("width"));
     expect(size * scale).toBeCloseTo(8);
     expect(Number(corner.getAttribute("x")) + size / 2).toBeCloseTo(50);
@@ -2241,7 +2244,8 @@ describe("AnnotationCanvas", () => {
     fireEvent.keyDown(canvas, { key: "z" });
     expect(screen.getByText("4000%")).toBeVisible();
     expect(canvas).toHaveAttribute("width", "100");
-    expect(canvas).toHaveStyle({ width: "4000px" });
+    expect(canvas.parentElement).toHaveStyle({ width: "4000px" });
+    expect(canvas).toHaveStyle({width:"100%",height:"100%"});
     expect(onChange).not.toHaveBeenCalled();
   });
 

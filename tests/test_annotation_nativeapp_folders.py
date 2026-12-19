@@ -58,7 +58,25 @@ def test_managed_folder_grants_import_and_export_with_backend_only_paths(tmp_pat
             base = f"/api/manifests/{dataset['manifest_id']}"
             status, workspace = request("GET", base + "/workspace")
             item = workspace["items"][0]["item_id"]
-            assert status == 200
+            assert status == 200 and workspace["folder_access"] == "authorized"
+            resume = dict(manifest_id=dataset["manifest_id"], item_id=item, label="defect", zoom=2, x=.2, y=.8)
+            for bad in (dict(zoom=True), dict(x=1.1), dict(y=-1), source_pick, dict(manifest_id="other")):
+                assert request("POST", base + "/resume", {**resume, **bad})[0] == 400
+            assert request("POST", base + "/resume", resume)[0] == 200
+            assert request("GET", "/api/manifests")[1]["resume"] == resume
+            assert AnnotationService(folder_grant_resolver=resolve).last_work() == resume
+            grants.pop("hostgrant_source")
+            assert request("GET", base + "/workspace")[1]["folder_access"] == "renew"
+            renew = base + "/folder-access"
+            assert request("POST", renew, source_pick)[0] == 403
+            assert request("POST", renew, {"folder_grant_id": "hostgrant_output"})[0] == 409
+            assert request("POST", renew, {"folder_path": str(source)})[0] == 400
+            grants["hostgrant_again"] = source
+            assert request("POST", renew, {"folder_grant_id": "hostgrant_again"}) == (200, {"folder_access": "authorized"})
+            restored = request("GET", base + "/workspace")[1]
+            assert restored["folder_access"] == "authorized" and restored["items"][0]["item_id"] == item
+            assert request("GET", "/api/manifests")[1]["resume"] == resume
+            grants["hostgrant_source"] = source
             shape = {"label": "defect", "shape_type": "rectangle", "points": [[1, 2], [8, 11]]}
             assert request("PUT", f"{base}/items/{item}/annotation", {"shapes": [shape]})[0] == 200
 

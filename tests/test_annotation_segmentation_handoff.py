@@ -355,3 +355,18 @@ def test_geo_04a_obb_excluded_from_selected_and_whole_image_handoff(setup):
     handoffs.apply(manifest, item, ticket["task_id"], handoff_result(ticket, polygon()))
     saved = json.loads(path.with_suffix(".json").read_text())
     assert saved["shapes"] == [obb, polygon(), hidden]
+
+
+def test_only_explicit_rectangle_prompts_sam_and_returns_actual_insert_index(setup):
+    service, manifest, item, _, path = setup
+    rectangle = {"shape_type": "rectangle", "label": "scratch", "points": [[2, 2], [9, 11]]}
+    handoffs = SegmentationHandoffs(service)
+    service.save_annotation(manifest, item, {"shapes": [rectangle]})
+    assert not handoffs.start(manifest, item)["annotation"]["flags"]
+    service.save_annotation(manifest, item, {"shapes": [polygon(), rectangle]})
+    assert not handoffs.start(manifest, item, 0)["annotation"]["flags"]
+    ticket = handoffs.start(manifest, item, 1)
+    assert ticket["annotation"]["flags"] == {"annotation_sam_box": True}
+    result = handoffs.apply(manifest, item, ticket["task_id"], handoff_result(ticket, polygon()))
+    assert result["first_shape_index"] == 1
+    assert "annotation_sam_box" not in path.with_suffix(".json").read_text()

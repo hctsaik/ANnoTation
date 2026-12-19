@@ -1,0 +1,135 @@
+diff --git a/apps/desktop-ui/src/App.test.tsx b/apps/desktop-ui/src/App.test.tsx
+index ffdc106..3591e04 100644
+--- a/apps/desktop-ui/src/App.test.tsx
++++ b/apps/desktop-ui/src/App.test.tsx
+@@ -113,7 +113,7 @@ describe("App", () => {
+     expect(screen.queryByLabelText("選擇要編輯與匯出的類別")).not.toBeInTheDocument();
+   });
+ 
+-  it("uses the Viewer rectangle once and waits for an explicit return", async () => {
++  it.each(["CV Image Viewer", "Annotation"])("uses the %s rectangle once and waits for an explicit return", async (sender) => {
+     const parent = { postMessage: vi.fn() };
+     vi.stubGlobal("parent", parent);
+     vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+@@ -132,15 +132,15 @@ describe("App", () => {
+     render(<App host={client} />);
+     await act(async () => window.dispatchEvent(new MessageEvent("message", {
+       source: parent as unknown as Window, origin: "null", data: {
+-        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "b".repeat(32), name: "img.jpg", originApp:"cv-image-viewer",
+-        image: new Blob(["img"], { type:"image/jpeg" }), annotation: {imageWidth:320, imageHeight:240,
++        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "b".repeat(32), name: "img.jpg", originApp:sender === "CV Image Viewer" ? "cv-image-viewer" : undefined,
++        image: new Blob(["img"], { type:"image/jpeg" }), annotation: {imageWidth:320, imageHeight:240, flags: { annotation_sam_box: sender === "Annotation" },
+           shapes:[{label:"bear",shape_type:"rectangle",points:[[11,12],[211,178]]}]},
+       },
+     })));
+     await waitFor(()=>expect(client.sessionsPropose).toHaveBeenCalledTimes(1));
+     expect(client.sessionsLockRoi).toHaveBeenCalledWith("viewer",1,"bear",[11,12,211,178],null);
+     expect(client.sessionsLockRoi).toHaveBeenCalledTimes(1);
+-    expect(screen.getByTestId("return-annotation")).toHaveTextContent("儲存並返回 CV Image Viewer");
++    expect(screen.getByTestId("return-annotation")).toHaveTextContent("儲存並返回 " + sender);
+     expect(client.sessionsAccept).not.toHaveBeenCalled();
+     expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({type:"NATIVEAPP_SEGMENTATION_RETURN"}),"*");
+   });
+diff --git a/apps/desktop-ui/src/App.tsx b/apps/desktop-ui/src/App.tsx
+index a8977c9..5fdbb90 100644
+--- a/apps/desktop-ui/src/App.tsx
++++ b/apps/desktop-ui/src/App.tsx
+@@ -29,7 +29,7 @@ import {
+ import { DEFAULT_CLASS_ID, useViewStore } from "./store";
+ import { uniqueWarnings, warningMessageZh } from "./warnings";
+ import { installNativeAppClosePrompt, isNativeAppJobActive } from "./nativeAppClose";
+-import { viewerPrompt, annotationHandoffTask, hasNativeAppParent, isNativeAppParent } from "./annotationHandoff";
++import { handoffPrompt, annotationHandoffTask, hasNativeAppParent, isNativeAppParent } from "./annotationHandoff";
+ 
+ const itemStatusLabel: Record<NonNullable<DatasetItemSummary["status"]>, string> = {
+   unstarted: "未開始",
+@@ -343,7 +343,7 @@ function Workspace({ client }: { client: HostClient }) {
+   const savingMaskRef = useRef(false);
+   const resolvingNavigationRef = useRef(false);
+   const nativeAppCloseStatus = useRef({ busy: true, draftDirty: true });
+-  const annotationHandoff = useRef<{ taskId: string; sessionId: string; originalCandidate: string | null; samStarted: boolean; viewer: boolean; prompt: number[] | null; restore(): void } | null>(null);
++  const annotationHandoff = useRef<{ taskId: string; sessionId: string; originalCandidate: string | null; samStarted: boolean; viewer: boolean; boxPrompt: boolean; prompt: number[] | null; restore(): void } | null>(null);
+   const [activeAnnotation, setActiveAnnotation] = useState(false);
+   const returnTimer = useRef<number | null>(null);
+   const returningAnnotation = useRef(false);
+@@ -767,6 +767,7 @@ function Workspace({ client }: { client: HostClient }) {
+   }
+ 
+   const fromViewer = annotationHandoff.current?.viewer === true;
++  const fromBox = annotationHandoff.current?.boxPrompt === true;
+   const returnTarget = fromViewer ? "CV Image Viewer" : "Annotation";
+   useEffect(() => {
+     const task = annotationHandoff.current;
+@@ -820,10 +821,11 @@ function Workspace({ client }: { client: HostClient }) {
+           viewIntent: previous.viewIntent, tool: previous.tool,
+         });
+       };
++      const prompt = handoffPrompt(task);
+       annotationHandoff.current = {
+         taskId: task.taskId, sessionId: opened.snapshot.protocol_session_id,
+         originalCandidate: opened.snapshot.selected_candidate_id ?? null, samStarted: false, restore,
+-        viewer: task.originApp === "cv-image-viewer", prompt: viewerPrompt(task),
++        viewer: task.originApp === "cv-image-viewer", prompt, boxPrompt: !!prompt,
+       };
+       ++navigationEpoch.current;
+       ++datasetEpoch.current;
+@@ -1668,9 +1670,9 @@ function Workspace({ client }: { client: HostClient }) {
+               data-testid="labelme-import-sidecar" onClick={() => void importLabelMe(null)}>匯入同名 LabelMe</button>}
+             {activeAnnotation && <>
+               {snapshot?.selected_candidate_id && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate &&
+-                <span className="muted-line" data-testid="handoff-sam-hint">{fromViewer ? (displayedCompute !== "idle" ? "正在依選取框產生遮罩…" : "可重新框選，或用畫筆修正。返回後再由你決定是否接受。") : "拖曳框選以 SAM 產生遮罩，或使用畫筆編輯；儲存並返回後將以結果取代選取的物件。取消交接會保留原標註。"}</span>}
++                <span className="muted-line" data-testid="handoff-sam-hint">{fromBox && !fromViewer ? (displayedCompute !== "idle" ? "正在用 Annotation 選取框產生遮罩…" : "可重新框選或用畫筆修正，確認後再儲存並返回。") : fromViewer ? (displayedCompute !== "idle" ? "正在依選取框產生遮罩…" : "可重新框選，或用畫筆修正。返回後再由你決定是否接受。") : "拖曳框選以 SAM 產生遮罩，或使用畫筆編輯；儲存並返回後將以結果取代選取的物件。取消交接會保留原標註。"}</span>}
+               <button type="button" className="btn accept" data-testid="return-annotation"
+-                disabled={!snapshot?.assets.mask || returningMask || displayedCompute !== "idle" || (fromViewer && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate) || isNativeAppJobActive(snapshot?.job?.status)}
++                disabled={!snapshot?.assets.mask || returningMask || displayedCompute !== "idle" || ((fromViewer || fromBox) && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate) || isNativeAppJobActive(snapshot?.job?.status)}
+                 onClick={() => void returnToAnnotation()}>
+                 {returningMask ? "正在帶回 " + returnTarget + "…" : "儲存並返回 " + returnTarget}
+               </button>
+diff --git a/apps/desktop-ui/src/annotationHandoff.test.ts b/apps/desktop-ui/src/annotationHandoff.test.ts
+new file mode 100644
+index 0000000..a7185aa
+--- /dev/null
++++ b/apps/desktop-ui/src/annotationHandoff.test.ts
+@@ -0,0 +1,16 @@
++import { expect, it } from "vitest";
++import { handoffPrompt } from "./annotationHandoff";
++
++const rectangle = {shape_type:"rectangle", points:[[1.8,2.4],[16.1,20.9]]};
++const annotation = {imageWidth:30, imageHeight:25, shapes:[rectangle], flags:{annotation_sam_box:true}};
++const task = {taskId:"annotation-test",name:"sample.png",image:new Blob(),annotation};
++
++it("only prompts on a single requested valid rectangle and rounds outwards",()=>{
++  expect(handoffPrompt(task)).toEqual([1,2,17,21]);
++  for(const change of [
++    {flags:{}}, {flags:{annotation_sam_box:"true"}}, {shapes:[rectangle,rectangle]},
++    {shapes:[{...rectangle,shape_type:"polygon"}]}, {imageWidth:15},
++    {shapes:[{...rectangle,points:[[2,2],[2,4]]}]},
++    {shapes:[{...rectangle,points:[[0,0],[Number.NaN,4]]}]},
++  ]) expect(handoffPrompt({...task,annotation:{...annotation,...change}})).toBeNull();
++});
+diff --git a/apps/desktop-ui/src/annotationHandoff.ts b/apps/desktop-ui/src/annotationHandoff.ts
+index 807b65f..8560cbb 100644
+--- a/apps/desktop-ui/src/annotationHandoff.ts
++++ b/apps/desktop-ui/src/annotationHandoff.ts
+@@ -21,9 +21,11 @@ export function annotationHandoffTask(message: Record<string, unknown>): Annotat
+   return { taskId, name, image, ...(message.originApp === "cv-image-viewer" ? { originApp: message.originApp } : {}), annotation: annotation as Record<string, unknown> };
+ }
+ 
+-// Only an explicit Viewer rectangle is a prompt. Never replace imported manual masks.
+-export function viewerPrompt(task: AnnotationHandoffTask): number[] | null {
+-  if (task.originApp !== "cv-image-viewer") return null;
++// Only trusted handoff envelopes opt into a one-shot proposal. Never infer intent from a polygon.
++export function handoffPrompt(task: AnnotationHandoffTask): number[] | null {
++  const flags = task.annotation.flags;
++  if (task.originApp !== "cv-image-viewer" &&
++      (!flags || typeof flags !== "object" || !("annotation_sam_box" in flags) || flags.annotation_sam_box !== true)) return null;
+   const { imageWidth, imageHeight, shapes } = task.annotation;
+   if (typeof imageWidth !== "number" || typeof imageHeight !== "number" ||
+       !Number.isSafeInteger(imageWidth) || !Number.isSafeInteger(imageHeight) ||
+@@ -33,5 +35,5 @@ export function viewerPrompt(task: AnnotationHandoffTask): number[] | null {
+       !pts.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) return null;
+   const [[x0,y0],[x1,y1]] = pts;
+   return x0 >= 0 && y0 >= 0 && x1 <= imageWidth && y1 <= imageHeight && x1 > x0 && y1 > y0
+-    ? [x0,y0,x1,y1] : null;
++    ? [Math.floor(x0),Math.floor(y0),Math.ceil(x1),Math.ceil(y1)] : null;
+ }

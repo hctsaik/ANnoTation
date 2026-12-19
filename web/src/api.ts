@@ -1,4 +1,4 @@
-import type { Shape, MaskPatch, WorkState, WorkAction, WorkDecision, Annotation, ExportHistoryEntry, ExportPolicy, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, LocalSourcePreview, Manifest, PendingLvHandoff, RemoteDataset, Workspace } from "./types";
+import type { WorkPosition, Shape, MaskPatch, WorkState, WorkAction, WorkDecision, Annotation, ExportHistoryEntry, ExportPolicy, ExportResult, ExportScope, IwiscTask, IwiscTenant, Item, LabelAnalysis, LinkedIwiscTask, LocalSourcePreview, Manifest, PendingLvHandoff, RemoteDataset, Workspace } from "./types";
 import { getApiBase } from "./host";
 import type { PredictionSummary, PredictionRun, ModelApplyRequest, ModelApplyResult, ModelPreview, ModelPreviewRequest, ModelSetup } from "./modelPreview";
 import type { ConfidenceOptions } from "./confidenceFilter";
@@ -278,7 +278,13 @@ export const api = {
   pickLocalFile: async (purpose: LocalFilePurpose, defaultPath?: string) => (await request<{ path: string | null }>(
     "/api/pick-file", { method: "POST", body: JSON.stringify({ purpose, default_path: defaultPath }) },
   )).path,
-  manifests: () => request<{ manifests: Manifest[] }>("/api/manifests"),
+  manifests: () => request<{ manifests: Manifest[]; resume?: WorkPosition | null }>("/api/manifests"),
+  rememberWork: (position: WorkPosition) => request<{ saved: true }>(
+    `/api/manifests/${encodeURIComponent(position.manifest_id)}/resume`,
+    { method: "POST", keepalive: true, body: JSON.stringify(position) }),
+  renewFolder: (manifest: string, grantId: string) => request<{ folder_access: "authorized" }>(
+    `/api/manifests/${encodeURIComponent(manifest)}/folder-access`,
+    { method: "POST", body: JSON.stringify({ folder_grant_id: grantId }) }),
   previewLocalSource: (body: { folder_path?: string; folder_grant_id?: string; lv_handoff_id?: string; recursive: boolean; extensions: string[] }) =>
     request<LocalSourcePreview>("/api/sources/local/preview", { method: "POST", body: JSON.stringify(body) }),
   pendingLvHandoffs: () => request<{ handoffs: PendingLvHandoff[] }>("/api/sources/lv/pending"),
@@ -325,7 +331,7 @@ export const api = {
   segmentationHandoffImage: async (manifestId: string, itemId: string, taskId: string) =>
     (await getImageResponse(`${segmentationHandoffPath(manifestId, itemId)}/${encodeURIComponent(taskId)}/image`)).blob(),
   applySegmentationHandoff: (manifestId: string, itemId: string, taskId: string, annotation: Annotation, label: string) =>
-    request<{ saved: boolean; label: string }>(`${segmentationHandoffPath(manifestId, itemId)}/${encodeURIComponent(taskId)}`, {
+    request<{ saved: boolean; label: string; first_shape_index?: number }>(`${segmentationHandoffPath(manifestId, itemId)}/${encodeURIComponent(taskId)}`, {
       method: "POST", body: JSON.stringify({ annotation, label }),
     }),
   saveAnnotation: async (manifestId: string, itemId: string, annotation: Annotation, revision: string) => {

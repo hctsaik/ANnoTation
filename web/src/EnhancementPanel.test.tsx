@@ -70,3 +70,17 @@ it("ENH-1b saves only pinned parameters and explains a missing grant",async()=>{
   rerender(<EnhancementPanel manifestId="m"/>);
   expect(screen.getByText(/重新授權/)).toBeVisible();
 });
+
+it("appends a removable preset to the display draft without overwriting the saved recipe",async()=>{
+  const openExtensions = vi.fn();
+  render(<EnhancementPanel manifestId="m" openExtensions={openExtensions} />);
+  await screen.findByDisplayValue("暗部");
+  fireEvent.click(button("暗部細節"));
+  expect(screen.getAllByRole("listitem")).toHaveLength(4);
+  expect(screen.getByLabelText("Gamma參數")).toHaveValue("0.65");
+  expect(screen.getByLabelText("亮度參數")).toHaveValue("10");
+  fireEvent.click(button("管理 Python 強化外掛 ↗"));
+  expect(openExtensions).toHaveBeenCalledOnce();
+  expect(api.saveEnhancement).not.toHaveBeenCalled();
+  expect(api.selectEnhancement).not.toHaveBeenCalled();
+});

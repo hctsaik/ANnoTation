@@ -152,7 +152,11 @@ export type HandoffReviewContext = {
   pairs: HandoffReviewPair[];
 };
 
+export type CanvasView = { zoom: number; x: number; y: number };
+export type WorkPosition = CanvasView & { manifest_id: string; item_id: string; label: string };
+
 export type Workspace = {
+  folder_access?: "local" | "authorized" | "renew";
   manifest_id: string;
   manifest_name: string;
   total: number;

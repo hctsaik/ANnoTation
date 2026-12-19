@@ -156,8 +156,10 @@ class SegmentationHandoffs:
                 del self._tickets[next(iter(self._tickets))]
             ticket_id = uuid4().hex
             self._tickets[ticket_id] = _Ticket(manifest_id, item_id, revision, dimensions, editable_indexes, now + _TICKET_LIFETIME)
+            # A prompt is an explicit selection, never an inference from a lone imported shape.
+            prompt = selected_shape_index is not None and exported[0]["shape_type"] == "rectangle"
             return {"task_id": ticket_id, "annotation": {
-                "version": "5.5.0", "flags": {}, "imagePath": path.name, "imageData": None,
+                "version": "5.5.0", "flags": {"annotation_sam_box": True} if prompt else {}, "imagePath": path.name, "imageData": None,
                 "imageWidth": dimensions[0], "imageHeight": dimensions[1], "shapes": exported,
             }}
 
@@ -231,6 +233,6 @@ class SegmentationHandoffs:
             retained[insert_at:insert_at] = imported
             self._source(ticket)
             result = service.save_annotation(manifest_id, item_id, {**annotation, "shapes": retained})
-            ticket.result = {**result, "label": label}
+            ticket.result = {**result, "label": label, "first_shape_index": insert_at}
             ticket.result_digest = digest
             return ticket.result

@@ -249,7 +249,7 @@ def make_handler(
                     self._json(200, {"tasks": service.iwisc_tasks(tenant_id)})
                     return
                 if parts == ["api", "manifests"]:
-                    self._json(200, {"manifests": service.list_manifests()})
+                    self._json(200, {"manifests": service.list_manifests(), "resume": service.last_work()})
                     return
                 if parts == ["api", "external-tools"]:
                     self._json(200, service.external_tool_paths())
@@ -495,6 +495,12 @@ def make_handler(
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "enhancements":
                     self._json(200, service.save_enhancement(parts[2], body))
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "resume":
+                    self._json(200, service.remember_work(parts[2], body))
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "folder-access":
+                    self._json(200, service.renew_folder_access(parts[2], body))
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "manifests"] and parts[3] == "confidence-preferences":
                     self._json(200, service.save_confidence_preferences(parts[2], body))

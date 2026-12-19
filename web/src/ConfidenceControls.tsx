@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useId, useState, type KeyboardEvent } from "react";
 import "./confidence-filter.css";
 
 export type ConfidenceFilterMode = "all" | "percentile" | "threshold" | "range" | "unscored";
@@ -45,12 +45,12 @@ export function ConfidenceFilter({
   const [rangeMinDraft, setRangeMinDraft] = useState(String(rangeMin));
   const [rangeMaxDraft, setRangeMaxDraft] = useState(String(rangeMax));
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setDraft(String(currentNumber));
     setInvalid(false);
   }, [currentNumber, mode]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setRangeMinDraft(String(rangeMin));
     setRangeMaxDraft(String(rangeMax));
   }, [rangeMin, rangeMax, mode]);

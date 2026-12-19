@@ -41,7 +41,14 @@ async function stubApi(page: Page) {
       manifests = [created, ...manifests];
       return route.fulfill({ status: 201, json: created });
     }
-    if (path === "/api/workspace" && method === "POST") return route.fulfill({ json: { ...workspace, manifest_id: "new-set", manifest_name: "New set" } });
+    if (path === "/api/workspace" && method === "POST") {
+      const selected = manifests.find(entry => entry.manifest_id === request.postDataJSON().manifest_id)!;
+      return route.fulfill({ json: { ...workspace, manifest_id: selected.manifest_id, manifest_name: selected.name } });
+    }
+    if (path.endsWith("/enhancements")) return route.fulfill({ json:{recipes:[],display_recipe_id:null,clahe_available:false} });
+    if (path.endsWith("/prediction-runs")) return route.fulfill({ json:{runs:[]} });
+    if (path.endsWith("/confidence-preferences")) return route.fulfill({json:{mode:"all",sortLowest:false,percentile:20,threshold:50,rangeMin:40,rangeMax:60}});
+    if (path.endsWith("/items")) return route.fulfill({json:{items}});
     if (path.endsWith("/exports") && method === "GET") return route.fulfill({ json: { exports: [] } });
     const item = items.find((entry) => path.endsWith(`/items/${entry.item_id}`));
     if (item && method === "GET") return route.fulfill({ json: {

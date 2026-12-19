@@ -16,7 +16,17 @@ const operations: Record<EnhancementOp, Operation> = {
 };
 const empty = (): Recipe => ({ schema:1, name:"", steps:[] });
 
-export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access={} }: {
+const presets: {name:string; steps:EnhancementStep[]}[] = [
+  {name:"暗部細節", steps:[
+    {op:"gamma", enabled:true, params:{gamma:0.65}},
+    {op:"contrast", enabled:true, params:{factor:1.2}},
+  ]},
+  {name:"抑制雜訊", steps:[{op:"gaussian", enabled:true, params:{radius:1}}]},
+  {name:"邊緣檢查", steps:[{op:"grayscale", enabled:true, params:{}}, {op:"edges", enabled:true, params:{}}]},
+];
+
+export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access={}, openExtensions }: {
+  openExtensions?: () => void;
   onRecipes?:(value:SavedRecipe[])=>void;
   access?: ExtensionAccessList;
   manifestId: string; onDisplay?: (selection: {manifest: string; recipe: Recipe} | null) => void;
@@ -98,6 +108,15 @@ export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access={} }
         {list.recipes.map(r=><option key={r.recipe_id} value={r.recipe_id}>{r.recipe.name} · v{r.version}</option>)}
       </select>
       <input aria-label="配方名稱" placeholder="配方名稱" value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/>
+      <small>快速加入步驟 · 可逐步調整</small>
+      <div className="flow-presets">
+        {presets.map(({name,steps})=><button type="button" key={name}
+          disabled={draft.steps.length + steps.length > 16}
+          onClick={()=>{
+            ids.current.push(...steps.map(()=>++counter.current));
+            setDraft({...draft, name:draft.name || name, steps:[...draft.steps, ...steps]});
+          }}>{name}</button>)}
+      </div>
       <ol>
       {draft.steps.map((step,i)=>{
         const id=ids.current[i];
@@ -159,6 +178,7 @@ export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access={} }
         {Object.values(access).filter(({entry})=>entry.manifest.kind==="enhance").map(({entry})=>
           <option key={entry.extension_id} value={"python:"+entry.extension_id}>Python · {entry.manifest.name}</option>)}
       </select>
+      {openExtensions && <button className="text-action" type="button" onClick={openExtensions}>管理 Python 強化外掛 ↗</button>}
       <div className="recipe-actions">
         <button type="button" className="quiet-button" onClick={()=>void select("")}>重設</button>
         {current && <button type="button" className="quiet-button" disabled={invalid.size>0 || !draft.name.trim()} onClick={()=>void save(false)}>另存新配方</button>}

@@ -44,6 +44,8 @@ type Box = NonNullable<SamPrompt["roi_xyxy"]>;
 type Pixel = { x: number; y: number };
 export type SamConnection = {
   prepare: () => Promise<SamCapabilities>;
+  renewFolder?: () => Promise<SamCapabilities | undefined>;
+  external?: () => void;
   confirmStart?: () => boolean;
   validate?: () => Promise<boolean>;
   predict: (input: Input) => Promise<DisplayMask>;
@@ -79,6 +81,19 @@ export function SamInteraction({ connection, target, width, height, host, close,
     });
     return () => { live = false; generation.current++; initial.current.cancel(); };
   }, []);
+  async function renew() {
+    const ticket = generation.current;
+    setPending(true);
+    setError("");
+    try {
+      const next = await initial.current.renewFolder?.();
+      if (next && ticket === generation.current) setCaps(next);
+    } catch (reason) {
+      if (ticket === generation.current) setError(reason instanceof Error ? reason.message : "重新授權失敗。");
+    } finally {
+      if (ticket === generation.current) setPending(false);
+    }
+  }
   async function submit() {
     if (!preview || pending || accepting.current || drag.current || error || strokeError) return;
     accepting.current = true;
@@ -184,6 +199,12 @@ export function SamInteraction({ connection, target, width, height, host, close,
     {createPortal(<InlineSamPanel target={title} hasMask={target.seed} capabilities={caps} onClose={close} onStart={start}
       allPoints={!!points.length || !!input.roi_xyxy} pending={pending} mode={mode}>
       <div className="sam-actions">
+        {!preview && caps && !caps.box && !caps.points && <>
+          {initial.current.renewFolder && <button type="button" className="primary-button" disabled={pending}
+            onClick={() => void renew()}>重新授權</button>}
+          {initial.current.external && <button type="button" disabled={pending}
+            onClick={() => { initial.current.external?.(); close(); }}>改用 ↗ Segmentation</button>}
+        </>}
         {pending ? <span role="status">模型處理中…</span> : preview ? <strong>候選預覽</strong>
           : mode === "box" ? <span>拖曳指定範圍</span> : null}
         {preview && !pending && <>
@@ -198,7 +219,7 @@ export function SamInteraction({ connection, target, width, height, host, close,
         {strokeError && <span role="alert">{strokeError}</span>}
         {!!points.length && <button type="button" disabled={pending}
           onClick={() => void request({ ...input, points: points.slice(0, -1) })}>移除最近一點</button>}
-        {error && <><span role="alert">{error}</span><button type="button" onClick={() => void request(input)}>重試提示</button></>}
+        {error && <><span role="alert">{error}</span>{(caps?.box || caps?.points) && <button type="button" onClick={() => void request(input)}>重試提示</button>}</>}
       </div>
     </InlineSamPanel>, host)}
     <svg ref={layer} tabIndex={-1} className="sam-prompt-layer" aria-label="SAM 提示畫布" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none"

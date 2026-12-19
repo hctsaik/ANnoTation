@@ -233,7 +233,8 @@ async function checkStudioGeometry(page: Page) {
       buttons: actions.length, issues,
     };
   });
-  expect(metrics).toMatchObject({ overflow: 0, buttons: 4, issues: [] });
+  expect(metrics).toMatchObject({ overflow: 0, buttons: 5, issues: [] });
+  await expect(page.getByRole("button", { name: "保存並下一張", exact: true })).toBeInViewport();
   return metrics;
 }
 
@@ -1883,4 +1884,151 @@ releaseTest("GEO-05A saves point, line and circle edits and reopens native coord
   await expect(page.locator(".canvas-outline-layer [data-shape-id] circle[r='15']")).toHaveCount(1);
   await expect(page.getByLabel("選取第 1 個單點")).toBeEnabled();
   await expect(page.getByLabel("選取第 2 個線段")).toBeEnabled();
+});
+
+test("FLOW resumes a saved image, class and viewport across ports; Enter advances exactly once", async ({page, studio}) => {
+  await openStudio(page, studio.origin, studio.source);
+  const first = await paintedCanvas(page, "part-01.png");
+  if (process.env.FLOW_CAPTURE) await page.screenshot({path: join(process.env.FLOW_CAPTURE, "studio.png")});
+  await first.focus();
+  await page.keyboard.press("Enter");
+  const next = await paintedCanvas(page, "part-02.png");
+  await expect(next).toBeFocused();
+  await page.keyboard.press("2");
+  await expect(page.getByLabel("目前類別", {exact:true})).toHaveValue("dent");
+  await page.keyboard.press("b");
+  const bounds = (await next.boundingBox())!;
+  await page.mouse.move(bounds.x + 0.3*bounds.width, bounds.y + 0.25*bounds.height);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 0.6*bounds.width, bounds.y + 0.6*bounds.height, {steps: 5});
+  await page.mouse.up();
+  await expect(page.locator(".image-header")).toContainText("尚未儲存");
+  await page.keyboard.press("Enter");
+  await expect(await paintedCanvas(page, "part-03.png")).toBeFocused();
+  const saved = JSON.parse(await readFile(join(studio.source, "part-02.json"), "utf8"));
+  expect(saved.shapes.at(-1).label).toBe("dent");
+  const before = (await next.boundingBox())!.width;
+  const persisted = page.waitForResponse(r=>r.url().endsWith("/resume") && r.request().postDataJSON().zoom > 1 && r.ok());
+  await page.keyboard.press("=");
+  await page.keyboard.press("=");
+  await persisted;
+  const zoomed = (await next.boundingBox())!.width;
+  expect(zoomed).toBeGreaterThan(before);
+  const frame = page.locator(".canvas-frame").last();
+  const panned = page.waitForResponse(r=>r.url().endsWith("/resume") &&
+    r.request().postDataJSON().x > .7 && r.request().postDataJSON().y < .35 && r.ok());
+  await frame.evaluate(el=>{
+    el.scrollLeft = (el.scrollWidth-el.clientWidth)*.8;
+    el.scrollTop = (el.scrollHeight-el.clientHeight)*.2;
+  });
+  await panned;
+  const offset = () => frame.evaluate(el=>[el.scrollLeft, el.scrollTop]);
+  const pan = await offset();
+  const newOrigin = await studio.restart();
+  await page.goto(newOrigin);
+  await paintedCanvas(page, "part-03.png");
+  await expect.poll(offset).toEqual(pan);
+  await expect(page.getByLabel("目前類別", {exact:true})).toHaveValue("dent");
+  await expect.poll(async () => Math.abs((await next.boundingBox())!.width - zoomed)).toBeLessThan(2);
+  await page.getByRole("button",{name:"資料集", exact:true}).click();
+  await page.getByRole("button",{name:/繼續上次工作/}).click();
+  await paintedCanvas(page,"part-03.png");
+});
+
+releaseTest("FLOW reviews a Python batch by score, skips rejected candidates and writes only on apply", async ({page,studio})=>{
+  const script = join(studio.source,"detector.py");
+  await writeFile(script, [
+    "import json",
+    "print(json.dumps({'predictions':[{'label':'scratch','score':.45,'points':[[50,50],[100,100]]},",
+    " {'label':'dent','score':.91,'points':[[200,200],[290,290]]}]}))",
+  ].join("\n"));
+  await openStudio(page,studio.origin,studio.source);
+  await paintedCanvas(page,"part-01.png");
+  await page.getByRole("button",{name:"AI 預框",exact:true}).click();
+  await page.getByLabel("模型來源",{exact:true}).selectOption("python");
+  await page.getByLabel("Python 腳本路徑").fill(script);
+  const batch = page.getByRole("button",{name:/批次預框（7 張）/});
+  await expect(batch).toBeDisabled();
+  await page.getByLabel("我信任這個本機腳本並允許執行").check();
+  await batch.click();
+  await expect(page.getByText(/區間內待確認 6 個/)).toBeVisible();
+  const nextReview = page.getByRole("button",{name:/下一個待確認/});
+  await nextReview.click();
+  await expect(page.getByLabel("採納候選物件 1 scratch")).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  const second=page.getByLabel("採納候選物件 2 dent");
+  await expect(second).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(second).toBeChecked();
+  await page.keyboard.press("Space");
+  await page.keyboard.press("x");
+  await expect(page.locator(".review-overview")).toContainText("已拒絕 1");
+  await page.keyboard.press("x");
+  await expect(page.locator(".review-overview")).toContainText("待確認 12");
+  await expect(page.locator(".review-apply button")).toBeInViewport();
+  if(process.env.FLOW_CAPTURE) await page.screenshot({path:join(process.env.FLOW_CAPTURE,"ai-pre.png")});
+  await page.getByRole("button",{name:"拒絕候選 2"}).click();
+  await page.getByRole("button",{name:/勾選高於 60% .*（5）/}).click();
+  await page.getByRole("button",{name:"查看區間下一個"}).click();
+  await page.getByRole("button",{name:"查看區間下一個"}).click();
+  await paintedCanvas(page,"part-02.png");
+  await expect(page.getByLabel("採納候選物件 1 scratch")).not.toBeChecked();
+  await expect(page.getByLabel("採納候選物件 2 dent")).toBeChecked();
+  const path = join(studio.source,"part-02.json");
+  await expect(stat(path)).rejects.toMatchObject({code:"ENOENT"});
+  await page.getByRole("button",{name:"套用到 5 張影像"}).click();
+  await expect(page.locator(".image-header")).toContainText("1 個圖形");
+  await expect(page.locator(".review-list")).toHaveCount(0);
+  await expect(page.locator(".review-overview")).toHaveCount(0);
+  await expect(stat(join(studio.source,"part-01.json"))).rejects.toMatchObject({code:"ENOENT"});
+  const saved = JSON.parse(await readFile(path,"utf8"));
+  expect(saved.shapes).toHaveLength(1);
+  expect(saved.shapes[0]).toMatchObject({label:"dent",score:.91,annotation_source:expect.any(Object)});
+});
+
+releaseTest("FLOW first visit lets a beginner practise without writing a file or creating a dataset", async ({page,studio})=>{
+  await page.goto(studio.origin);
+  const practice=page.locator(".first-practice");
+  await expect(practice).toBeVisible();
+  await practice.getByRole("button",{name:/defect/}).click();
+  const frame=(await practice.locator("svg").boundingBox())!;
+  const drag=async (x:number,y:number,w:number,h:number)=>{
+    await page.mouse.move(frame.x+frame.width*x/420,frame.y+frame.height*y/176);
+    await page.mouse.down();
+    await page.mouse.move(frame.x+frame.width*(x+w)/420,frame.y+frame.height*(y+h)/176,{steps:8});
+    await page.mouse.up();
+  };
+  await drag(100,60,28,30);
+  await expect(practice).toContainText("再試一次");
+  await drag(280,115,-60,-60);
+  if(process.env.FLOW_CAPTURE) await page.screenshot({path:join(process.env.FLOW_CAPTURE,"practice.png")});
+  await practice.getByRole("button",{name:"確認練習框"}).click();
+  await expect(practice).toContainText("練習完成");
+  const picker = practice.getByRole("button",{name:"選擇我的資料夾"});
+  if (await picker.isVisible()) {
+    await page.route("**/api/pick-directory",route=>route.fulfill({json:{path:studio.source}}));
+    await picker.click();
+    await expect(page.getByLabel("資料夾路徑")).toHaveValue(studio.source);
+  }
+  await expect(stat(join(studio.source,"part-01.json"))).rejects.toMatchObject({code:"ENOENT"});
+  await practice.getByRole("button",{name:"重新練習"}).click();
+  await page.keyboard.press("1");
+  await expect(practice).toContainText("沿虛線拖曳");
+  const target=(await practice.locator(".practice-frame").boundingBox())!;
+  for (const [x,y] of [[224,59],[279,113]]) {
+    await page.mouse.click(target.x+target.width*x/420,target.y+target.height*y/176);
+  }
+  await expect(practice.getByRole("button",{name:"確認練習框"})).toBeVisible();
+  await page.route("**/api/session",async route=>{
+    const response=await route.fetch();
+    const data=await response.json();
+    await route.fulfill({response,json:{...data,capabilities:{...data.capabilities,pick_directory:false}}});
+  });
+  await page.reload();
+  await practice.getByRole("button",{name:/defect/}).press("1");
+  await practice.getByRole("button",{name:"顯示範例框"}).click();
+  await practice.getByRole("button",{name:"看懂了"}).click();
+  await practice.getByRole("button",{name:"填入資料夾路徑"}).click();
+  await expect(page.getByLabel("資料夾路徑")).toBeFocused();
+  await expect(page.locator(".manifest-row")).toHaveCount(0);
 });

@@ -66,6 +66,7 @@ export const workbenchCommands = [
   { scope: "workbench", id: "previousInQueue", keys: ["k"] },
   { scope: "workbench", id: "nextImage", keys: ["n"] },
   { scope: "workbench", id: "previousImage", keys: ["p"] },
+  { scope: "advance", id: "saveAndAdvance", keys: ["Enter"] },
   { scope: "decision", id: "verifyAndAdvance", keys: ["Shift+Enter"] },
   { scope: "workbench", id: "nextPending", keys: ["Shift+n"] },
   { scope: "workbench", id: "classify", keys: digits.map((key) => "Shift+" + key) },
@@ -237,6 +238,7 @@ export function dispatchWorkbenchCommand(
       case "drawer": return context.drawer;
       case "classification": return Boolean(target?.closest(".classification-card"));
       case "queue": return queue;
+      case "advance": return context.workDecisions && (canvas || target === document.body) && !context.panMode;
       case "decision": return context.workDecisions;
       case "workbench": return true;
       default: return false;
