@@ -151,3 +151,35 @@ def test_managed_resolver_rejects_non_loopback_host_urls(api, monkeypatch):
     monkeypatch.setenv("NATIVEAPP_API", api)
     with pytest.raises(ValueError, match="NativeApp Host API"):
         managed_resolver()("hostgrant_selected")
+
+
+def test_auto_restore_exact_folder_after_restart_expiry_and_revocation(tmp_path, monkeypatch):
+    from annotation_web.inline_sam import SamImage
+    from annotation_web.service import ServiceError
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "app"))
+    folder = tmp_path.resolve() / "dataset"
+    folder.mkdir()
+    Image.new("RGB", (40, 42)).save(folder / "one.png")
+    grants = {"initial": {"path": str(folder)}}
+    restored = []
+    def resolve(key):
+        return grants.get(key)
+    def restore(path, scope):
+        assert path == str(folder) and scope is None
+        restored.append(path)
+        return "fresh"
+    resolve.restore = restore
+    service = AnnotationService(folder_grant_resolver=resolve)
+    mid = service.create_dataset({"mode":"local", "folder_grant_id":"initial"})["manifest_id"]
+    grants["fresh"] = grants.pop("initial")
+    resumed = AnnotationService(folder_grant_resolver=resolve)
+    workspace = resumed.workspace(mid)
+    assert workspace["folder_access"] == "authorized"
+    item = workspace["items"][0]["item_id"]
+    assert SamImage.resolve(resumed, mid, item).grant_id == "fresh"
+    assert restored == [str(folder)]
+    for invalid in [None, {"path":str(folder.parent)}, {"path":str(folder), "lv_handoff":{"batch":"x"}}]:
+        grants["fresh"] = invalid
+        assert resumed.workspace(mid)["folder_access"] == "renew"
+        with pytest.raises(ServiceError):
+            SamImage.resolve(resumed, mid, item)

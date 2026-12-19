@@ -2271,6 +2271,8 @@ export default function App() {
               <span><strong>{allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong> 張已分類</span>
             </div>}
           </div><div className="workbench-actions">
+            {stage === "workspace" && workspace?.folder_access === "resend" &&
+              <span role="status">請從 VisualLatent 重新送出這批影像以恢復 SAM 授權</span>}
             {stage === "workspace" && workspace?.folder_access === "renew" && <button className="grant-renew" type="button"
               disabled={busy || directoryPicker.pending} title="本機 SAM 需要原影像資料夾的存取權，重新授權會保留現有標註"
               onClick={() => void renewFolder().catch(reason => setError(shortError(reason)))}>重新授權資料夾</button>}

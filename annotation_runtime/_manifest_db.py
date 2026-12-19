@@ -51,10 +51,24 @@ def init_db(path):
         pass
 
 
-def create_manifest(path, manifest_id, name, source_type, source_config):
+def create_manifest(path, manifest_id, name, source_type, source_config, *, items=()):
     with _connect(path) as db:
         db.execute("INSERT INTO manifests VALUES(?,?,?,?,?)",
                    (manifest_id, name, source_type, json.dumps(source_config), _now()))
+        db.executemany("INSERT INTO items VALUES(?,?,?)", [
+            (item["item_id"], manifest_id, json.dumps(item, ensure_ascii=False)) for item in items
+        ])
+
+
+def attach_lv_handoff(path, manifest_id, folder_path, scope):
+    with _connect(path) as db:
+        row = db.execute("SELECT source_config FROM manifests WHERE manifest_id=? AND source_type='folder'",
+                         (manifest_id,)).fetchone()
+        config = json.loads(row["source_config"]) if row else {}
+        if config.get("folder_path") != folder_path or config.get("lv_handoff", scope) != scope:
+            raise ValueError("Manifest does not match the authorized LV folder")
+        config["lv_handoff"] = scope
+        db.execute("UPDATE manifests SET source_config=? WHERE manifest_id=?", (json.dumps(config), manifest_id))
 
 
 def add_manifest_items(path, manifest_id, items):
