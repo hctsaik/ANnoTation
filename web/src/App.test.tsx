@@ -1749,9 +1749,9 @@ describe("ANnoTation workflow shell", () => {
   it("Studio sends exactly the selected polygon through the existing native SAM handoff", async () => {
     const { b } = await openMixedHandoff();
     fireEvent.click(b);
-    const sam = screen.getByRole("button", { name: "SAM 修正" });
-    expect(sam).toBeEnabled();
-    fireEvent.click(sam);
+    const handoff = screen.getByRole("button", { name: "↗ Segmentation" });
+    expect(handoff).toBeEnabled();
+    fireEvent.click(handoff);
     await waitFor(() => expect(mocks.openSegmentation).toHaveBeenCalledTimes(1));
     expect(mocks.api.prepareSegmentationHandoff).toHaveBeenCalledExactlyOnceWith("demo", "img-a", 1, initialRevision);
   });

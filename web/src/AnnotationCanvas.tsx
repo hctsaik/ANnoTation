@@ -2122,7 +2122,7 @@ function ImageEditor({ qualityFocus, heatmap, displayRecipe, onOpenEnhancements,
         {onRegion && <button type="button" aria-pressed={tool === "roi"} disabled={objectLocked}
           onClick={() => chooseTool(tool === "roi" ? "select" : "roi")}>區域預框</button>}
         {region && <button type="button" aria-label="清除區域" onClick={() => onRegion?.(null)}>×</button>}
-        {onSegment && <button type="button" title={segmentBlock || "送至 Segmentation 進行 SAM 修正"} disabled={!!segmentBlock} onClick={onSegment}>SAM 修正</button>}
+        {onSegment && <button type="button" title={segmentBlock || "送到 Segmentation 編修遮罩"} disabled={!!segmentBlock} onClick={onSegment}>↗ Segmentation</button>}
         {clipboard?.snapshot && !paste && <button type="button" className="quiet-button paste-trigger"
         aria-label="貼上物件" {...shortcuts.button("pasteVectors", "貼上物件")} disabled={objectLocked || clipboard.blocked}
         onClick={startPaste}>貼上 {clipboard.snapshot.shapes.length} 個 · {shortcuts.label("pasteVectors")}</button>}
