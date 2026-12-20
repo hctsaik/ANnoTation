@@ -496,17 +496,26 @@ class AnnotationService:
             except ServiceError:
                 return False
 
-        if grant and valid(grant.get("folder_grant_id")):
-            return grant
+        if grant:
+            if valid(grant.get("folder_grant_id")):
+                return grant
+            if scope and cache.get(path) is grant:
+                cache.pop(path, None)
         restore = getattr(self.folder_grant_resolver, "restore", None)
         if restore:
-            try:
-                fresh = restore(str(path), scope)
-                if valid(fresh):
-                    cache[path] = {"folder_grant_id": fresh}
-                    return cache[path]
-            except (OSError, RuntimeError, ValueError):
-                pass
+            # The host revokes the opening grant before it records the batch.
+            # Retry that short transition only, never request an unscoped grant.
+            for delay in ((0, .15, .4) if scope and grant else (0,)):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    fresh = restore(str(path), scope)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if not valid(fresh):
+                    return None
+                cache[path] = {"folder_grant_id": fresh}
+                return cache[path]
         return None
 
     def folder_access(self, manifest: dict) -> str:

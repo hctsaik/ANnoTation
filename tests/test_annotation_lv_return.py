@@ -107,3 +107,48 @@ def test_scoped_palette_does_not_follow_links(batch):
     palette.rename(palette.with_suffix(".untrusted"))
     palette.symlink_to(palette.with_suffix(".untrusted"))
     assert service._canvas_source_labels(manifest, image) == []
+
+
+@pytest.mark.parametrize("scope_kind", ["exact", "other", "general"])
+def test_sam_recovers_only_the_same_lv_batch(batch, scope_kind, monkeypatch):
+    from annotation_web.inline_sam import SamImage
+
+    service, image, body = batch
+    record = service.folder_grant_resolver("scoped")
+    mid = service.open_lv_handoff(body)["manifest_id"]
+    item = service.workspace(mid)["items"][0]["item_id"]
+    calls = []
+    monkeypatch.setattr("annotation_web.service.time.sleep", lambda _: None)
+
+    def resolve(grant):
+        if grant != "fresh":
+            raise ValueError("expired")
+        if scope_kind == "general":
+            return {"path": record["path"]}
+        if scope_kind == "other":
+            return {**record, "lv_handoff": {**record["lv_handoff"], "handoff_id": "other"}}
+        return record
+
+    def restore(folder, scope):
+        assert folder == str(image.parent) and scope == record["lv_handoff"]
+        calls.append(folder)
+        if len(calls) == 1:
+            raise OSError("host is recording this batch")
+        return "fresh"
+
+    resolve.restore = restore
+    service.folder_grant_resolver = resolve
+    if scope_kind == "exact":
+        sam = SamImage.resolve(service, mid, item)
+        assert (sam.grant_id, sam.relative_path) == ("fresh", image.name)
+        assert service.workspace(mid)["folder_access"] == "authorized"
+        assert len(calls) == 2
+        image.write_bytes(b"wrong image")
+        with pytest.raises(ServiceError) as exc:
+            SamImage.resolve(service, mid, item)
+        assert exc.value.status == 409
+    else:
+        with pytest.raises(ServiceError) as exc:
+            SamImage.resolve(service, mid, item)
+        assert exc.value.status == 403
+        assert service.workspace(mid)["folder_access"] == "resend"

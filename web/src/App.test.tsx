@@ -1367,6 +1367,21 @@ describe("ANnoTation workflow shell", () => {
     expect(mocks.api.saveAnnotation).not.toHaveBeenCalled();
   });
 
+  it("SAM retries only the LV batch without opening a general folder picker", async () => {
+    layoutFixture();
+    mocks.api.detail.mockResolvedValue(opened);
+    mocks.api.workspace.mockResolvedValue({ ...workspace, lv_handoff_id: "cleanlab_exact", folder_access: "resend" });
+    mocks.api.samCapabilities
+      .mockResolvedValueOnce({ box: false, points: false, mask_prompt: false, reasons: ["失效"] })
+      .mockResolvedValue({ box: true, points: true, mask_prompt: false, reasons: [] });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "SAM 遮罩" }));
+    fireEvent.click(await screen.findByRole("button", { name: "重試 LV 授權" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "框提示" })).toBeEnabled());
+    expect(screen.queryByText(/重新送出這批影像/)).toBeNull();
+    expect(mocks.pickDirectory).not.toHaveBeenCalled();
+  });
+
   it("SAM-03B guards closing, cancels pending prediction and ignores a delayed reply", async () => {
     layoutFixture();
     mocks.api.detail.mockResolvedValue(opened);

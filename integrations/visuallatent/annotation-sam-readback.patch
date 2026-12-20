@@ -1,0 +1,139 @@
+diff --git a/scripts/cleanlab_active.py b/scripts/cleanlab_active.py
+index a2f906a..4d362e2 100644
+--- a/scripts/cleanlab_active.py
++++ b/scripts/cleanlab_active.py
+@@ -288,4 +288,4 @@ def register_active(app, get_store, resolve, prediction_root, loader, catalog):
+                 OverflowError,
+                 AttributeError,
+             ) as exc:
+-                raise HTTPException(422, "Check Annotation rectangles · 請檢查回傳的矩形與類別") from exc
++                raise HTTPException(422, "Check Annotation boxes and masks · 請檢查回傳的矩形、遮罩與類別") from exc
+diff --git a/scripts/cleanlab_audit_api.py b/scripts/cleanlab_audit_api.py
+index 94ac41d..e5f7a3c 100644
+--- a/scripts/cleanlab_audit_api.py
++++ b/scripts/cleanlab_audit_api.py
+@@ -2,6 +2,7 @@
+
+ from __future__ import annotations
+
++import base64
+ import hashlib
+ import io
+ import json
+@@ -15,6 +16,7 @@ import labeling_handoff as labeling
+ from cleanlab_model_jobs import stale_source
+ from cleanlab_review_store import review_identity, sha256_file
+ from fastapi import HTTPException, Response
++from PIL import Image
+ from pydantic import BaseModel, Field
+ from safe_io import safe_open_image
+
+@@ -87,6 +89,34 @@ def send(src, names, issue, snapshot):
+     return folder.name
+
+
++def _mask_box(shape, width, height):
++    """Convert a LabelMe PNG patch to half-open detection bounds without modifying it."""
++    points = shape["points"]
++    if not isinstance(points, list) or len(points) != 2 or not all(
++        isinstance(p, list) and len(p) == 2 and all(type(v) is int for v in p) for p in points
++    ):
++        raise ValueError("Invalid mask coordinates")
++    (x, y), (right, bottom) = points
++    if not (0 <= x <= right < width and 0 <= y <= bottom < height):
++        raise ValueError("Mask outside source")
++    size = (right - x + 1, bottom - y + 1)
++    if size[0] * size[1] > 32_000_000 or not isinstance(shape["mask"], str):
++        raise ValueError("Invalid mask patch")
++    raw = base64.b64decode(shape["mask"], validate=True)
++    try:
++        with Image.open(io.BytesIO(raw), formats=("PNG",)) as mask:
++            if mask.size != size or mask.mode != "L" or mask.is_animated:
++                raise ValueError("Mask dimensions or format differ")
++            values = {v for v, count in enumerate(mask.histogram()) if count}
++            bounds = mask.getbbox()
++            if not bounds or not (values <= {0, 255} or values <= {0, 1}):
++                raise ValueError("Expected non-empty binary mask")
++    except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
++        raise ValueError("Invalid mask image") from exc
++    l, t, r, b = bounds
++    return [[x + l, y + t], [x + r, y + b]]
++
++
+ def readback(hid, src, names, issue, snapshot):
+     if not re.fullmatch(r"cleanlab_\d{8}_\d{6}_[a-f0-9]{6}", hid):
+         raise stale_source()
+@@ -124,7 +154,9 @@ def readback(hid, src, names, issue, snapshot):
+     boxes = []
+     for shape in result["shapes"]:
+         points = shape["points"]
+-        if shape["shape_type"] != "rectangle" or len(points) not in (2, 4):
++        if shape["shape_type"] == "mask":
++            points = _mask_box(shape, w, h)
++        elif shape["shape_type"] != "rectangle" or len(points) not in (2, 4):
+             raise ValueError()
+         coords = [(float(x), float(y)) for x, y in points]
+         if not all(math.isfinite(x) and math.isfinite(y) for x, y in coords):
+@@ -339,4 +371,4 @@ def register_audit(app, get_store, resolve, prediction_root, candidates):
+             propose(get_store(), args[3], args[0], result, hid)
+             return result
+         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, OverflowError) as exc:
+-            raise HTTPException(422, "請核對 Annotation 回傳的矩形、影像和類別。") from exc
++            raise HTTPException(422, "請核對 Annotation 回傳的矩形、遮罩、影像和類別。") from exc
+diff --git a/tests/test_cleanlab_sam_readback.py b/tests/test_cleanlab_sam_readback.py
+new file mode 100644
+index 0000000..bc5e89b
+--- /dev/null
++++ b/tests/test_cleanlab_sam_readback.py
+@@ -0,0 +1,51 @@
++"""Check that a SAM mask remains lossless in Annotation while LV gets detection bounds."""
++import base64
++import io
++import json
++from types import SimpleNamespace
++
++import pytest
++from PIL import Image
++
++import cleanlab_audit_api as api
++
++
++def patch(value=255):
++    image = Image.new("L", (5, 4))
++    image.putpixel((4, 3), value)
++    buf = io.BytesIO()
++    image.save(buf, format="PNG")
++    return dict(label="spot", shape_type="mask", points=[[5, 6], [9, 9]],
++                mask=base64.b64encode(buf.getvalue()).decode())
++
++
++def test_cleanlab_returns_mask_bounds_and_keeps_original_sidecar(tmp_path, monkeypatch):
++    root = tmp_path.resolve()
++    monkeypatch.setattr(api.labeling, "handoff_root", lambda: root)
++    path = root / "input.png"
++    Image.new("RGB", (10, 10)).save(path)
++    src = SimpleNamespace(path=path, sha=api.sha256_file(path))
++    hid = "cleanlab_20261220_120000_abcdef"
++    folder = root / hid
++    (folder / "images").mkdir(parents=True)
++    staged = folder / "images" / (src.sha + ".png")
++    staged.write_bytes(path.read_bytes())
++    issue = {"id": "example"}
++    spec = dict(handoff_id=hid, source="cleanlab", items=[dict(sha256=src.sha, seed_sha="0" * 64)],
++                payload=dict(kind="cleanlab_geometry", snapshot="snap", issue=issue))
++    (folder / "_handoff.json").write_text(json.dumps(spec))
++    rect = dict(label="scratch", shape_type="rectangle", points=[[0, 0], [2, 4]])
++    raw = json.dumps(dict(imagePath=staged.name, imageWidth=10, imageHeight=10, shapes=[patch(), rect]))
++    staged.with_suffix(".json").write_text(raw)
++    result = api.readback(hid, src, ["scratch", "spot"], issue, "snap")
++    assert result["boxes"] == [[1, .95, .95, .1, .1], [0, .1, .2, .2, .4]]
++    assert staged.with_suffix(".json").read_text() == raw
++    with pytest.raises(ValueError):
++        api.readback(hid, src, ["scratch"], issue, "snap")
++
++
++@pytest.mark.parametrize("change", [patch(0), patch(127), {"mask": "@@"}, {"points": [[5, 6], [9, 10]]},
++                                    {"points": [[5, 6], [8, 9]]}, {"points": [[5.5, 6], [9, 9]]}])
++def test_bad_mask_cannot_be_used_as_a_rectangle(change):
++    with pytest.raises(ValueError):
++        api._mask_box({**patch(), **change}, 10, 10)

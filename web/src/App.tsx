@@ -1376,8 +1376,19 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
     const requests = new Set<string>();
     const current = () => !controller.signal.aborted && session === annotationSession.current &&
       edit === annotationEditRevision.current && target === canvasSelection.current.selection?.id;
+    const lvBatch = workspace?.manifest_id === manifestId && !!workspace.lv_handoff_id;
+    async function checkSam() {
+      const caps = await api.samCapabilities(manifestId, selectedId, controller.signal);
+      if (lvBatch && current() && (caps.box || caps.points)) {
+        setWorkspace(old => old?.manifest_id === manifestId && old.folder_access === "resend"
+          ? { ...old, folder_access: "authorized" } : old);
+      }
+      return caps;
+    }
     return {
-      renewFolder: directoryPicker.available && folderAccess === "grant" ? async () => {
+      lvBatch,
+      lvDetection: lvBatch && !!workspace?.lv_handoff_id?.startsWith("cleanlab_"),
+      renewFolder: lvBatch ? checkSam : directoryPicker.available && folderAccess === "grant" ? async () => {
         if (!await renewFolder() || !current()) return;
         return api.samCapabilities(manifestId, selectedId, controller.signal);
       } : undefined,
@@ -1400,7 +1411,7 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
             setSavingInPlace(false);
           }
         }
-        return api.samCapabilities(manifestId, selectedId, controller.signal);
+        return checkSam();
       },
       async predict(input) {
         if (!current()) throw new Error("選取的物件已變更，請重新提示。");

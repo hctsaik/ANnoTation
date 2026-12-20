@@ -44,6 +44,8 @@ type Box = NonNullable<SamPrompt["roi_xyxy"]>;
 type Pixel = { x: number; y: number };
 export type SamConnection = {
   prepare: () => Promise<SamCapabilities>;
+  lvBatch?: boolean;
+  lvDetection?: boolean;
   renewFolder?: () => Promise<SamCapabilities | undefined>;
   external?: () => void;
   confirmStart?: () => boolean;
@@ -201,13 +203,14 @@ export function SamInteraction({ connection, target, width, height, host, close,
       <div className="sam-actions">
         {!preview && caps && !caps.box && !caps.points && <>
           {initial.current.renewFolder && <button type="button" className="primary-button" disabled={pending}
-            onClick={() => void renew()}>重新授權</button>}
+            onClick={() => void renew()}>{initial.current.lvBatch ? "重試 LV 授權" : "重新授權"}</button>}
           {initial.current.external && <button type="button" disabled={pending}
             onClick={() => { initial.current.external?.(); close(); }}>改用 ↗ Segmentation</button>}
         </>}
         {pending ? <span role="status">模型處理中…</span> : preview ? <strong>候選預覽</strong>
           : mode === "box" ? <span>拖曳指定範圍</span> : null}
         {preview && !pending && <>
+          {initial.current.lvDetection && <small>Annotation 保留遮罩，LV 讀取外接框。</small>}
           <button type="button" className="primary-button" disabled={!!error || !!strokeError} onClick={() => void submit()}>接受遮罩 ↵</button>
           <button type="button" disabled={!!error} aria-pressed={mode === "paint"} onClick={() => start("paint")}>補筆</button>
           <button type="button" disabled={!!error} aria-pressed={mode === "erase"} onClick={() => start("erase")}>擦除</button>
