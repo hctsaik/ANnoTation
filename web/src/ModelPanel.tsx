@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "re
 import { api, recipePermits, type SavedRecipe } from "./api";
 import { isNativeAppHost, pickModelFile, pickPythonInterpreter, pickPythonScript, supportsNativeFolderPicker } from "./host";
 import { candidateRequest, decideCandidates, suggestions, type Decision, type Decisions, type PredictionSummary, type PredictionRun, MODEL_BATCH_SIZE, mergeModelLabelMapping, modelApplyRequest, modelRowCanApply, proposedLabels, type ModelApplyResult, type ModelOverlay, type ModelPreview, type ModelPreviewRequest, type ModelSetup, type ModelTask, type PreviewItem, type QueueModelPreviewRequest } from "./modelPreview";
-import { forgetModel, readRecentModels, recentModelKey, rememberModel } from "./recentModels";
+import { forgetModel, readModelOptions, readRecentModels, recentModelKey, rememberModel, rememberModelOptions } from "./recentModels";
 import pythonExample from "./samples/annotation_adapter.py?raw";
 import classificationExample from "./samples/classification_adapter.py?raw";
 import type { Item } from "./types";
@@ -68,8 +68,9 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
   const [retryAuto,setRetryAuto]=useState(0);
   const [prefetch]=useState(()=>new ModelPrefetch<ModelPreview>());
   const order=useRef({key:"",generation:0});
-  const [provider, setProvider] = useState<ModelSetup["provider"]>("yolo");
-  const [task, setTask] = useState<ModelTask>("detection");
+  const [initialOptions] = useState(readModelOptions);
+  const [provider, setProvider] = useState<ModelSetup["provider"]>(initialOptions.provider);
+  const [task, setTask] = useState<ModelTask>(initialOptions.task);
   const [modelPath, setModelPath] = useState("");
   const [modelName, setModelName] = useState("");
   const [scriptPath, setScriptPath] = useState("");
@@ -78,10 +79,13 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
   const [recentModels, setRecentModels] = useState(readRecentModels);
   const [environmentOpen, setEnvironmentOpen] = useState(false);
   const [trusted, setTrusted] = useState(false);
-  const [iou,setIou]=useState<number|null>(null);
+  const [iou,setIou]=useState<number|null>(initialOptions.iou);
   const nms=provider==="yolo" && task==="detection";
-  const [confidence, setConfidence] = useState(0.25);
-  const [floor, setFloor] = useState<number | null>(null);
+  const [confidence, setConfidence] = useState(initialOptions.confidence);
+  const [floor, setFloor] = useState<number | null>(initialOptions.floor);
+  useEffect(() => {
+    rememberModelOptions({ provider, task, confidence, floor, iou });
+  }, [provider, task, confidence, floor, iou]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [existingPolicy, setExistingPolicy] = useState<ModelPreviewRequest["existing"]>("skip");
   const [includeApproved, setIncludeApproved] = useState(false);

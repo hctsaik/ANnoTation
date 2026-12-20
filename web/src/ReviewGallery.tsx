@@ -1,3 +1,4 @@
+import { preferences as studioPreferences } from "./preferences";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { ItemThumbnail } from "./ItemThumbnail";
 import { alignedThumbnail, thumbnailLabelColor, ThumbnailAnnotationOverlay } from "./ThumbnailAnnotationOverlay";
@@ -26,7 +27,7 @@ const DEFAULT_PREFERENCES: GalleryPreferences = { columns: 3, showOverlay: true 
 
 function readPreferences(): GalleryPreferences {
   try {
-    const saved = JSON.parse(localStorage.getItem(PREFERENCES_KEY) ?? "null") as Partial<GalleryPreferences> | null;
+    const saved = JSON.parse(studioPreferences.getItem(PREFERENCES_KEY) ?? "null") as Partial<GalleryPreferences> | null;
     return {
       columns: typeof saved?.columns === "number" && COLUMNS.includes(saved.columns) ? saved.columns : DEFAULT_PREFERENCES.columns,
       showOverlay: typeof saved?.showOverlay === "boolean" ? saved.showOverlay : DEFAULT_PREFERENCES.showOverlay,
@@ -63,7 +64,7 @@ export function ReviewGallery({ manifestId, items, selectedId, busy = false, rea
   function updatePreferences(next: GalleryPreferences) {
     setPreferences(next);
     try {
-      localStorage.setItem(PREFERENCES_KEY, JSON.stringify(next));
+      studioPreferences.setItem(PREFERENCES_KEY, JSON.stringify(next));
     } catch {
       // Preferences remain available for this session when browser storage is unavailable.
     }

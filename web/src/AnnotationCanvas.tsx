@@ -1,3 +1,5 @@
+import { preferences } from "./preferences";
+import { useToolbar } from "./WorkbenchPersonalization";
 import { api, type Recipe } from "./api";
 import { ShapeAttributes } from "./ShapeAttributes";
 import { SamInteraction, type SamConnection, type SamTarget } from "./InlineSamPanel";
@@ -255,9 +257,22 @@ const sameBounds = (left: Box, right: Box) =>
   left.x === right.x && left.y === right.y && left.width === right.width && left.height === right.height;
 
 const defaultEnhancement = { contrast: PREVIEW_CONTRAST, saturation: PREVIEW_SATURATION };
+function readDisplayOptions(studio: boolean) {
+  const defaults = { maskDiameter: 12, maskOpacity: 45, showLabels: true, crosshair: false };
+  if (!studio) return defaults;
+  try {
+    const value = JSON.parse(preferences.getItem("annotation-canvas-display") ?? "{}");
+    return {
+      maskDiameter: Number.isInteger(value.maskDiameter) && value.maskDiameter >= 1 && value.maskDiameter <= 256 ? Number(value.maskDiameter) : 12,
+      maskOpacity: Number.isInteger(value.maskOpacity) && value.maskOpacity >= 0 && value.maskOpacity <= 100 ? Number(value.maskOpacity) : 45,
+      showLabels: value.showLabels !== false, crosshair: value.crosshair === true,
+    };
+  } catch { return defaults; }
+}
+
 function readEnhancement(key: string) {
   try {
-    const { contrast, saturation } = JSON.parse(localStorage.getItem(key) || "{}");
+    const { contrast, saturation } = JSON.parse(preferences.getItem(key) || "{}");
     if ([contrast, saturation].every(n => Number.isFinite(n) && n >= 0 && n <= 4)) return { contrast, saturation };
   } catch { /* Use the original preview settings. */ }
   return defaultEnhancement;
@@ -403,7 +418,9 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
   const decodedMasks = useRef(new WeakSet<Shape>());
   const maskPreview = useRef<SVGPathElement>(null);
   const maskCursor = useRef<SVGCircleElement>(null);
-  const [maskDiameter, setMaskDiameter] = useState(12);
+  const visibleTool = useToolbar();
+  const [initialDisplay] = useState(() => readDisplayOptions(studio));
+  const [maskDiameter, setMaskDiameter] = useState(initialDisplay.maskDiameter);
   const [showHeat,setShowHeat]=useState(true);
   const [heatOpacity,setHeatOpacity]=useState(40);
   const [heat,setHeat]=useState<{key:string;url?:string;error?:string}>();
@@ -423,7 +440,7 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
     });
     return ()=>{controller.abort();if(url) URL.revokeObjectURL(url);};
   },[heatKey,showHeat]);
-  const [maskOpacity, setMaskOpacity] = useState(45);
+  const [maskOpacity, setMaskOpacity] = useState(initialDisplay.maskOpacity);
   const [failedMasks, setFailedMasks] = useState(() => new Set<Shape>());
   const [maskLayers, setMaskLayers] = useState(() => new Map<Shape, DisplayMask>());
   const captionCount = objects.length + (suggestionShapes?.length ?? 0);
@@ -483,8 +500,13 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
   const [, setCaptionScrollRevision] = useState(0);
   const [classQuery, setClassQuery] = useState("");
   const [classResultIndex, setClassResultIndex] = useState(0);
-  const [showLabels, setShowLabels] = useState(true);
-  const [crosshair, setCrosshair] = useState(false);
+  const [showLabels, setShowLabels] = useState(initialDisplay.showLabels);
+  const [crosshair, setCrosshair] = useState(initialDisplay.crosshair);
+  useEffect(() => {
+    if (studio && preferences.available) {
+      preferences.setItem("annotation-canvas-display", JSON.stringify({ maskDiameter, maskOpacity, showLabels, crosshair }));
+    }
+  }, [studio, maskDiameter, maskOpacity, showLabels, crosshair]);
   const [hiddenLabels, setHiddenLabels] = useState<ReadonlySet<string>>(() => new Set());
   const [soloLabel, setSoloLabel] = useState<string | null>(null);
   const [originalOnly, setOriginalOnly] = useState(false);
@@ -554,7 +576,7 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
   const [settings, setSettings] = useState(() => readEnhancement(preferenceKey + ":enhancement"));
   function storePreference(key: string, value: unknown) {
     if (!clipboard) return;
-    try { localStorage.setItem(preferenceKey + key, JSON.stringify(value)); }
+    try { preferences.setItem(preferenceKey + key, JSON.stringify(value)); }
     catch { setEditError("偏好設定只能在此張影像使用，請檢查儲存空間。"); }
   }
   function adjustEnhancement(next: typeof defaultEnhancement) {
@@ -577,7 +599,7 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
     [availableLabels, labelOrder]);
   const [recents, setRecents] = useState<string[]>(() => {
     try {
-      const value = JSON.parse(localStorage.getItem(preferenceKey + ":recent") || "[]");
+      const value = JSON.parse(preferences.getItem(preferenceKey + ":recent") || "[]");
       return Array.isArray(value) ? value.filter(l => availableLabels.includes(l)).slice(0, 3) : [];
     } catch { return []; }
   });
@@ -2191,7 +2213,7 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
         <div className="canvas-edit-controls">
           <div className="tool-switch" role="group" aria-label="標注工具">
             <button className={!originalOnly && !panning && tool === "draw" ? "active" : ""} aria-pressed={!originalOnly && !panning && tool === "draw"} {...shortcuts.button("draw", "框選")} onClick={() => chooseTool("draw")} disabled={objectLocked} type="button"><span aria-hidden="true">▱</span> 框選 {studio && <kbd aria-hidden="true">{shortcuts.label("draw")}</kbd>}</button>
-            {studio && <button type="button" className={!originalOnly && !panning && tool === "polygon" ? "active" : ""}
+            {studio && (visibleTool("polygon") || tool === "polygon") && <button type="button" className={!originalOnly && !panning && tool === "polygon" ? "active" : ""}
               aria-pressed={!originalOnly && !panning && tool === "polygon"} disabled={editingDisabled || !showAnnotations || (draftingPolygon && tool!=="polygon")}
               onClick={() => chooseTool("polygon")} title="逐點繪製，點回首點閉合">
               <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
@@ -2200,17 +2222,17 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
               </svg> 多邊形
             </button>}
             <button className={!originalOnly && !panning && tool === "select" ? "active" : ""} aria-pressed={!originalOnly && !panning && tool === "select"} {...shortcuts.button("select", "選取")} onClick={() => chooseTool("select")} disabled={objectLocked} type="button"><span aria-hidden="true">↖</span> 選取 {studio && <kbd aria-hidden="true">{shortcuts.label("select")}</kbd>}</button>
-            {studio && <button className={panning ? "active" : ""} aria-pressed={panning} aria-keyshortcuts={shortcuts.aria("togglePan")} title={`平移 · ${shortcuts.hint("togglePan")} 或按住${shortcuts.label("holdPan")}`} onClick={togglePan} type="button"><span aria-hidden="true">✥</span> 平移 <kbd aria-hidden="true">{shortcuts.label("togglePan")}</kbd></button>}
-            {studio && <select className="primitive-tools" title="更多圖形工具" aria-label="其他圖形" disabled={objectLocked || !showAnnotations}
+            {studio && (visibleTool("pan") || panMode) && <button className={panning ? "active" : ""} aria-pressed={panning} aria-keyshortcuts={shortcuts.aria("togglePan")} title={`平移 · ${shortcuts.hint("togglePan")} 或按住${shortcuts.label("holdPan")}`} onClick={togglePan} type="button"><span aria-hidden="true">✥</span> 平移 <kbd aria-hidden="true">{shortcuts.label("togglePan")}</kbd></button>}
+            {studio && (visibleTool("shapes") || primitive(tool)) && <select className="primitive-tools" title="更多圖形工具" aria-label="其他圖形" disabled={objectLocked || !showAnnotations}
               value={primitive(tool) ? tool : ""} onChange={e=>chooseTool(e.target.value as Primitive)}>
               <option value="" disabled>其他圖形</option>
               {Object.entries(primitiveLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}
             </select>}
           </div>
-          {studio && sam && <button type="button" className="quiet-button" disabled={objectLocked || multiple || selectionLost || primitive(selection?.kind) || selection?.kind === "obb" ||
+          {studio && visibleTool("sam") && sam && <button type="button" className="quiet-button" disabled={objectLocked || multiple || selectionLost || primitive(selection?.kind) || selection?.kind === "obb" ||
             (!!selectedId && !selection) || !!labelEditBlock(selection?.shape.label ?? activeLabel, editPolicy)} onClick={beginSam}>SAM 遮罩</button>}
-          {onSegment && <button className="segmentation-link" type="button" title={segmentBlock || "送到 Segmentation 編修遮罩"} disabled={!!segmentBlock} onClick={onSegment}>↗ Segmentation</button>}
-          {studio && <details className="canvas-view-menu mask-controls">
+          {onSegment && (!studio || visibleTool("segment")) && <button className="segmentation-link" type="button" title={segmentBlock || "送到 Segmentation 編修遮罩"} disabled={!!segmentBlock} onClick={onSegment}>↗ Segmentation</button>}
+          {studio && (visibleTool("mask") || maskTool) && <details className="canvas-view-menu mask-controls">
             <summary>{tool === "mask-new" ? "新增遮罩" : tool === "brush" ? "筆刷" : tool === "erase" ? "橡皮擦" : "遮罩"}</summary>
             <div>
               <div className="mask-tools">
@@ -2232,17 +2254,17 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
           {!studio && <>{centerAction}{cleanupAction}</>}
         </div>
         <div className="canvas-view-controls">
-          <div className="canvas-history" role="group" aria-label="編輯歷程">
+          {(!studio || visibleTool("history")) && <div className="canvas-history" role="group" aria-label="編輯歷程">
             <button className="quiet-button" aria-label="復原" {...shortcuts.button("undo", "復原")} onClick={undo} disabled={objectLocked || !history.past.length} type="button">↶</button>
             <button className="quiet-button" aria-label="重做" {...shortcuts.button("redo", "重做")} onClick={redo} disabled={objectLocked || !history.future.length} type="button">↷</button>
-          </div>
-          <div className="zoom-controls" role="group" aria-label="影像縮放與平移">
+          </div>}
+          {(!studio || visibleTool("zoom")) && <div className="zoom-controls" role="group" aria-label="影像縮放與平移">
             <button className="quiet-button" type="button" aria-label="縮小影像" {...shortcuts.button("zoomOut", "縮小影像")} onClick={() => zoomAround(zoom * 0.9)}>−</button>
             <span aria-live="polite">{Math.round(zoom * 100)}%</span>
             <button className="quiet-button" type="button" aria-label="放大影像" {...shortcuts.button("zoomIn", "放大影像")} onClick={() => zoomAround(zoom * 1.1)}>＋</button>
             <button className="quiet-button" type="button" {...shortcuts.button("fitImage", "顯示全圖")} onClick={fitImage}>全圖</button>
             {!studio && viewUtilities}
-          </div>
+          </div>}
           {studio ? <>{centerAction}<details className="canvas-view-menu">
             <summary>輔助</summary>
             <div>

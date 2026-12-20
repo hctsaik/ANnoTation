@@ -9,11 +9,12 @@ type Props = {
   shapes: Shape[];
   imageUrl: string;
   onReveal: () => void;
+  onQueue?: (note:string) => void;
 };
 
 // A report is local to this workspace. Only show a verdict after checking the
 // exact image bytes, label and geometry against the current (possibly dirty) draft.
-export function CvReviewImport({ pickerRef, item, items, shapes, imageUrl, onReveal }: Props) {
+export function CvReviewImport({ pickerRef, item, items, shapes, imageUrl, onReveal, onQueue }: Props) {
   const [report, setReport] = useState<CvReport | null>(null);
   const [loadError, setLoadError] = useState("");
   const [digest, setDigest] = useState<{ url: string; sha: string } | null>(null);
@@ -56,6 +57,7 @@ export function CvReviewImport({ pickerRef, item, items, shapes, imageUrl, onRev
     const uniqueName = !items.some(other => other.item_id !== item.item_id && other.name === item.name);
     return matchCvReview(report, item.name, item.relative_folder ?? "", uniqueName, digest.sha, item.width, item.height, shapes);
   }, [report, item, items, shapes, imageUrl, digest]);
+  const falseNotes = result?.notes.filter(n=>n.verdict==="False") ?? [];
   const unavailable = !item?.width || !item.height || (digest?.url === imageUrl && !digest.sha);
   return <>
     <input type="file" accept=".json,application/json" aria-label="CV 判定 JSON" hidden ref={pickerRef}
@@ -71,6 +73,10 @@ export function CvReviewImport({ pickerRef, item, items, shapes, imageUrl, onRev
       {report && <div role="status"><small>{report.filename}</small>
         <div>{result?.message ?? (unavailable ? "原圖識別失敗。" : "正在核對原圖…")}</div>
         {result?.notes.map(n => <div key={n.index}><strong>#{n.index + 1} {n.label}</strong> · {n.verdict}{n.reason && ` · ${n.reason}`}</div>)}
+        {onQueue && falseNotes.length > 0 && <button type="button" className="secondary-button"
+          onClick={()=>onQueue(("複查誤判 · "+falseNotes.map(n=>"#"+(n.index+1)+" "+n.label+" "+n.reason).join("、")).slice(0,500))}>
+          將本圖誤判加入專案待辦
+        </button>}
       </div>}
     </section>}
   </>;

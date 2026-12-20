@@ -431,6 +431,32 @@ class AnnotationService:
             and type(value["zoom"]) in (int, float) and 0.25 <= value["zoom"] <= 40
         )
 
+    def annotation_auto_save(self) -> bool | None:
+        # NativeApp assigns a new loopback port on launch. Keep this preference
+        # with the application, independent of both the origin and the dataset.
+        path = self.data_dir / "annotation-auto-save-v1.json"
+        try:
+            if path.is_symlink() or path.stat().st_size > 1024:
+                return None
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(value, dict) and isinstance(value.get("enabled"), bool):
+                return value["enabled"]
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError, RecursionError):
+            pass
+        # An unreadable preference must not silently re-enable automatic writes.
+        return None
+
+    def save_annotation_auto_save(self, body: dict) -> dict:
+        if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            raise ServiceError(400, "自動保存設定必須為開啟或關閉。")
+        try:
+            _atomic_json(self.data_dir / "annotation-auto-save-v1.json", body)
+        except OSError as exc:
+            raise ServiceError(409, "無法寫入本機設定，請確認磁碟空間與權限。") from exc
+        return body
+
     def last_work(self) -> dict | None:
         path = self.data_dir / "last-work-v1.json"
         try:
@@ -871,7 +897,7 @@ class AnnotationService:
                 "created_at": row["created_at"],
                 "item_count": row["item_count"],
             }
-            for row in rows
+            for row in rows if row["source_type"] != "cv_review"
         ]
 
     def resolve_directory(
@@ -1664,7 +1690,7 @@ class AnnotationService:
             {
                 "manifest_id": manifest_id,
                 "annotation_tool": values.get("annotation_tool", saved.get("annotation_tool", "x-anylabeling")),
-                "labels": batch_labels or values.get("labels", saved.get("annotation_labels", [])),
+                "labels": source.get("viewer_labels") or batch_labels or values.get("labels", saved.get("annotation_labels", [])),
                 "classification_labels": values.get(
                     "classification_labels", saved.get("classification_labels", [])
                 ),
@@ -1792,8 +1818,23 @@ class AnnotationService:
             )
         return public
 
+    @cached_property
+    def recovery(self):
+        from .annotation_recovery import AnnotationRecovery
+        return AnnotationRecovery(self)
+
+    def _editor_path(self, manifest: dict, item: dict) -> Path:
+        self._require_open_iwisc_task(manifest)
+        self._verify_lv_images(manifest, verify_bytes=True)
+        if manifest.get("source_type") == "folder" and not (manifest.get("source_config") or {}).get("lv_handoff"):
+            return self._authorized_item_path(manifest, item)
+        return self._local_item_path(manifest, item)
+
     def _item_revisions(self, manifest_id: str, item_id: str, path: Path) -> tuple[str, str]:
         """Content versions for the editor. Review changes only invalidate model previews."""
+        return self._editor_versions(manifest_id, item_id, path)[:2]
+
+    def _editor_versions(self, manifest_id: str, item_id: str, path: Path) -> tuple[str, str, str, str]:
         try:
             image_digest = self._prediction_file_digest(path)
         except (OSError, prelabel.PrelabelError) as exc:
@@ -1807,7 +1848,10 @@ class AnnotationService:
             # reports the specific read-only reason without following a symlink.
             annotation_digest = "unreadable"
         image_revision = self._image_revision(manifest_id, item_id, image_digest)
-        return image_revision, self._document_revision(image_revision, annotation_digest)
+        # A renewed folder can receive new manifest/item IDs. Private history
+        # still belongs to the exact same file and bytes, never a replacement.
+        image_key = hashlib.sha256(os.fsencode(path) + b"\0" + image_digest.encode("ascii")).hexdigest()
+        return image_revision, self._document_revision(image_revision, annotation_digest), image_key, annotation_digest or "missing"
 
     @staticmethod
     def _image_revision(manifest_id: str, item_id: str, image_digest: str) -> str:
@@ -2079,18 +2123,12 @@ class AnnotationService:
     ) -> dict[str, Any]:
         manifest, item = self._raw_item(manifest_id, item_id)
         with self._annotation_lock:
-            self._require_open_iwisc_task(manifest)
-            self._verify_lv_images(manifest, verify_bytes=True)
-            path = self._local_item_path(manifest, item)
+            path = self._editor_path(manifest, item)
             annotation_path = path.with_suffix(".json")
 
-            def check_revision() -> str:
-                image_revision, current = self._item_revisions(manifest_id, item_id, path)
-                if expected_revision is not None and current != expected_revision:
-                    raise ServiceError(409, "影像或標注已變更，請先比對最新內容再儲存。")
-                return image_revision
-
-            image_revision = check_revision()
+            image_revision, current, image_key, original_digest = self._editor_versions(manifest_id, item_id, path)
+            if expected_revision is not None and current != expected_revision:
+                raise ServiceError(409, "影像或標注已變更，請先比對最新內容再儲存。")
             shapes = value.get("shapes")
             if not isinstance(shapes, list) or len(shapes) > 10000:
                 raise ServiceError(400, "Annotation must contain a valid shapes list")
@@ -2104,7 +2142,8 @@ class AnnotationService:
                         raise ServiceError(422, f"第 {index} 個物件的類別不在這批 LV 清單中，請重新選擇類別再儲存。")
             size = _annotation_size(path)
             existing = self._read_annotation_source(path)
-            previous = self._check_source_geometry(path, existing, size)["shapes"]
+            displayed = self._check_source_geometry(path, existing, size)
+            previous = displayed["shapes"]
             _check_annotation_space(path, value, size)
             coordinates = jpeg_coordinates(path)
             if coordinates and coordinates.raw == size and any(s.get("shape_type") == "mask" for s in shapes):
@@ -2190,7 +2229,13 @@ class AnnotationService:
             # replaces the file immediately after our rename.
             payload = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
             revision = self._document_revision(image_revision, hashlib.sha256(payload.encode("utf-8")).hexdigest())
-            _atomic_text(annotation_path, payload, before_replace=check_revision if expected_revision is not None else None)
+            def check_revision() -> None:
+                if self._editor_path(manifest, item) != path or self._item_revisions(manifest_id, item_id, path)[1] != current:
+                    raise ServiceError(409, "影像或標注已變更，請先比對最新內容再儲存。")
+
+            self.recovery.archive(image_key, original_digest, displayed, value)
+            _atomic_text(annotation_path, payload, before_replace=check_revision)
+            self.recovery.saved(image_key, value)
             self._sync_iwisc_task_bundle(manifest_id, item_id)
             classification = self._resolved_classifications(manifest_id, [item], annotations={item_id: updated})[item_id]
             review = self._review_data(str(path), annotation=updated, revision=revision, classification=classification)
@@ -3206,7 +3251,7 @@ class AnnotationService:
 
     def _quality_source(self, manifest, item):
         mid, iid = manifest["manifest_id"], item["item_id"]
-        path = self._authorized_item_path(manifest, item)
+        path = self._editor_path(manifest, item)
         image, revision = self._item_revisions(mid,iid,path)
         size = _annotation_size(path)
         raw = self._read_annotation_source(path)

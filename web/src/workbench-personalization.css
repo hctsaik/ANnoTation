@@ -1,0 +1,20 @@
+.personal-metrics, .personal-tools {
+  margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--studio-line);
+  font-size: 12px; line-height: 1.5; color: var(--studio-ink);
+}
+.personal-metrics summary span { float: right; font-size: 11px; color: var(--studio-accent-strong); }
+.personal-metrics progress { margin-top: 10px; width: 100%; height: 6px; accent-color: var(--studio-accent-strong); }
+.personal-metrics dl { margin: 6px 0; }
+.personal-metrics dl > div { display: flex; justify-content: space-between; padding-block: 2px; gap: 6px; }
+.personal-metrics dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.personal-metrics p, .personal-tools p { color: var(--studio-subtle); font-size: 11px; margin: 5px 0; }
+.personal-presets, .personal-tool-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.personal-presets button, .preference-problem button { font: inherit; cursor: pointer; padding: 4px 7px;
+  color: var(--studio-accent-strong); border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-surface); }
+.personal-presets button:hover { background: var(--studio-accent-light); }
+.personal-tool-list label { display: flex; flex: 1 1 94px; align-items: center; gap: 6px; min-height: 25px; cursor: pointer; }
+.preference-problem {
+  position: fixed; z-index: 300; left: 50%; transform: translateX(-50%); bottom: 20px; width: max-content;
+  max-width: min(90vw, 550px); background: #fff4e1; color: #704514; box-shadow: 0 3px 18px rgb(24 50 75 / 15%);
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; font-size: 13px;
+}

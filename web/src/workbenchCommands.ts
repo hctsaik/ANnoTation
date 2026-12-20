@@ -1,3 +1,4 @@
+import { preferences } from "./preferences";
 /** Key names use KeyboardEvent.key, with Mod standing for either Control or Meta. */
 const digits = Array.from({ length: 9 }, (_, index) => String(index + 1));
 const arrows = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"];
@@ -83,13 +84,16 @@ export type WorkbenchCommand = Binding["id"];
 export const shortcutTools = {
   draw: "框選", select: "選取", togglePan: "平移", toggleLabels: "顯示標籤",
   toggleCrosshair: "十字輔助線", fitImage: "顯示全圖", zoomSelection: "放大選取框",
-  toggleEnhancement: "對比強化",
+  toggleEnhancement: "對比強化", zoomIn: "放大影像", zoomOut: "縮小影像",
+  undo: "復原", redo: "重做", nextObject: "下一個物件", previousObject: "上一個物件",
+  nextImage: "下一張影像", previousImage: "上一張影像", nextPending: "下一張待標註",
+  findClass: "搜尋類別",
 } satisfies Partial<Record<WorkbenchCommand, string>>;
 export type ShortcutTool = keyof typeof shortcutTools;
 export type ShortcutBindings = Partial<Record<ShortcutTool, string>>;
 const storageKey = "annotation-workbench-shortcuts";
 const commandNames: Partial<Record<WorkbenchCommand, string>> = {
-  ...shortcutTools, nextImage: "下一張影像", previousImage: "上一張影像",
+  ...shortcutTools,
   nextInQueue: "清單下一張", previousInQueue: "清單上一張", externalTool: "外部標注工具",
 };
 
@@ -104,7 +108,7 @@ export function shortcutConflict(bindings: ShortcutBindings, tool: ShortcutTool,
 
 export function readShortcutBindings(): ShortcutBindings {
   try {
-    const stored = JSON.parse(localStorage.getItem(storageKey) ?? "null");
+    const stored = JSON.parse(preferences.getItem(storageKey) ?? "null");
     if (stored?.version !== 1 || !stored.bindings || typeof stored.bindings !== "object" || Array.isArray(stored.bindings)) return {};
     const bindings: ShortcutBindings = {};
     for (const [id, key] of Object.entries(stored.bindings)) {
@@ -120,8 +124,8 @@ export function readShortcutBindings(): ShortcutBindings {
 }
 
 export function saveShortcutBindings(bindings: ShortcutBindings) {
-  if (Object.keys(bindings).length) localStorage.setItem(storageKey, JSON.stringify({ version: 1, bindings }));
-  else localStorage.removeItem(storageKey);
+  if (Object.keys(bindings).length) preferences.setItem(storageKey, JSON.stringify({ version: 1, bindings }));
+  else preferences.removeItem(storageKey);
 }
 
 function keyName(chord: string) {

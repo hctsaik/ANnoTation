@@ -18,7 +18,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import cim_service_workflow, folder_picker, legacy_manifest_import, legacy_video_import, nativeapp_folders
 from .extensions import ExtensionError
 from .asset_queue import AssetQueue
+from .projects import Projects
 from .inline_sam import InlineSam
+from .annotation_assistant import AnnotationAssistant
+from .workbench_preferences import WorkbenchPreferences
 from .segmentation_handoff import SegmentationHandoffs
 from .service import AnnotationService, EnhancementPreviews, ExtensionPreviews, MAX_LOCAL_MODEL_BYTES, MAX_LOCAL_SCRIPT_BYTES, ServiceError
 
@@ -71,9 +74,12 @@ def make_handler(
     allowed_origins: set[str],
     *, inline_sam: InlineSam | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    projects = Projects(service)
     asset_queue = AssetQueue(service)
+    preferences = WorkbenchPreferences(service.data_dir)
     segmentation_handoffs = SegmentationHandoffs(service)
     sam = inline_sam or InlineSam(service)
+    assistant = AnnotationAssistant(service, sam)
     prediction_session = extension_session = object()
     previews = EnhancementPreviews(service, extension_session)
     trials = ExtensionPreviews(service,extension_session)
@@ -125,12 +131,12 @@ def make_handler(
         def _json(self, status: int, value: dict[str, Any]) -> None:
             self._send(status, json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self, limit=_MAX_BODY) -> dict[str, Any]:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError as exc:
                 raise ServiceError(400, "Invalid request length") from exc
-            if length < 0 or length > _MAX_BODY:
+            if length < 0 or length > limit:
                 raise ServiceError(413, "Request body is too large")
             try:
                 value = json.loads(self.rfile.read(length) or b"{}")
@@ -228,8 +234,17 @@ def make_handler(
             if not self._authorize():
                 return
             try:
+                if parts == ["api", "projects"]:
+                    self._json(200, projects.summary())
+                    return
+                if len(parts) == 3 and parts[:2] == ["api", "projects"]:
+                    self._json(200, projects.board(parts[2]))
+                    return
                 if parts == ["api","extensions"]:
                     self._json(200,{"extensions": service.extensions.entries()})
+                    return
+                if parts == ["api", "preferences", "workbench"]:
+                    self._json(200, preferences.read())
                     return
                 if parts == ["api", "cim", "settings"]:
                     self._json(200, cim_service_workflow.connection_settings(service))
@@ -249,7 +264,8 @@ def make_handler(
                     self._json(200, {"tasks": service.iwisc_tasks(tenant_id)})
                     return
                 if parts == ["api", "manifests"]:
-                    self._json(200, {"manifests": service.list_manifests(), "resume": service.last_work()})
+                    self._json(200, {"manifests": service.list_manifests(), "resume": service.last_work(),
+                                     "annotation_auto_save": service.annotation_auto_save()})
                     return
                 if parts == ["api", "external-tools"]:
                     self._json(200, service.external_tool_paths())
@@ -311,6 +327,11 @@ def make_handler(
                         return
                     if len(parts) == 7 and parts[3] == "items" and parts[5:] == ["sam", "capabilities"]:
                         self._json(200, sam.capabilities(manifest_id, parts[4]))
+                        return
+                    if len(parts) in (6, 7) and parts[3] == "items" and parts[5] == "recovery":
+                        self._json(200, service.recovery.read(
+                            manifest_id, parts[4], self._annotation_if_match(), parts[6] if len(parts) == 7 else None,
+                        ))
                         return
                     if parts[3] == "items" and len(parts) == 5:
                         self._json(200, service.item_detail(manifest_id, parts[4]))
@@ -381,7 +402,26 @@ def make_handler(
                     store = service.store_python_script if is_script else service.store_yolo_model
                     self._json(201, store(query.get("filename", [""])[0], self.rfile.read, content_length))
                     return
+                if parts == ["api", "projects", "viewer-session"]:
+                    # Base64-encoded 8 MiB NativeApp preview plus the task metadata.
+                    self._json(201, projects.open_viewer(self._read_json(13 * 1024 * 1024)))
+                    return
                 body = self._read_json()
+                if parts == ["api", "projects", "viewer-session", "close"]:
+                    self._json(200, projects.close_viewer(body))
+                    return
+                if parts == ["api", "projects"]:
+                    self._json(200, projects.update(body))
+                    return
+                if parts == ["api", "projects", "viewer-copy"]:
+                    self._json(200, projects.viewer_copy(body))
+                    return
+                if parts == ["api", "preferences", "workbench"]:
+                    self._json(200, preferences.update(body))
+                    return
+                if parts == ["api", "preferences", "annotation-auto-save"]:
+                    self._json(200, service.save_annotation_auto_save(body))
+                    return
                 if parts == ["api", "handoffs", "lv", "open"]:
                     self._json(200, service.open_lv_handoff(body))
                     return
@@ -534,6 +574,12 @@ def make_handler(
                 if len(parts) == 4 and parts[1] == "manifests" and parts[3] == "prelabel":
                     self._json(200, service.run_yolo(parts[2], body))
                     return
+                if len(parts) == 5 and parts[:2] == ["api", "manifests"] and parts[3] == "assistant":
+                    action = {"preview": assistant.preview, "refine": assistant.refine, "apply": assistant.apply}.get(parts[4])
+                    if action is None:
+                        raise ServiceError(404, "未知的標註助手操作。")
+                    self._json(200, action(parts[2], body))
+                    return
                 if len(parts)==5 and parts[:2]==["api","manifests"] and parts[3:]==["sample-queues","query"]:
                     self._json(200,service.sample_queue(parts[2],body))
                     return
@@ -556,6 +602,12 @@ def make_handler(
                 if len(parts) == 5 and parts[1] == "manifests" and parts[3:] == ["iwisc", "complete"]:
                     self._json(200, service.complete_iwisc_task(
                         parts[2], str(body.get("annotated_by") or ""), body.get("new_classification"),
+                    ))
+                    return
+                if (len(parts) == 8 and parts[:2] == ["api", "manifests"] and parts[3] == "items"
+                        and parts[5] == "recovery" and parts[6] in {"draft", "discard"}):
+                    self._json(200, service.recovery.update(
+                        parts[2], parts[4], self._annotation_if_match(), parts[6], parts[7], body,
                     ))
                     return
                 if (len(parts) == 7 and parts[:2] == ["api", "manifests"] and parts[3] == "items"

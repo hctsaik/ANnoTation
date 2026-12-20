@@ -16,7 +16,7 @@ const fieldNames = new Map(Object.entries({
   imageWidth: "影像寬度", imageHeight: "影像高度", version: "版本",
 }));
 
-function differences(local: Annotation, disk: Annotation) {
+export function differences(local: Annotation, disk: Annotation) {
   const rows: { name: string; local: string; disk: string }[] = [];
   function compare(prefix: string, left: Record<string, unknown>, right: Record<string, unknown>) {
     for (const key of new Set(["label", "points", "shape_type", "score", ...Object.keys(left), ...Object.keys(right)])) {

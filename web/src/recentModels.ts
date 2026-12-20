@@ -1,7 +1,31 @@
 import type { ModelSetup, ModelTask } from "./modelPreview";
+import { preferences } from "./preferences";
 
-const STORAGE_KEY = "annotation.recent-models.v1";
 const MAX_MODELS = 8;
+const IMPORTED_KEY = "annotation-imported-models";
+let sessionModels: RecentModel[] | undefined;
+
+type Options = { provider: ModelSetup["provider"]; task: ModelTask; confidence: number; floor: number | null; iou: number | null };
+
+export function readModelOptions(): Options {
+  const defaults: Options = { provider: "yolo", task: "detection", confidence: 0.25, floor: null, iou: null };
+  if (!preferences.available) return defaults;
+  try {
+    const value = JSON.parse(preferences.getItem("annotation-model-options") ?? "null");
+    const unit = (v: unknown) => typeof v === "number" && v >= 0 && v <= 1;
+    if (!value || !["yolo", "classifier", "python", "extension"].includes(value.provider) ||
+        !["detection", "classification"].includes(value.task) || !unit(value.confidence) ||
+        !(value.floor === null || (unit(value.floor) && value.floor <= value.confidence)) ||
+        !(value.iou === null || unit(value.iou))) return defaults;
+    return value;
+  } catch { return defaults; }
+}
+
+export function rememberModelOptions({ provider, task, confidence, floor, iou }: Options) {
+  if (preferences.available) {
+    preferences.setItem("annotation-model-options", JSON.stringify({ provider, task, confidence, floor, iou }));
+  }
+}
 
 export type RecentModel = {
   provider: ModelSetup["provider"];
@@ -33,9 +57,12 @@ function isRecentModel(value: unknown): value is RecentModel {
 
 export function readRecentModels(): RecentModel[] {
   try {
-    const data: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
+    if (sessionModels) return sessionModels;
+    if (!preferences.available) return [];
+    const data: unknown = JSON.parse(preferences.getItem(IMPORTED_KEY) ?? "[]");
     if (!Array.isArray(data)) return [];
-    return data.filter(isRecentModel).slice(0, MAX_MODELS)
+    const models = data.map(entry => ({ ...entry, pythonPath: "" }));
+    return models.filter(isRecentModel).slice(0, MAX_MODELS)
       .map(({ provider, task, source, name, pythonPath, confidence, floor, iou }) => ({ provider, task, source, name, pythonPath, confidence, floor, iou }));
   } catch {
     return [];
@@ -52,10 +79,16 @@ export function forgetModel(key: string) {
 
 function saveRecentModels(models: RecentModel[]) {
   const recent = models.slice(0, MAX_MODELS);
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(recent));
-  } catch {
-    // Private browsing can disable app preferences. The current session still works.
+  sessionModels = recent;
+  if (preferences.available) {
+    // Only app-owned content references survive a new service session. File
+    // picker results, Python scripts and interpreter paths remain in memory.
+    const imported = recent.filter(model =>
+      (model.provider === "yolo" || model.provider === "classifier") &&
+      /^local-model:[a-f0-9]{64}\.(?:pt|pth|onnx|engine)$/.test(model.source) &&
+      /^[^\\/\x00-\x1f]{1,255}$/.test(model.name))
+      .map(({ provider, task, source, name, confidence, floor, iou }) => ({ provider, task, source, name, confidence, floor, iou }));
+    preferences.setItem(IMPORTED_KEY, JSON.stringify(imported));
   }
   return recent;
 }

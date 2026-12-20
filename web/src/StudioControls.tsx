@@ -1,4 +1,5 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { preferences } from "./preferences";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ConfidenceOptions } from "./confidenceFilter";
 import { WORK_STATES, type Item } from "./types";
 
@@ -15,7 +16,7 @@ const statuses: Record<string, string> = { ...WORK_STATES, pending: "待標注",
 
 function presets(key: string): Saved[] {
   try {
-    const stored = JSON.parse(localStorage.getItem(key) || "[]");
+    const stored = JSON.parse(preferences.getItem(key) || "[]");
     if (!Array.isArray(stored)) return [];
     return stored.filter(({ name, value }) => {
       const c = value?.confidence;
@@ -28,15 +29,41 @@ function presets(key: string): Saved[] {
   } catch { return []; }
 }
 
-export function StudioFiltersPanel({ manifestId, children, filters, setFilters, open, onOpen, ready, labels, classes, items, explore }: {
+export function StudioFiltersPanel({ manifestId, children, filters, setFilters, open, onOpen, ready, labels, classes, items, explore, rememberActive = false }: {
   manifestId: string; children: ReactNode; filters: StudioFilters; setFilters: (value: StudioFilters) => void;
   open: boolean; onOpen: (value: boolean) => void; ready: boolean; labels: string[]; classes: string[]; items: Item[]; explore: boolean;
+  rememberActive?: boolean;
 }) {
   const key = "annotation-queue-v1:" + manifestId;
   const [saved, setSaved] = useState(() => presets(key));
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const { status, classification, label, confidence: c } = filters;
+  const last = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!rememberActive || !ready || !manifestId || !preferences.available) return;
+    const key = "annotation-filters-v1:" + manifestId;
+    const current = JSON.stringify({ status, classification, label });
+    if (last.current === current) return;
+    if (last.current === undefined) {
+      // Confidence is loaded by the existing per-folder API. Never overwrite it
+      // with a preset when resuming the other filters.
+      last.current = current;
+      try {
+        const previous = JSON.parse(preferences.getItem(key) || "null");
+        if (previous && (previous.status === "all" || Object.hasOwn(statuses, previous.status)) &&
+          (previous.classification === "all" || previous.classification === "unclassified" || classes.includes(previous.classification)) &&
+          (previous.label === "all" || labels.includes(previous.label))) {
+          if (previous.status !== status || previous.classification !== classification || previous.label !== label) {
+            setFilters({ status: previous.status, classification: previous.classification, label: previous.label, confidence: c });
+          }
+        }
+      } catch { setError("上次的篩選無法讀取，請重新選擇。"); }
+      return;
+    }
+    last.current = current;
+    preferences.setItem(key, current);
+  }, [manifestId, rememberActive, ready, status, classification, label, classes, labels, c, setFilters]);
   const score = { all: "", threshold: "< " + c.threshold + "%", percentile: "最低 " + c.percentile + "%",
     range: (c.rangeMin ?? 40) + "–" + (c.rangeMax ?? 60) + "%", unscored: "無分數" }[c.mode];
   const chips: [string, Partial<StudioFilters>][] = [
@@ -60,7 +87,7 @@ export function StudioFiltersPanel({ manifestId, children, filters, setFilters, 
     return counts;
   }, [items, explore, label]);
   function store(next: Saved[]) {
-    try { localStorage.setItem(key, JSON.stringify(next)); setSaved(next); setName(""); setError(""); }
+    try { preferences.setItem(key, JSON.stringify(next)); setSaved(next); setName(""); setError(""); }
     catch { setError("無法儲存篩選，請檢查本機儲存空間。"); }
   }
   return <div className="studio-filters">
@@ -111,7 +138,7 @@ export function StudioFiltersPanel({ manifestId, children, filters, setFilters, 
 export function readLabelOrder(key: string, labels: string[]) {
   let preferred: string[] = [];
   try {
-    const value = JSON.parse(localStorage.getItem(key) || "[]");
+    const value = JSON.parse(preferences.getItem(key) || "[]");
     if (Array.isArray(value)) preferred = value.filter(label => labels.includes(label));
   } catch { /* Use the configured class order when local storage is unavailable. */ }
   return [...new Set([...preferred, ...labels])];

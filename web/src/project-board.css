@@ -1,0 +1,27 @@
+.project-open,.project-dialog button,.project-dialog input,.project-dialog select,.cv-edit-head .project-pin {
+  font:inherit; font-size:13px; color:#284461; border:1px solid #cad9e9; border-radius:7px; background:#fff; padding:6px 10px; min-width:0;
+}
+.project-open,.project-dialog button {cursor:pointer; white-space:nowrap;}
+.project-open {font-weight:600; color:#245890; background:#f4f9ff;}
+.project-dialog {color:#223b54; border:0; border-radius:16px; padding:0 24px 20px; width:min(790px,92vw); max-height:82vh; box-shadow:0 18px 66px #1634543b; font-size:14px;}
+.project-dialog::backdrop {background:#102e4b54;}
+.project-dialog header,.project-dialog form,.project-line {display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
+.project-dialog header {position:sticky; top:0; z-index:1; background:#fff; border-bottom:1px solid #e1eaf4; padding:16px 0;}
+.project-dialog header strong {font-size:18px; margin-right:6px;}
+.project-dialog header select {max-width:48%;}
+.project-dialog button.project-close {border:none;font-size:20px;margin-left:auto;padding:2px 9px;}
+.project-dialog form {margin:14px 0; align-items:end;}
+.project-dialog label {display:grid;gap:5px;}
+.project-dialog input,.project-dialog label,.project-line b {flex:1; min-width:100px;}
+.project-dialog .accent {background:#2264b4;color:white; border-color:#2264b4;}
+.project-dialog button:hover:enabled,.project-open:hover:enabled {box-shadow:0 0 0 2px #a9ccf9;}
+.project-dialog :disabled,.project-open:disabled {opacity:.55;cursor:default;}
+.project-dialog section {margin-top:16px; padding:14px 16px; border-radius:12px; background:#f4f8fd;overflow-wrap:anywhere;}
+.project-dialog h3 {margin:0 0 10px; font-size:14px;}
+.project-dialog small,.project-dialog p {color:#546d84;font-size:12px;}
+.project-dialog [role=alert] {color:#98352e;}
+.project-line {border-top:1px solid #e0e9f5;padding:8px 0;}
+.project-line span {font-size:12px;font-weight:600;color:#235590;background:#e0edff;border-radius:5px;padding:4px 7px;}
+.project-line b {font-size:13px;font-weight:500;}
+.project-line[data-done=true] b {text-decoration:line-through;color:#647c92;}
+.cv-edit-head .project-pin {max-width:160px;}

@@ -1,3 +1,9 @@
+import type { ViewerSession } from "./viewerSession";
+import { AnnotationRecovery } from "./AnnotationRecovery";
+import { AnnotationAssistant } from "./AnnotationAssistant";
+import { preferences, usePreferenceSaving } from "./preferences";
+import { WorkbenchPersonalization, useWorkMetrics } from "./WorkbenchPersonalization";
+import { ProjectBoard, useProjects, updateProject } from "./ProjectBoard";
 import { FirstRunPractice } from "./FirstRunPractice";
 import { useWorkPosition } from "./workPosition";
 import { QualityPanel } from "./QualityPanel";
@@ -113,7 +119,7 @@ function readExportOptions() {
   const policy: ExportPolicy = "streamlit";
   const defaults = { formats: ["coco_json"], enableSplit: false, split: DEFAULT_EXPORT_SPLIT, policy };
   try {
-    const saved = JSON.parse(localStorage.getItem(EXPORT_OPTIONS_KEY) ?? "{}");
+    const saved = JSON.parse(preferences.getItem(EXPORT_OPTIONS_KEY) ?? "{}");
     const valid = new Set<string>(FORMATS.map(([format]) => format));
     const formats = Array.isArray(saved.formats) ? saved.formats.filter((format: unknown) => typeof format === "string" && valid.has(format)) : defaults.formats;
     const candidate = saved.split;
@@ -149,8 +155,8 @@ function useWorkbenchPanels(active: boolean, focused: boolean) {
   const [media] = useState(() => window.matchMedia?.(COMPACT_WORKBENCH_QUERY));
   const [compact, setCompact] = useState(Boolean(media?.matches));
   const [desktop, setDesktop] = useState(() => ({
-    queue: localStorage.getItem("annotation-panel-queue") !== "closed",
-    inspector: localStorage.getItem("annotation-panel-inspector") !== "closed",
+    queue: preferences.getItem("annotation-panel-queue") !== "closed",
+    inspector: preferences.getItem("annotation-panel-inspector") !== "closed",
   }));
   // The narrow queue floats over the image. Keep its transient state separate from the desktop layout.
   const [drawers, setDrawers] = useState({ queue: false, inspector: true });
@@ -168,7 +174,7 @@ function useWorkbenchPanels(active: boolean, focused: boolean) {
       setDrawers((current) => ({ ...current, [panel]: open }));
     } else {
       setDesktop((current) => ({ ...current, [panel]: open }));
-      localStorage.setItem(`annotation-panel-${panel}`, open ? "open" : "closed");
+      preferences.setItem(`annotation-panel-${panel}`, open ? "open" : "closed");
     }
   }, [compact]);
 
@@ -211,7 +217,11 @@ function useWorkbenchPanels(active: boolean, focused: boolean) {
   return { compact, queueOpen, inspectorOpen, queue, inspector, queueToggle, inspectorToggle, show, toggle };
 }
 
-export default function App() {
+export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
+  const [newViewerLabel, setNewViewerLabel] = useState("");
+  const [viewerLabels, setViewerLabels] = useState<string[]>([]);
+  const [pinProject, setPinProject] = useState("");
+  const [pinned, setPinned] = useState(false);
   const desktopHost = isDesktopHost();
   const filePickerHost = desktopHost || isNativeAppHost();
   const directoryPicker = useDirectoryPicker();
@@ -240,7 +250,7 @@ export default function App() {
   const advanceAfterSave = useRef<null | { item: string; next: string; revision: number }>(null);
   const [savingInPlace, setSavingInPlace] = useState(false);
   const [saveConflict, setSaveConflict] = useState<"pending" | "comparing" | null>(null);
-  const busy = blockingOperation || gestureActive || savingInPlace || saveConflict === "comparing";
+  const busy = !!viewer?.saving || blockingOperation || gestureActive || savingInPlace || saveConflict === "comparing";
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const position = useWorkPosition(setNotice);
@@ -298,7 +308,7 @@ export default function App() {
   const panels = useWorkbenchPanels(stage === "workspace", canvasFocus);
   const { queue: itemSidebar, queueOpen, inspectorOpen, compact, show: showPanel } = panels;
   const [workbenchLayout, setWorkbenchLayout] = useState(() => {
-    const saved = localStorage.getItem(WORKBENCH_LAYOUT_KEY);
+    const saved = preferences.getItem(WORKBENCH_LAYOUT_KEY);
     return saved === "standard" || saved === "balanced" ? saved : "image";
   });
   const [displayRecipe, setDisplayRecipe] = useState<{manifest: string; recipe: Recipe} | null>(null);
@@ -371,12 +381,15 @@ export default function App() {
   const [classification, setClassification] = useState("");
   const classificationCard = useRef<HTMLElement>(null);
   const classificationWriteInFlight = useRef(false);
-  const [classificationAutoAdvance, setClassificationAutoAdvance] = useState(() => localStorage.getItem(CLASSIFICATION_ADVANCE_KEY) !== "false");
+  const [classificationAutoAdvance, setClassificationAutoAdvance] = useState(() => preferences.getItem(CLASSIFICATION_ADVANCE_KEY) !== "false");
   const [reviewComment, setReviewComment] = useState("");
   const reviewDrafts = useRef(new Map<string, string>());
-  const [reviewAutoAdvance, setReviewAutoAdvance] = useState(() => localStorage.getItem(REVIEW_ADVANCE_KEY) === "true");
-  const [annotationAutoAdvance, setAnnotationAutoAdvance] = useState(() => localStorage.getItem(ANNOTATION_ADVANCE_KEY) === "true");
-  const [annotationAutoSave, setAnnotationAutoSave] = useState(() => localStorage.getItem(ANNOTATION_AUTO_SAVE_KEY) === "true");
+  const [reviewAutoAdvance, setReviewAutoAdvance] = useState(() => preferences.getItem(REVIEW_ADVANCE_KEY) === "true");
+  const [annotationAutoAdvance, setAnnotationAutoAdvance] = useState(() => preferences.getItem(ANNOTATION_ADVANCE_KEY) === "true");
+  const [annotationAutoSave, setAnnotationAutoSave] = useState(false);
+  const [savingAutoSavePreference, setSavingAutoSavePreference] = useState(false);
+  const [autoSavePreferenceError, setAutoSavePreferenceError] = useState("");
+  const supportsAutoSavePreference = useRef(false);
   const [reviewGallery, setReviewGallery] = useState(true);
   const [reviewGalleryTarget, setReviewGalleryTarget] = useState<{ manifestId: string; itemId: string } | null>(null);
   const [lastReview, setLastReview] = useState<{ manifestId: string; itemId: string; name: string } | null>(null);
@@ -408,7 +421,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(EXPORT_OPTIONS_KEY, JSON.stringify({ formats: exportFormats, enableSplit, split, policy: exportPolicy }));
+      preferences.setItem(EXPORT_OPTIONS_KEY, JSON.stringify({ formats: exportFormats, enableSplit, split, policy: exportPolicy }));
     } catch {
       // Export options still apply in the current tab when browser storage is unavailable.
     }
@@ -465,8 +478,23 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    api.manifests().then(({ manifests: found, resume }) => {
+    if (viewer) {
+      // No bookmark writes or autosave back to the user's existing dataset.
+      setManifests([{ manifest_id: viewer.manifest, name: "Viewer 補標", item_count: 1,
+        created_at: "", source_type: "cv_review" }]);
+      setManifestId(viewer.manifest);
+      setOperation("reading");
+      setLoading(false);
+      activeClassByManifest.current.set(viewer.manifest, viewer.annotation.shapes[0]?.label ?? viewer.labels[0]);
+      resumeCanvasFor.current = { itemId: viewer.item, from: document.activeElement };
+      return;
+    }
+    api.manifests().then(({ manifests: found, resume, annotation_auto_save }) => {
       if (!active) return;
+      supportsAutoSavePreference.current = annotation_auto_save !== undefined;
+      setAnnotationAutoSave(annotation_auto_save === undefined
+        ? preferences.getItem(ANNOTATION_AUTO_SAVE_KEY) !== "false" : annotation_auto_save === true);
+      if (annotation_auto_save === null) setAutoSavePreferenceError("無法讀取上次的設定，已暫停自動保存。請重新勾選以啟用。");
       position.enabled.current = resume !== undefined;
       // A newly assigned NativeApp/LV batch always takes precedence over an older bookmark.
       const initial = requestedManifest === null ? found[0] : found.find(m => m.manifest_id === requestedManifest);
@@ -494,9 +522,11 @@ export default function App() {
     return () => { active = false; };
   }, []);
 
+  const preferenceSaving = usePreferenceSaving();
+  const projects = useProjects(manifestId);
   const reasonToStay = closeReason({
     operation, gestureActive, segmentationActive, dirty, videoDirty,
-    saving: savingInPlace || annotationSaveInFlight.current,
+    saving: preferenceSaving || savingInPlace || annotationSaveInFlight.current || savingAutoSavePreference,
     reviewPending: reviewDrafts.current.size > 0,
     loading: loading || imageLoading,
   });
@@ -529,7 +559,7 @@ export default function App() {
   }, [manifestId, selectedId]);
 
   useEffect(() => {
-    if (!annotationAutoSave || stage !== "workspace" || !dirty || !manifestId || !detail || detail.item.item_id !== selectedId
+    if (!annotationAutoSave || savingAutoSavePreference || stage !== "workspace" || !dirty || !manifestId || !detail || detail.item.item_id !== selectedId
       || workspace?.iwisc_task?.ant_active === 2 || busy || saveConflict
       || autoSaveFailedRevision.current === annotationEditRevision.current) return;
     const editRevision = annotationEditRevision.current;
@@ -537,7 +567,7 @@ export default function App() {
       if (annotationEditRevision.current === editRevision) void saveInPlace(true);
     }, 900);
     return () => window.clearTimeout(timer);
-  }, [annotationAutoSave, stage, dirty, detail, manifestId, selectedId, workspace?.iwisc_task?.ant_active, busy, saveConflict]);
+  }, [annotationAutoSave, savingAutoSavePreference, stage, dirty, detail, manifestId, selectedId, workspace?.iwisc_task?.ant_active, busy, saveConflict]);
 
   useLayoutEffect(() => {
     receiveSegmentationResult.current = applySegmentationResult;
@@ -720,7 +750,7 @@ export default function App() {
   useEffect(() => {
     if (!manifestId) return;
     let active = true;
-    setReviewConfirmed(localStorage.getItem(reviewKey(manifestId)) === "true");
+    setReviewConfirmed(preferences.getItem(reviewKey(manifestId)) === "true");
     setExportResult(null);
     setAllowPartial(false);
     checkedExportRevision.current = "";
@@ -879,7 +909,7 @@ export default function App() {
   const currentManifest = manifests.find((item) => item.manifest_id === manifestId);
   const linkedIwiscTask = workspace?.iwisc_task ?? null;
   const linkedTaskCompleted = linkedIwiscTask?.ant_active === 2;
-  const annotationReadOnly = linkedTaskCompleted || Boolean(detail?.annotation_read_only_reason);
+  const annotationReadOnly = workspace?.folder_access === "renew" || linkedTaskCompleted || Boolean(detail?.annotation_read_only_reason);
   const iwiscFinalLabel = iwiscFinalClass.taskId === linkedIwiscTask?.task_id
     ? iwiscFinalClass.label : linkedIwiscTask?.new_classification ?? "";
   const currentItem = scopedItems.find((item) => item.item_id === selectedId) ?? null;
@@ -926,9 +956,7 @@ export default function App() {
 
   const classSourceLabels = selectedDetailReady ? detail?.item.class_source_labels : undefined;
   const canvasFolder = currentItem ? currentItem.relative_folder ?? "" : null;
-  const canvasLabels = useMemo(() => {
-    // LV resolves class IDs by index in the batch's ordered palette.
-    if (workspace?.lv_handoff_id && classSourceLabels?.length) return classSourceLabels;
+  const sourceLabels = useMemo(() => {
     if (workspace?.labels.length) return workspace.labels;
     if (classSourceLabels?.length) return classSourceLabels;
     if (canvasFolder === null) return [];
@@ -936,7 +964,12 @@ export default function App() {
     siblings.sort((left, right) => left.name.localeCompare(right.name));
     const labels = siblings.flatMap((item) => item.shapes?.map((shape) => shape.label) ?? item.labels ?? []);
     return [...new Set(labels.filter((label) => typeof label === "string" && label.trim()))];
-  }, [allItems, canvasFolder, classSourceLabels, workspace?.labels, workspace?.lv_handoff_id]);
+  }, [allItems, canvasFolder, classSourceLabels, workspace?.labels]);
+  const canvasLabels = useMemo(() => {
+    // LV resolves class IDs by index in its own palette, including on a reopened batch.
+    if (workspace?.lv_handoff_id) return classSourceLabels?.length ? classSourceLabels : sourceLabels;
+    return [...new Set([...sourceLabels, ...projects.labels, ...viewerLabels])];
+  }, [workspace?.lv_handoff_id, classSourceLabels, sourceLabels, projects.labels, viewerLabels]);
   const imageCount = workspace?.total ?? currentManifest?.item_count ?? 0;
   const approvedCount = allItems.filter((item) => item.review_status === "approved").length;
   const approvedInScope = analysisSlice ? scopedItems.filter((item) => item.review_status === "approved").length : approvedCount;
@@ -980,6 +1013,7 @@ export default function App() {
   const currentModelOverlay = modelOverlay?.manifestId === manifestId && modelOverlay.itemId === selectedId ? modelOverlay : undefined;
   const constrainedQueue = !!sample || confidenceSettings.mode !== "all" || confidenceSettings.sortLowest ||
     classificationFilter !== "all" || labelFilter !== "all";
+  const metrics = useWorkMetrics(manifestId, stage === "workspace" && !!imageUrl, workspace?.total ?? 0, workspace?.annotated ?? 0);
   const pendingAnnotations = stage === "workspace" ? (constrainedQueue ? filteredItems : scopedItems).filter((item) => !item.has_annotation &&
     !(dirty && item.item_id === selectedId && detail?.annotation.shapes.length)) : [];
 
@@ -1043,7 +1077,7 @@ export default function App() {
           return;
         }
         if (command === "save") {
-          if ((dirty || assignedLvHandoff) && !busy && !linkedTaskCompleted && !annotationReadOnly) saveFromEditor();
+          if ((dirty || assignedLvHandoff || viewer) && !busy && !linkedTaskCompleted && !annotationReadOnly) saveFromEditor();
           return;
         }
         if (command === "saveAndAdvance") {
@@ -1230,6 +1264,7 @@ export default function App() {
       throw reason;
     }
     if (annotationSession.current !== session) return false;
+    metrics.record(selectedId);
 
     // Keep the filtered queue in sync without rescanning every image on each save.
     const itemUpdate = {
@@ -1506,6 +1541,10 @@ export default function App() {
         ]);
         imagePrefetch.clear();
         setWorkspace(updatedWorkspace);
+        const project = projects.data.members[task.manifestId];
+        if (project) void updateProject({action:"task",project,manifest:task.manifestId,item:task.itemId,
+          image_version:updatedDetail.image_revision,origin:"Segmentation",note:"複查回傳的遮罩 · " + label.slice(0,255)})
+          .catch(() => setError("已保存遮罩，但無法加入專案待辦。"));
         if (task.itemId === selectedId) {
           if (updatedDetail.image_revision !== detail?.image_revision) setImageReload((current) => current + 1);
           else setDetail(updatedDetail);
@@ -1516,7 +1555,7 @@ export default function App() {
         }
         markReviewConfirmed(false);
       } else {
-        localStorage.removeItem(reviewKey(task.manifestId));
+        preferences.removeItem(reviewKey(task.manifestId));
         activateManifest(task.manifestId);
         lastImageByManifest.current.set(task.manifestId, task.itemId);
       }
@@ -1892,7 +1931,7 @@ export default function App() {
 
   function changeReviewAdvance(enabled: boolean) {
     setReviewAutoAdvance(enabled);
-    localStorage.setItem(REVIEW_ADVANCE_KEY, String(enabled));
+    preferences.setItem(REVIEW_ADVANCE_KEY, String(enabled));
   }
 
   function openGalleryDetail(itemId: string) {
@@ -2007,6 +2046,17 @@ export default function App() {
   }
 
   function saveFromEditor() {
+    if (viewer) {
+      if (viewer.manifest !== manifestId || viewer.item !== selectedId || !selectedDetailReady ||
+          busy || annotationReadOnly || saveConflict || segmentationActive || !detail) return;
+      if (currentModelOverlay?.review || canvasHandoffBlock) {
+        setError("請先完成目前的編輯或 AI 預標註複查，再返回 Viewer。");
+        return;
+      }
+      try { setError(""); viewer.submit(detail.annotation); }
+      catch (reason) { setError(shortError(reason)); }
+      return;
+    }
     if (assignedLvHandoff || stage !== "workspace" || !annotationAutoAdvance || !nextItem) {
       void saveInPlace(false);
       return;
@@ -2019,13 +2069,27 @@ export default function App() {
 
   function changeAnnotationAdvance(enabled: boolean) {
     setAnnotationAutoAdvance(enabled);
-    localStorage.setItem(ANNOTATION_ADVANCE_KEY, String(enabled));
+    preferences.setItem(ANNOTATION_ADVANCE_KEY, String(enabled));
   }
 
-  function changeAnnotationAutoSave(enabled: boolean) {
-    setAnnotationAutoSave(enabled);
-    localStorage.setItem(ANNOTATION_AUTO_SAVE_KEY, String(enabled));
-    if (enabled) autoSaveFailedRevision.current = -1;
+  async function changeAnnotationAutoSave(enabled: boolean) {
+    if (savingAutoSavePreference) return;
+    setSavingAutoSavePreference(true);
+    try {
+      if (supportsAutoSavePreference.current) {
+        const saved = await api.saveAnnotationAutoSave(enabled);
+        if (saved.enabled !== enabled) throw new Error("本機服務未確認設定。");
+      } else {
+        preferences.setItem(ANNOTATION_AUTO_SAVE_KEY, String(enabled));
+      }
+      setAutoSavePreferenceError("");
+      if (enabled) autoSaveFailedRevision.current = -1;
+      setAnnotationAutoSave(enabled);
+    } catch (reason) {
+      setAutoSavePreferenceError(`自動保存設定未變更：${shortError(reason)}`);
+    } finally {
+      setSavingAutoSavePreference(false);
+    }
   }
 
   async function updateLabels(action: string, body: Record<string, unknown>, onSuccess?: () => void) {
@@ -2190,6 +2254,7 @@ export default function App() {
   }
 
   function changeStage(next: Stage, nextPanel?: DataPanel) {
+    if (viewer && next !== "workspace") return;
     if (next === stage && !nextPanel) return;
     if (stage === "analysis" && (analysisSlice || (analysisPanel === "samples" && scopeChips.length)) && (next === "workspace" || next === "review")) {
       openAnalysisSlice(next);
@@ -2276,7 +2341,7 @@ export default function App() {
 
   function markReviewConfirmed(checked: boolean) {
     setReviewConfirmed(checked);
-    if (manifestId) localStorage.setItem(reviewKey(manifestId), String(checked));
+    if (manifestId) preferences.setItem(reviewKey(manifestId), String(checked));
   }
 
   function changeStatusFilter(value: string) {
@@ -2346,10 +2411,10 @@ export default function App() {
     <div className="app-shell">
       <header className={stage === "workspace" ? "topbar studio-topbar" : "topbar"}>
         <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">A</div><strong>ANnoTation</strong></div>
-        <nav className="stage-nav" aria-label="工作流程">
+        {viewer ? <span className="local-badge">Viewer 補標</span> : <nav className="stage-nav" aria-label="工作流程">
           {STAGES.filter(({ id }) => import.meta.env.MODE === "full-workflow" || (id !== "analysis" && id !== "review"))
             .map((item) => <button key={item.id} type="button" className={`stage-tab ${stage === item.id ? "active" : ""}`} aria-current={stage === item.id ? "page" : undefined} disabled={busy} onClick={() => changeStage(item.id)}>{item.label}</button>)}
-        </nav>
+        </nav>}
         {stage === "workspace" && <>
           <div role="group" aria-label="工作模式" className="studio-modes">
             {(["label", "review", "explore"] as const).map(mode => <button type="button" key={mode}
@@ -2360,15 +2425,67 @@ export default function App() {
           {heading}
         </>}
         <div className="topbar-right">
-          {manifests.length > 0 && <select className="dataset-switcher" aria-label="目前資料集" value={manifestId} disabled={busy} onChange={(event) => chooseManifest(event.target.value)}>
+          {viewer && <>
+            <form style={{display:"flex", gap:4}} onSubmit={event => {
+              event.preventDefault();
+              const label = newViewerLabel.trim();
+              if (!label || busy) return;
+              setViewerLabels(old => [...new Set([...old, label])]);
+              setNewViewerLabel("");
+            }}>
+              <input style={{width:"8em"}} aria-label="新增類別名稱" placeholder="新增類別名稱"
+                maxLength={255} value={newViewerLabel} disabled={busy} onChange={e => setNewViewerLabel(e.target.value)} />
+              <button type="submit" className="quiet-button" disabled={busy || !newViewerLabel.trim()}>加入類別</button>
+            </form>
+            {projects.data.projects.length > 0 && (pinned ? <span role="status">已加入預覽副本</span> : <>
+              <select className="dataset-switcher" aria-label="加入的專案" value={pinProject} disabled={busy}
+                onChange={e => setPinProject(e.target.value)}>
+                <option value="">選擇本機專案</option>
+                {projects.data.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+              <button className="quiet-button" type="button" disabled={!pinProject || busy || !selectedDetailReady}
+                onClick={async () => {
+                  if (!detail || viewer.item !== selectedId) return;
+                  setSavingInPlace(true);
+                  try {
+                    await updateProject({project:pinProject, task:viewer.taskId, preview:viewer.preview,
+                      annotation:detail.annotation}, "/viewer-copy");
+                    setPinned(true);
+                  } catch (e) { setError(shortError(e)); }
+                  finally { setSavingInPlace(false); }
+                }}>加入專案待辦</button>
+            </>)}
+          </>}
+          {!viewer && manifests.length > 0 && <select className="dataset-switcher" aria-label="目前資料集" value={manifestId} disabled={busy} onChange={(event) => chooseManifest(event.target.value)}>
             {manifests.map((item) => <option key={item.manifest_id} value={item.manifest_id}>{item.name} · {item.item_count.toLocaleString()} 張</option>)}
           </select>}
-          <span className="local-badge"><i aria-hidden="true" />本機工作區</span>
+          {viewer ? null : manifestId ? <ProjectBoard projects={projects} manifest={manifestId} item={selectedId}
+            version={selectedDetailReady && !annotationReadOnly ? detail?.image_revision : undefined}
+            disabled={busy || segmentationActive || !!saveConflict || !!canvasHandoffBlock || gestureActive}
+            onOpen={async () => setManifests((await api.manifests()).manifests)}
+            onNavigate={(mid,iid) => void afterSavingAnnotation(() => {
+              setStage("workspace"); setCanvasFocus(false); setSampleState(undefined);
+              setAnalysisScope(null); setAnalysisFilters(EMPTY_ANALYSIS_FILTERS); clearFilters();
+              if (mid !== manifestId) {
+                activateManifest(mid);
+                if (iid) lastImageByManifest.current.set(mid,iid);
+              } else if (iid && iid !== selectedId) {
+                selectItem(iid,allItems.findIndex(row => row.item_id === iid),true);
+              }
+            }, "切換專案待辦前無法保存")}
+            onSegment={stage === "workspace" && segmentationAvailable && !segmentationReason && selectedDetailReady && !annotationReadOnly ? () => void sendToSegmentation() : undefined}
+            onReturn={assignedLvHandoff && selectedDetailReady ? saveFromEditor : undefined}
+          /> : <span className="local-badge"><i aria-hidden="true" />本機工作區</span>}
         </div>
       </header>
 
+      {viewer?.error && <div className="notice" role="alert">{viewer.error}</div>}
       <main className={`main-content${stage === "workspace" ? " studio-content" : ""}`}>
         {closeHint}
+        {autoSavePreferenceError && <div className="notice error" role="alert">
+          <span>{autoSavePreferenceError}</span>
+          <button type="button" aria-label="關閉自動保存設定訊息" onClick={() => setAutoSavePreferenceError("")}>×</button>
+        </div>}
         {saveConflict && detail && <div className="save-conflict" role="alert">
           <span><strong>影像或標注已在外部變更。</strong> 已保留草稿並暫停自動保存。</span>
           <button type="button" className="secondary-button" disabled={busy} onClick={() => setSaveConflict("comparing")}>檢視差異</button>
@@ -2579,7 +2696,7 @@ export default function App() {
                 <label className="search-box"><span aria-hidden="true">⌕</span><input ref={searchInput} value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} placeholder="搜尋檔名或資料夾…" aria-label="搜尋影像名稱或資料夾" aria-keyshortcuts={shortcuts.aria("findImage")} /><kbd aria-hidden="true">{shortcuts.label("findImage")}</kbd></label>
                 {stage==="workspace" && manifestId && <SampleQueues key={"samples-"+manifestId} manifest={manifestId}
                   items={allItems} selected={selectedId} active={sample} onApply={applySample}/>}
-                {stage === "workspace" ? <StudioFiltersPanel key={manifestId} manifestId={manifestId} ready={confidenceReady}
+                {stage === "workspace" ? <StudioFiltersPanel key={manifestId} manifestId={manifestId} ready={confidenceReady} rememberActive={!sample && !analysisSlice && !assignedLvHandoff && workspace?.manifest_id === manifestId}
                   open={filtersOpen} onOpen={setFiltersOpen} labels={reviewLabels} classes={availableClasses}
                   items={baseFilteredItems} explore={!sample && studioMode === "explore"}
                   filters={{ status: statusFilter, classification: classificationFilter, label: labelFilter, confidence: sample ? DEFAULT_CONFIDENCE : confidenceSettings }}
@@ -2699,12 +2816,30 @@ export default function App() {
                         onImport={isNativeAppHost() ? () => cvReportPicker.current?.click() : undefined}
                         onReturn={() => editorColumn.current?.querySelector("canvas")?.focus({ preventScroll: true })} />
                         : <button className="quiet-button external-image-action" aria-label={`外部工具 · ${TOOL_NAMES[tool] ?? tool} 開啟目前影像`} onClick={() => void launchTool()} disabled={busy || linkedTaskCompleted} type="button">↗ {TOOL_NAMES[tool] ?? "外部工具"}</button>}
+                      {selectedDetailReady && detail && workspace?.folder_access !== "renew" &&
+                        <AnnotationRecovery key={[manifestId,selectedId,workspace?.folder_access].join(":")} manifestId={manifestId} itemId={selectedId}
+                          detail={detail} dirty={dirty} blocked={busy || annotationReadOnly || segmentationActive || !!saveConflict || !!canvasHandoffBlock}
+                          onRestore={(annotation) => {
+                            annotationEditRevision.current += 1;
+                            autoSaveFailedRevision.current = -1;
+                            setDetail(current => current ? { ...current, annotation } : current);
+                            setCanvasRevision(v => v + 1);
+                            setModelOverlay(null);
+                            setDirty(true);
+                            setNotice("已還原至畫布。");
+                          }} />}
+                      {viewer ? <button type="button" className="primary-button compact-button"
+                        disabled={busy || !selectedDetailReady || annotationReadOnly || !!saveConflict || segmentationActive}
+                        aria-keyshortcuts="Meta+S Control+S" onClick={saveFromEditor}>
+                        {viewer.saving ? "正在返回…" : "儲存並返回 Viewer　⌘S"}
+                      </button> : <>
                       <label className="checkbox-row annotation-auto-save" title="停止修改約 1 秒後自動保存標註">
-                        <input type="checkbox" checked={annotationAutoSave} disabled={busy || annotationReadOnly}
-                          onChange={(event) => changeAnnotationAutoSave(event.target.checked)} />
+                        <input type="checkbox" checked={annotationAutoSave} disabled={busy || savingAutoSavePreference}
+                          onChange={(event) => void changeAnnotationAutoSave(event.target.checked)} />
                         <span>自動保存</span>
                       </label>
                       <button className={stage === "workspace" && nextItem ? "quiet-button save-only" : "primary-button compact-button"} {...shortcuts.button("save", "保存標注")} onClick={saveFromEditor} disabled={(!dirty && !assignedLvHandoff) || busy || annotationReadOnly || !selectedDetailReady} type="button" aria-label={assignedLvHandoff ? "保存並返回 LV" : "保存標注"}>{assignedLvHandoff ? (dirty ? "保存並返回 LV" : "返回 LV") : <>保存<span className="save-long">標注</span></>}</button>
+                      </>}
                       {stage === "workspace" && nextItem && <button className="primary-button flow-next" type="button"
                         aria-keyshortcuts="Enter" title="保存並開啟下一張 · Enter"
                         disabled={busy || !selectedDetailReady || !!saveConflict || annotationReadOnly || segmentationActive || !!currentModelOverlay?.review}
@@ -2742,7 +2877,7 @@ export default function App() {
                     objectListTarget={stage === "workspace" && !canvasFocus ? objectListTarget : undefined}
                     initialView={position.currentView(manifestId, selectedId)}
                     initialShapeIndex={returnedObject.current?.manifest === manifestId && returnedObject.current.item === selectedId
-                      ? returnedObject.current.index : undefined}
+                      ? returnedObject.current.index : viewer?.annotation.shapes.length ? 0 : undefined}
                     onViewChange={(view, label) => {
                       if (stage === "workspace" && selectedDetailReady) {
                         position.remember({ manifest_id: manifestId, item_id: selectedId, label, ...view });
@@ -2792,6 +2927,11 @@ export default function App() {
                   <div className="annotation-inspector-panel" id="inspector-panel-objects" role="tabpanel" aria-labelledby="inspector-tab-objects" hidden={inspector !== "objects"}>
                     {isNativeAppHost() && <CvReviewImport key={manifestId} pickerRef={cvReportPicker} item={currentItem}
                       items={allItems} shapes={selectedDetailReady && detail ? detail.annotation.shapes : []} imageUrl={imageUrl}
+                      onQueue={selectedDetailReady && detail && !dirty && !annotationReadOnly && !busy ? note => {
+                        void updateProject({action:"task",manifest:manifestId,item:selectedId,origin:"CV Image Viewer",
+                          image_version:detail.image_revision,note}).then(()=>projects.refresh())
+                          .then(()=>setNotice("已加入專案待辦。")).catch(e=>setError(shortError(e)));
+                      } : undefined}
                       onReveal={() => {
                         setCanvasFocus(false);
                         if (!inspectorOpen) showPanel("inspector", true);
@@ -2836,11 +2976,18 @@ export default function App() {
                       <div className="quick-labels">{(workspace?.classification_labels ?? []).slice(0, 9).map((label, index) => <button className={classification === label ? "active" : ""} key={label} onClick={() => void saveClassification(label)} title={`Shift+${index + 1} 分類整張影像`} aria-keyshortcuts={shortcuts.aria("classify", { digit: index + 1 })} disabled={!selectedDetailReady || busy || linkedTaskCompleted} type="button">{label}<kbd aria-hidden="true">{index + 1}</kbd></button>)}</div>
                       {Boolean(workspace?.classification_labels.length) && <label className="checkbox-row classification-advance"><input type="checkbox" checked={classificationAutoAdvance} disabled={busy || linkedTaskCompleted} onChange={(event) => {
                         setClassificationAutoAdvance(event.target.checked);
-                        localStorage.setItem(CLASSIFICATION_ADVANCE_KEY, String(event.target.checked));
+                        preferences.setItem(CLASSIFICATION_ADVANCE_KEY, String(event.target.checked));
                       }} /><span>分類後開啟下一張</span></label>}
                     </section>
                   </div>
                   <div className="annotation-inspector-panel" id="inspector-panel-model" role="tabpanel" aria-labelledby="inspector-tab-model" hidden={inspector !== "model"}>
+                  <AnnotationAssistant key={"assistant-"+manifestId} active={inspector === "model"} manifest={manifestId}
+                    selected={selectedId} detail={selectedDetailReady ? detail : null} items={filteredItems} lockedLabels={lockedLabels}
+                    selectedIndex={canvasShapeIds.findIndex(id => id === shapeSelection?.id)}
+                    blocked={busy || dirty || annotationReadOnly || !!saveConflict || !selectedDetailReady || segmentationActive || !!canvasHandoffBlock}
+                    setBusy={active => setOperation(active ? "processing" : null)}
+                    onApplied={async () => { markReviewConfirmed(false); await refreshWorkspace(); }}
+                    navigate={chooseItem} onYolo={() => previewQueue({scope:"single",itemIds:[selectedId]})} />
                   <ModelPanel key={manifestId} openExtensions={openExtensions} reviewRange={[confidenceSettings.rangeMin ?? 40, confidenceSettings.rangeMax ?? 60]} documentVersion={selectedDetailReady ? JSON.stringify([detail?.image_revision,detail?.revision,detail?.work_revision]) : ""} access={extensionAccess} recipes={recipeList?.id===manifestId ? recipeList.rows : []} onRecipes={onRecipes} region={region?.item === selectedId ? region.bounds : null}
                     lockedLabels={lockedLabels} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} datasetItems={allItems} labels={workspace?.labels ?? []} classificationLabels={workspace?.classification_labels ?? []}
                     busy={busy || workspace?.manifest_id !== manifestId} dirty={dirty} readOnly={annotationReadOnly} setBusy={(active) => setOperation(active ? "processing" : null)}
@@ -2874,7 +3021,7 @@ export default function App() {
                       <select value={workbenchLayout} aria-describedby="workbench-layout-note" onChange={(event) => {
                         const next = event.target.value;
                         setWorkbenchLayout(next);
-                        localStorage.setItem(WORKBENCH_LAYOUT_KEY, next);
+                        preferences.setItem(WORKBENCH_LAYOUT_KEY, next);
                       }}>
                         <option value="image">影像優先</option>
                         <option value="standard">標準（1:2）</option>
@@ -2884,6 +3031,7 @@ export default function App() {
                     <p id="workbench-layout-note" className="field-help workbench-layout-note">欄寬比例適用於寬版工作台。標準與並排都可對照縮圖。</p>
                     <label className="checkbox-row"><input type="checkbox" checked={annotationAutoAdvance}
                       onChange={(event) => changeAnnotationAdvance(event.target.checked)} /><span>保存標注後開啟下一張</span></label>
+                    <WorkbenchPersonalization metrics={metrics} />
                     <ShortcutSettings bindings={shortcutBindings} onChange={setShortcutBindings} />
                     <ExternalToolControls manifestId={manifestId} tool={tool} sessionRevision={externalToolSessionRevision} onToolChange={(toolId) => { setTool(toolId); setToolExecutable(""); }}
                       executable={toolExecutable} onExecutableChange={setToolExecutable}

@@ -54,6 +54,17 @@ async function sessionToken(): Promise<string> {
   return (await localSession()).token;
 }
 
+// Prepare before pagehide so closing the host frame needs no async token lookup.
+export async function viewerCleanup() {
+  const [base, token] = await Promise.all([getApiBase(), sessionToken()]);
+  return (manifest: string) => {
+    void fetch(base + "/api/projects/viewer-session/close", {
+      method: "POST", keepalive: true, body: JSON.stringify({ manifest }),
+      headers: { "Content-Type": "application/json", "X-Annotation-Token": token },
+    }).catch(() => {});
+  };
+}
+
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = await sessionToken();
   const base = await getApiBase();
@@ -278,7 +289,9 @@ export const api = {
   pickLocalFile: async (purpose: LocalFilePurpose, defaultPath?: string) => (await request<{ path: string | null }>(
     "/api/pick-file", { method: "POST", body: JSON.stringify({ purpose, default_path: defaultPath }) },
   )).path,
-  manifests: () => request<{ manifests: Manifest[]; resume?: WorkPosition | null }>("/api/manifests"),
+  manifests: () => request<{ manifests: Manifest[]; resume?: WorkPosition | null; annotation_auto_save?: boolean | null }>("/api/manifests"),
+  saveAnnotationAutoSave: (enabled: boolean) => request<{ enabled: boolean }>(
+    "/api/preferences/annotation-auto-save", { method: "POST", keepalive: true, body: JSON.stringify({ enabled }) }),
   rememberWork: (position: WorkPosition) => request<{ saved: true }>(
     `/api/manifests/${encodeURIComponent(position.manifest_id)}/resume`,
     { method: "POST", keepalive: true, body: JSON.stringify(position) }),

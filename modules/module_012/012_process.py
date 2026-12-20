@@ -217,7 +217,8 @@ def execute_logic(params: dict) -> dict:
               len(items), annotated, len(items) - annotated)
 
     # ── 6. 準備 X-AnyLabeling labels / GUI state ──────────────────────────────
-    classes_txt = _cfg.get_classes_path(manifest_id)
+    classes_txt = (Path(manifest["source_config"]["root"]) / "classes.txt"
+                   if manifest.get("source_type") == "cv_review" else _cfg.get_classes_path(manifest_id))
     if labels:
         classes_txt.parent.mkdir(parents=True, exist_ok=True)
         classes_txt.write_text("\n".join(labels), encoding="utf-8")
@@ -239,8 +240,9 @@ def execute_logic(params: dict) -> dict:
         cfg["autorefresh_enabled"] = autorefresh_enabled
         cfg["autorefresh_seconds"] = autorefresh_seconds
         cfg["last_manifest_id"] = manifest_id
-        _cfg.save_config(cfg)
-        _log.info("[012] module_012.json 已儲存: last_manifest_id=%s", manifest_id)
+        if manifest.get("source_type") != "cv_review":
+            _cfg.save_config(cfg)
+            _log.info("[012] module_012.json 已儲存: last_manifest_id=%s", manifest_id)
     except Exception as exc:
         _log.error("[012] module_012.json 儲存失敗: %s", exc)
 

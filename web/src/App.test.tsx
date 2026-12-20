@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => ({
     saveConfidencePreferences: vi.fn(),
   },
   returnToLv: vi.fn(),
+  projectCatalog: vi.fn(() => ({ projects: [] as { id: string; name: string; labels: string[] }[], members: {} as Record<string, string> })),
   openSegmentation: vi.fn(),
   loadImageUrl: vi.fn(),
   loadVersionedImageUrl: vi.fn(),
@@ -64,7 +65,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./api", () => ({
   api: mocks.api, loadImageUrl: mocks.loadImageUrl, loadThumbnailUrl: mocks.loadThumbnailUrl,
   loadVersionedImageUrl: mocks.loadVersionedImageUrl,
-  request: vi.fn((path: string) => Promise.resolve(path === "/api/external-tools" ? { paths: {} } : { has_session: false, active: false })),
+  request: vi.fn((path: string) => Promise.resolve(path === "/api/projects" ? mocks.projectCatalog()
+    : path.endsWith("/recovery") ? { records: [] }
+    : path === "/api/external-tools" ? { paths: {} } : { has_session: false, active: false })),
 }));
 vi.mock("./host", () => ({
   isDesktopHost: () => mocks.desktopHost,
@@ -492,6 +495,7 @@ describe("ANnoTation workflow shell", () => {
 
   it("uses the ordered LV palette instead of global labels even when reopening a batch", async () => {
     layoutFixture();
+    mocks.projectCatalog.mockReturnValue({ projects: [{ id: "p", name: "Test", labels: ["unrelated"] }], members: { demo: "p" } });
     mocks.api.workspace.mockResolvedValue({ ...workspace, lv_handoff_id: "cleanlab_exact", labels: ["person", "bus"] });
     mocks.api.detail.mockResolvedValue({ ...opened, item: { ...itemA, class_source_labels: ["spot", "scratch"] } });
     render(<App />);
@@ -510,6 +514,26 @@ describe("ANnoTation workflow shell", () => {
     render(<App />);
     await screen.findByText(/找不到指定的 LV 批次/);
     expect(mocks.api.workspace).not.toHaveBeenCalled();
+  });
+
+  it("opens a Viewer task in the full workbench and returns only its draft with Cmd+S", async () => {
+    layoutFixture();
+    const annotation = { version: "5.5.0", imagePath: "transport.png", imageData: null, flags: {},
+      imageWidth: 40, imageHeight: 30,
+      shapes: [{ label: "scratch", shape_type: "rectangle" as const, flags: {}, group_id: null,
+        points: [[2, 2], [22, 16]] as [number, number][] }] };
+    const submit = vi.fn();
+    mocks.api.workspace.mockResolvedValue({ ...workspace, total: 1, pending: 0, items: [itemA] });
+    mocks.api.detail.mockResolvedValue({ item: itemA, annotation, revision: savedRevision });
+    render(<App viewer={{ manifest: "demo", item: itemA.item_id, taskId: "e".repeat(32), labels: ["scratch"],
+      annotation, preview: "", saving: false, error: "", submit }} />);
+    expect(await screen.findByText(/儲存並返回 Viewer/)).toBeEnabled();
+    expect(screen.getAllByText(/AI 預標注/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/SAM 遮罩/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("combobox", { name: "目前資料集" })).toBeNull();
+    expect(mocks.api.manifests).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "s", code: "KeyS", metaKey: true });
+    await waitFor(() => expect(submit).toHaveBeenCalledWith(annotation));
   });
 
   it("UI-01B restores a dataset and exposes only the three released workflow views", async () => {

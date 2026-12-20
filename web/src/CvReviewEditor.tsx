@@ -1,80 +1,87 @@
 import { useEffect, useState } from "react";
-import { AnnotationCanvas } from "./AnnotationCanvas";
+import App from "./App";
+import { request, viewerCleanup } from "./api";
+import { loadPreferences } from "./preferences";
 import type { Annotation } from "./types";
-import "./cv-review-editor.css";
+import { prepareViewerResult, type ViewerTask } from "./viewerSession";
 
-type Task = {adding:boolean; taskId:string; url:string; labels:string[]; annotation:Annotation};
-
-const focusCanvas = () => true;
-
-function reply(type:string, payload:object = {}) {
-  window.parent.postMessage({type:"NATIVEAPP_CV_" + type, ...payload}, "*");
+function reply(type: string, payload: object = {}) {
+  window.parent.postMessage({ type: "NATIVEAPP_CV_" + type, ...payload }, "*");
 }
 
-// This view only edits the supplied object. It never opens a dataset or writes to the user's files.
+function encodeImage(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("無法讀取 Viewer 影像。"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+// The shell loads this in a separate frame. Never change the ordinary tab's
+// open project, resume position, or draft when a Viewer task arrives.
 export function CvReviewEditor() {
-  const [task,setTask] = useState<Task | null>(null);
-  const [error,setError] = useState("");
-  const [saving,setSaving] = useState(false);
-  const [label,setLabel] = useState("");
+  const [task, setTask] = useState<ViewerTask | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   useEffect(() => {
-    let url = "";
     let id = "";
-    function receive(event:MessageEvent) {
-      if (event.source !== window.parent || !["null","file://"].includes(event.origin)) return;
+    let manifest = "";
+    let release: ((manifest: string) => void) | undefined;
+    let disposed = false;
+    const close = () => {
+      disposed = true;
+      if (!manifest) return;
+      release?.(manifest);
+      manifest = "";
+    };
+    async function receive(event: MessageEvent) {
+      if (event.source !== window.parent || !["null", "file://"].includes(event.origin)) return;
       const d = event.data;
       if (d?.type === "NATIVEAPP_CV_RETURN_RESULT" && d.taskId === id && !d.ok) {
         setSaving(false);
-        setError(d.error);
+        setError(d.error || "Viewer 未接收結果，請重新儲存。");
       }
-      if (d?.type !== "NATIVEAPP_CV_TASK" || id || !(d.image instanceof Blob) ||
+      if (d?.type !== "NATIVEAPP_CV_TASK" || id || disposed || !(d.image instanceof Blob) ||
           !Array.isArray(d.annotation?.shapes) || !Array.isArray(d.labels) || !/^[a-f0-9]{32}$/.test(d.taskId)) return;
       id = d.taskId;
-      url = URL.createObjectURL(d.image);
-      const incoming = d.annotation.shapes[0]?.label;
-      const labels = [...new Set<string>([incoming,...d.labels].filter(Boolean))];
-      setTask({adding:!incoming,taskId:id,url,labels:labels.length ? labels : ["object"],annotation:d.annotation});
-      reply("TASK_READY",{taskId:id,ok:true});
+      try {
+        const labels = [...new Set<string>([...d.labels, d.annotation.shapes[0]?.label].filter(Boolean))];
+        if (!labels.length) labels.push("object");
+        const [preview, cleanup] = await Promise.all([encodeImage(d.image), viewerCleanup(), loadPreferences()]);
+        release = cleanup;
+        if (disposed) return;
+        const session = await request<{manifest: string; item: string}>("/api/projects/viewer-session", {
+          method: "POST", body: JSON.stringify({ task: id, preview, labels, annotation: d.annotation }),
+        });
+        manifest = session.manifest;
+        if (disposed) return close();
+        setTask({ ...session, taskId: id, preview, annotation: d.annotation, labels });
+        reply("TASK_READY", { taskId: id, ok: true });
+      } catch (e) {
+        if (!disposed) reply("TASK_READY", { taskId: id, ok: false,
+          error: (e as { status?: number })?.status === 404
+            ? "請先保存工作並重新啟動 NativeApp，以載入完整 Annotation 工作台。"
+            : e instanceof Error ? e.message : "無法開啟 Annotation 工作台。" });
+      }
     }
-    window.addEventListener("message",receive);
+    window.addEventListener("message", receive);
+    window.addEventListener("pagehide", close);
     reply("READY");
     return () => {
-      window.removeEventListener("message",receive);
-      if (url) URL.revokeObjectURL(url);
+      window.removeEventListener("message", receive);
+      window.removeEventListener("pagehide", close);
+      close();
     };
-  },[]);
-  function save() {
+  }, []);
+  if (!task) return <main className="boot-screen">正在開啟 Annotation 工作台…</main>;
+  function submit(draft: Annotation) {
     if (!task || saving) return;
-    if (!task.annotation.shapes.length && task.adding) { setError("請先畫框，或取消補標。"); return; }
-    if (!task.annotation.shapes.length && !window.confirm("這次結果沒有物件。要送回空白結果供 Viewer 確認嗎？")) return;
+    const annotation = prepareViewerResult(task.annotation, draft);
+    if (!annotation.shapes.length && !window.confirm("要送回刪除這個物件的結果，供 Viewer 確認嗎？")) return;
     setSaving(true);
-    reply("RETURN",{taskId:task.taskId,annotation:task.annotation});
+    setError("");
+    reply("RETURN", { taskId: task.taskId, annotation });
   }
-  useEffect(() => {
-    function key(e:KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase()==="s") { e.preventDefault(); if (!e.repeat) save(); }
-    }
-    window.addEventListener("keydown",key);
-    return () => window.removeEventListener("keydown",key);
-  });
-  if (!task) return <p role="status">正在接收 Viewer 影像…</p>;
-  return <div className="cv-edit">
-    <div className="cv-edit-head">
-      <strong>{task.annotation.shapes.length} 個物件</strong>
-      <form onSubmit={e=>{
-        e.preventDefault();
-        const value=label.trim();
-        if (!value) return;
-        setTask({...task,labels:[...new Set([...task.labels,value])]});
-        setLabel("");
-      }}>
-        <input value={label} onChange={e=>setLabel(e.target.value)} placeholder="新增類別名稱" aria-label="新增類別名稱" maxLength={255}/>
-        <button disabled={!label.trim()}>加入類別</button>
-      </form>
-      {error && <span role="alert">{error}</span>}
-      <button className="cv-edit-save" disabled={saving} type="button" onClick={save}>儲存並返回 Viewer　⌘S</button>
-    </div>
-    <AnnotationCanvas itemKey={task.taskId} imageUrl={task.url} annotation={task.annotation} labels={task.labels}
-      initialLabel={task.labels[0]} takeInitialFocus={focusCanvas} onChange={annotation=>setTask({...task,annotation})} />
-  </div>;
+  return <App viewer={{ ...task, submit, saving, error }} />;
 }

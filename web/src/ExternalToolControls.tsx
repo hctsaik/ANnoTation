@@ -1,3 +1,4 @@
+import { preferences } from "./preferences";
 import { useEffect, useRef, useState } from "react";
 import { request } from "./api";
 import "./external-tool-controls.css";
@@ -37,7 +38,7 @@ function validScanInterval(seconds: number) {
 
 function loadScanSettings() {
   try {
-    const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
+    const value = JSON.parse(preferences.getItem(SETTINGS_KEY) ?? "{}");
     return { enabled: value.enabled !== false, seconds: validScanInterval(value.seconds) ? Number(value.seconds) : 10 };
   } catch {
     return { enabled: true, seconds: 10 };
@@ -106,7 +107,7 @@ export function ExternalToolControls({
   function changeScanSettings(next: typeof scanSettings) {
     setScanSettings(next);
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      preferences.setItem(SETTINGS_KEY, JSON.stringify(next));
     } catch {
       setNotice("這個工作階段會套用設定。瀏覽器無法保存掃描偏好。");
     }
