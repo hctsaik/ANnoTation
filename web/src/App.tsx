@@ -1,3 +1,4 @@
+import {useDatasetCenter, useDatasetPosition, type DatasetOpen} from "./nativeDataset";
 import { FirstRunPractice } from "./FirstRunPractice";
 import { useWorkPosition } from "./workPosition";
 import { QualityPanel } from "./QualityPanel";
@@ -427,6 +428,7 @@ export default function App() {
     if (!selected) return false;
     if (typeof selected === "string" || !selected.grantId) throw new Error("請從 NativeApp 選取原影像資料夾。");
     await api.renewFolder(manifestId, selected.grantId);
+    setDatasetSource({manifest:manifestId,grant:selected.grantId});
     setWorkspace(old => old?.manifest_id === manifestId ? { ...old, folder_access: "authorized" } : old);
     setError("");
     setNotice("已重新授權原影像資料夾，工作位置與標註已保留。");
@@ -465,17 +467,18 @@ export default function App() {
       if (!active) return;
       position.enabled.current = resume !== undefined;
       // A newly assigned NativeApp/LV batch always takes precedence over an older bookmark.
-      if (resume && resume.manifest_id === found[0]?.manifest_id) {
+      const initial = found.find(m=>m.manifest_id===resume?.manifest_id) ?? found[0];
+      if (resume && resume.manifest_id === initial?.manifest_id) {
         lastImageByManifest.current.set(resume.manifest_id, resume.item_id);
         activeClassByManifest.current.set(resume.manifest_id, resume.label);
         position.latest.current = resume;
         position.remember(resume);
       }
       setManifests(found);
-      if (found[0]) {
+      if (initial) {
         // Hand the pending read to the workspace before clearing the startup guard.
         setOperation("reading");
-        setManifestId(found[0].manifest_id);
+        setManifestId(initial.manifest_id);
       } else {
         setStage("data");
       }
@@ -812,6 +815,49 @@ export default function App() {
   }
 
   const allItems = workspace?.items ?? NO_ITEMS;
+  const [datasetSource,setDatasetSource] = useState<{manifest:string;grant:string}>();
+  const [,setLastDatasetView] = useState("");
+  const pendingSource = useRef<DatasetOpen | null>(null);
+  const [sourceTicket,tickSource] = useState(0);
+  const fromHandoff = new URLSearchParams(window.location.search).has("manifest_id");
+  useDatasetCenter(isNativeAppHost() && !loading, value=>{
+    if (dirty || gestureActive || canvasHandoffBlock || fromHandoff) {
+      if (!value.automatic) setNotice("請先完成目前的標註與交接，再從資料集中心開啟。");
+      return;
+    }
+    pendingSource.current=value;
+    tickSource(n=>n+1);
+  }, !fromHandoff);
+  useEffect(()=>{
+    const incoming=pendingSource.current;
+    if (!incoming || loading || busy) return;
+    pendingSource.current=null;
+    if (dirty || canvasHandoffBlock || fromHandoff) return;
+    const saved=incoming.position;
+    setOperation("reading");
+    void api.connectDataset(incoming.grant.grant_id,saved.manifest).then(async ({manifest_id:id})=>{
+      setManifests((await api.manifests()).manifests);
+      if (saved.item) {
+        lastImageByManifest.current.set(id,saved.item);
+        if (saved.label) activeClassByManifest.current.set(id,saved.label);
+        const v=saved.view;
+        if (v && [v.zoom,v.x,v.y].every(Number.isFinite)) position.remember({
+          manifest_id:id,item_id:saved.item,label:saved.label || "",zoom:v.zoom,x:v.x,y:v.y});
+      }
+      setDatasetSource({manifest:id,grant:incoming.grant.grant_id});
+      if (manifestId===id) await refreshWorkspace(id,false);
+      else activateManifest(id);
+      if (saved.mode==="review" || saved.mode==="explore") setStudioMode(saved.mode);
+      setStage("workspace"); setError("");
+    }).catch(reason=>setError(shortError(reason))).finally(()=>setOperation(null));
+  },[sourceTicket,busy,loading]);
+  const centerIndex=allItems.findIndex(row=>row.item_id===selectedId);
+  useDatasetPosition(datasetSource?.manifest===manifestId ? datasetSource.grant : null,
+    centerIndex>=0 && workspace && workspace.manifest_id===manifestId ? {
+      manifest:manifestId,item:selectedId,name:allItems[centerIndex].name,index:centerIndex+1,
+      total:workspace.total,done:workspace.annotated,mode:studioMode,
+      label:activeClassByManifest.current.get(manifestId) ?? "",view:position.currentView(manifestId,selectedId),
+    }:null);
   const reviewLabels = useMemo(() => stage === "review" || stage === "workspace"
     ? [...new Set([...(workspace?.labels ?? []), ...allItems.flatMap((item) => item.labels ?? [])])].sort()
     : [], [allItems, stage, workspace?.labels]);
@@ -1628,6 +1674,8 @@ export default function App() {
       if (!created) return;
       const result = await api.manifests();
       setManifests(result.manifests);
+      if (sourceMode === "local" && !selectedLvHandoff && typeof sourceFolder !== "string")
+        setDatasetSource({manifest:created.manifest_id, grant:sourceFolder.grantId});
       activateManifest(created.manifest_id);
       setStage("workspace");
       setNotice(sourceMode === "iwisc"
@@ -2725,6 +2773,7 @@ export default function App() {
                     onViewChange={(view, label) => {
                       if (stage === "workspace" && selectedDetailReady) {
                         position.remember({ manifest_id: manifestId, item_id: selectedId, label, ...view });
+                        if (datasetSource?.manifest === manifestId) setLastDatasetView(JSON.stringify([selectedId,label,view]));
                       }
                     }}
                     initialLabel={activeClassByManifest.current.get(manifestId)} onActiveLabelChange={(label) => activeClassByManifest.current.set(manifestId, label)}

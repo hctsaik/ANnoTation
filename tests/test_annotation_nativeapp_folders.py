@@ -183,3 +183,29 @@ def test_auto_restore_exact_folder_after_restart_expiry_and_revocation(tmp_path,
         assert resumed.workspace(mid)["folder_access"] == "renew"
         with pytest.raises(ServiceError):
             SamImage.resolve(resumed, mid, item)
+
+
+def test_dataset_center_move_preserves_ids_sidecars_and_refuses_wrong_root(tmp_path, monkeypatch):
+    from annotation_web.service import ServiceError
+    monkeypatch.setenv("APP_DATA_DIR",str(tmp_path/"work"))
+    root=tmp_path.resolve()/"photos"
+    root.mkdir()
+    Image.new("RGB",(40,42)).save(root/"one.png")
+    grants={"old":{"path":str(root)}}
+    service=AnnotationService(folder_grant_resolver=grants.get)
+    mid=service.connect_dataset({"folder_grant_id":"old"})["manifest_id"]
+    item=service.workspace(mid)["items"][0]["item_id"]
+    service.save_annotation(mid,item,{"shapes":[dict(label="cat",shape_type="rectangle",points=[[2,3],[25,29]])]})
+    saved=(root/"one.json").read_bytes()
+    moved=root.with_name("new")
+    root.rename(moved)
+    grants.clear()
+    grants["new"]={"path":str(moved)}
+    fresh=AnnotationService(folder_grant_resolver=grants.get)
+    with pytest.raises(ServiceError):
+        fresh.connect_dataset({"folder_grant_id":"new","manifest_id":mid})
+    grants["new"]["original_path"]=str(root)
+    assert fresh.connect_dataset({"folder_grant_id":"new","manifest_id":mid})["manifest_id"]==mid
+    assert fresh.workspace(mid)["items"][0]["item_id"]==item
+    assert fresh._authorized_item_path(*fresh._raw_item(mid,item))==moved/"one.png"
+    assert (moved/"one.json").read_bytes()==saved and not root.exists()

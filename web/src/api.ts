@@ -282,6 +282,9 @@ export const api = {
   rememberWork: (position: WorkPosition) => request<{ saved: true }>(
     `/api/manifests/${encodeURIComponent(position.manifest_id)}/resume`,
     { method: "POST", keepalive: true, body: JSON.stringify(position) }),
+  connectDataset: (folder_grant_id: string, manifest_id?: string) =>
+    request<{manifest_id: string}>("/api/sources/local/connect", {
+      method:"POST", body:JSON.stringify({folder_grant_id,manifest_id}) }),
   renewFolder: (manifest: string, grantId: string) => request<{ folder_access: "authorized" }>(
     `/api/manifests/${encodeURIComponent(manifest)}/folder-access`,
     { method: "POST", body: JSON.stringify({ folder_grant_id: grantId }) }),

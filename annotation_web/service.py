@@ -495,6 +495,34 @@ class AnnotationService:
             return "resend"
         return "renew"
 
+    def connect_dataset(self, body: dict) -> dict:
+        if not isinstance(body, dict) or set(body) - {"folder_grant_id","manifest_id"}:
+            raise ServiceError(400, "請從資料集中心開啟。")
+        token = body.get("folder_grant_id")
+        folder, grant = self._redeem_directory_grant(token)
+        if "lv_handoff" in grant:
+            raise ServiceError(403, "交接批次須由原程式開啟。")
+        preferred = body.get("manifest_id")
+        with self._annotation_lock:
+            candidates = manifest_db.list_manifests(self.db_path) if self.db_path.exists() else []
+            locations = {str(folder), grant.get("original_path"), grant.get("previous_path")} - {None}
+            for row in candidates:
+                cfg = row.get("source_config") or {}
+                if row.get("source_type") != "folder" or cfg.get("lv_handoff") or cfg.get("folder_path") not in locations:
+                    continue
+                if preferred and row["manifest_id"] != preferred:
+                    continue
+                if cfg["folder_path"] != str(folder):
+                    try:
+                        manifest_db.reconnect_folder(self.db_path,row["manifest_id"],Path(cfg["folder_path"]),folder)
+                    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                        raise ServiceError(409, "無法確認每張原圖，已保留原工作區。") from exc
+                self._review_grants[folder] = {"folder_grant_id": token}
+                return {"manifest_id":row["manifest_id"]}
+            if preferred:
+                raise ServiceError(409, "資料集與先前工作區不符，請確認原資料夾。")
+        return self.create_dataset({"mode":"local","folder_grant_id":token,"recursive":True})
+
     def renew_folder_access(self, manifest_id: str, body: dict) -> dict:
         manifest = self._manifest(manifest_id)
         folder = (manifest.get("source_config") or {}).get("folder_path")

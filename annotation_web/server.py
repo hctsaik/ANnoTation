@@ -451,6 +451,9 @@ def make_handler(
                         self._require_managed_folder(body, "folder_grant_id")
                     self._json(201, service.create_dataset(body))
                     return
+                if parts == ["api", "sources", "local", "connect"]:
+                    self._json(200, service.connect_dataset(body))
+                    return
                 if parts == ["api", "sources", "local", "preview"]:
                     if "lv_handoff_id" not in body:
                         self._require_managed_folder(body, "folder_grant_id")

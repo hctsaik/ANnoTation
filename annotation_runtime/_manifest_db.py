@@ -71,6 +71,30 @@ def attach_lv_handoff(path, manifest_id, folder_path, scope):
         db.execute("UPDATE manifests SET source_config=? WHERE manifest_id=?", (json.dumps(config), manifest_id))
 
 
+def reconnect_folder(path, manifest_id, old, new):
+    """Change media locations together, without recreating item IDs or touching exports."""
+    with _connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT source_config FROM manifests WHERE manifest_id=? AND source_type='folder'",
+                         (manifest_id,)).fetchone()
+        config = json.loads(row["source_config"]) if row else {}
+        if config.get("folder_path") != str(old) or config.get("lv_handoff"):
+            raise ValueError("Source changed")
+        rows = db.execute("SELECT item_id,payload FROM items WHERE manifest_id=?", (manifest_id,)).fetchall()
+        for row in rows:
+            payload = json.loads(row["payload"])
+            relative = Path(payload["file_path"]).relative_to(old)
+            target = new / relative
+            if ".." in relative.parts or target.resolve(strict=True) != target or not target.is_file():
+                raise ValueError("Source item missing")
+            payload["file_path"] = str(target)
+            db.execute("UPDATE items SET payload=? WHERE item_id=? AND manifest_id=?",
+                       (json.dumps(payload,ensure_ascii=False),row["item_id"],manifest_id))
+        config["folder_path"] = str(new)
+        db.execute("UPDATE manifests SET source_config=? WHERE manifest_id=?",
+                   (json.dumps(config,ensure_ascii=False),manifest_id))
+
+
 def add_manifest_items(path, manifest_id, items):
     rows = [(item["item_id"], manifest_id, json.dumps(item, ensure_ascii=False)) for item in items]
     with _connect(path) as db:
