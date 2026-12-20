@@ -463,10 +463,24 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    api.manifests().then(({ manifests: found, resume }) => {
+    api.manifests().then(async ({ manifests: found, resume }) => {
       if (!active) return;
       position.enabled.current = resume !== undefined;
-      // A newly assigned NativeApp/LV batch always takes precedence over an older bookmark.
+      // Let a verified host selection reattach moved files before requesting old thumbnails.
+      // Older hosts and unregistered datasets still open the local bookmark.
+      if (found.length && isNativeAppHost() && !fromHandoff && !pendingSource.current) {
+        await new Promise<void>(resolve => {
+          const timer = window.setTimeout(resolve, 450);
+          notifySource.current = () => { window.clearTimeout(timer); resolve(); };
+        });
+        if (!active) return;
+        notifySource.current = null;
+      }
+      if (pendingSource.current && !fromHandoff) {
+        setManifests(found);
+        setLoading(false);
+        return;
+      }
       const initial = found.find(m=>m.manifest_id===resume?.manifest_id) ?? found[0];
       if (resume && resume.manifest_id === initial?.manifest_id) {
         lastImageByManifest.current.set(resume.manifest_id, resume.item_id);
@@ -818,14 +832,16 @@ export default function App() {
   const [datasetSource,setDatasetSource] = useState<{manifest:string;grant:string}>();
   const [,setLastDatasetView] = useState("");
   const pendingSource = useRef<DatasetOpen | null>(null);
+  const notifySource = useRef<(() => void) | null>(null);
   const [sourceTicket,tickSource] = useState(0);
   const fromHandoff = new URLSearchParams(window.location.search).has("manifest_id");
-  useDatasetCenter(isNativeAppHost() && !loading, value=>{
+  useDatasetCenter(isNativeAppHost(), value=>{
     if (dirty || gestureActive || canvasHandoffBlock || fromHandoff) {
       if (!value.automatic) setNotice("請先完成目前的標註與交接，再從資料集中心開啟。");
       return;
     }
     pendingSource.current=value;
+    notifySource.current?.();
     tickSource(n=>n+1);
   }, !fromHandoff);
   useEffect(()=>{
