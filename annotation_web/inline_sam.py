@@ -41,10 +41,19 @@ class SamImage:
         folder = (manifest.get("source_config") or {}).get("folder_path")
         grant_id = relative = ""
         if service.folder_grant_resolver is not None:
-            grant = service._review_grants.get(Path(folder)) if folder else None
+            grant = service._folder_grant(manifest)
+            scoped = (manifest.get("source_config") or {}).get("lv_handoff")
+            if scoped and not grant:
+                raise ServiceError(403, "這批影像的授權已失效，請從 VisualLatent 重新送出。")
             if not grant or not grant.get("folder_grant_id"):
                 raise ServiceError(403, "請在 NativeApp 授權影像資料夾後再試。")
-            root, _, _ = service._local_source_settings(grant)
+            if scoped:
+                service._verify_lv_images(manifest, verify_bytes=True)
+                root = Path(folder)
+                if path.parent != root:
+                    raise ServiceError(403, "影像不在交接批次中。")
+            else:
+                root, _, _ = service._local_source_settings(grant)
             if root != Path(folder) or not path.is_relative_to(root):
                 raise ServiceError(403, "影像資料夾授權已變更，請重新選擇。")
             grant_id = grant["folder_grant_id"]

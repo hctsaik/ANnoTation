@@ -232,7 +232,9 @@ def execute_logic(params: dict) -> dict:
         cfg = _cfg.load_config()
         external_tool_paths = dict(cfg.get("external_tool_paths", {}))
         cfg["annotation_tool"] = annotation_tool
-        cfg["annotation_labels"] = labels
+        # LV's ordered palette belongs to this manifest, never to the next dataset.
+        if not (manifest.get("source_config") or {}).get("lv_handoff"):
+            cfg["annotation_labels"] = labels
         cfg["classification_labels"] = classification_labels
         cfg["autorefresh_enabled"] = autorefresh_enabled
         cfg["autorefresh_seconds"] = autorefresh_seconds

@@ -22,7 +22,9 @@ def managed_resolver() -> Callable[[str], dict[str, Any]] | None:
     api = os.environ.get("NATIVEAPP_API", "").rstrip("/")
     opener = build_opener(ProxyHandler({}), _NoRedirects())
 
-    def resolve(grant_id: str) -> dict[str, Any]:
+    token = os.environ.get("NATIVEAPP_INSTANCE_TOKEN", "").strip()
+
+    def call(action: str, payload: dict, headers: dict) -> dict[str, Any]:
         parsed = urlsplit(api)
         if (
             parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
@@ -31,10 +33,9 @@ def managed_resolver() -> Callable[[str], dict[str, Any]] | None:
             raise ValueError("Missing managed NativeApp Host API")
         # The managed Host owns grant validity. Call its public backend endpoint
         # directly so a separately packaged launcher SDK cannot change the payload.
-        payload = {"app_id": app_id, "instance_id": instance_id, "grant_id": grant_id}
         request = Request(
-            f"{api}/host/grants/resolve", data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST",
+            f"{api}/host/grants/{action}", data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", **headers}, method="POST",
         )
         with opener.open(request, timeout=5) as response:
             result = json.loads(response.read(64 * 1024))
@@ -42,4 +43,18 @@ def managed_resolver() -> Callable[[str], dict[str, Any]] | None:
             raise ValueError("Invalid NativeApp Host response")
         return result
 
+    def resolve(grant_id: str) -> dict[str, Any]:
+        payload = {"app_id": app_id, "instance_id": instance_id, "grant_id": grant_id}
+        result = call("resolve", payload, {})
+        if "lv_handoff" in result and any(result.get(key) != value for key, value in payload.items()):
+            raise ValueError("NativeApp returned a grant for another app or instance")
+        return result
+
+    def restore(folder: str, scope: dict | None = None) -> str:
+        result = call("restore", {"path": folder, "lv_handoff": scope},
+                      {"Authorization": "Bearer " + token})
+        return result.get("grant_id", "")
+
+    if token:
+        resolve.restore = restore
     return resolve

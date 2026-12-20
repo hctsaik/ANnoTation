@@ -32,7 +32,7 @@ from uuid import uuid4
 from PIL import Image, ImageOps
 
 from annotation_runtime import data_root
-from annotation_runtime import _manifest_db as manifest_db
+from annotation_runtime import _manifest_db as manifest_db, lv_handoff
 from annotation_runtime.external_systems import sync_host_external_systems
 from domain.image_coordinates import jpeg_coordinates, oriented_annotation, oriented_prediction_image
 from domain.integrations.configuration import normalize_result_delivery_config
@@ -369,8 +369,10 @@ class AnnotationService:
             os.environ["APP_DATA_DIR"] = str(Path(app_data_dir).expanduser().resolve())
         self.data_dir = data_root()
         self.db_path = self.data_dir / "db" / "annotation-standalone-v1.sqlite"
+        self._lv_handoff_lock = threading.Lock()
         self.folder_grant_resolver = folder_grant_resolver
         # NativeApp grants are session credentials. Never persist them in a manifest.
+        self._scoped_grants: dict[Path, dict[str, str]] = {}
         self._review_grants: dict[Path, dict[str, str]] = {}
         self.repo_root = Path(__file__).resolve().parents[1]
         self.external_tools = ExternalToolWorkflow(self.data_dir, self.repo_root, self._sync_external_after_exit)
@@ -450,22 +452,54 @@ class AnnotationService:
                 raise ServiceError(409, "無法記住工作位置，請檢查磁碟空間。") from exc
         return {"saved": True}
 
-    def folder_access(self, manifest: dict) -> str:
-        folder = (manifest.get("source_config") or {}).get("folder_path")
-        if self.folder_grant_resolver is None or not folder:
-            return "local"
-        grant = self._review_grants.get(Path(folder))
-        if grant and grant.get("folder_grant_id"):
+    def _folder_grant(self, manifest: dict) -> dict | None:
+        source = manifest.get("source_config") or {}
+        folder, scope = source.get("folder_path"), source.get("lv_handoff")
+        if not folder or self.folder_grant_resolver is None:
+            return None
+        path = Path(folder)
+        cache = self._scoped_grants if scope else self._review_grants
+        grant = cache.get(path, {})
+        if not scope and "lv_handoff_id" in grant:
+            return grant  # legacy handoff still checked by _local_source_settings
+
+        def valid(candidate):
             try:
-                if self._local_source_settings(grant)[0] == Path(folder):
-                    return "authorized"
+                root, record = self._redeem_directory_grant(candidate)
+                return root == path and record.get("lv_handoff") == scope
             except ServiceError:
+                return False
+
+        if grant and valid(grant.get("folder_grant_id")):
+            return grant
+        restore = getattr(self.folder_grant_resolver, "restore", None)
+        if restore:
+            try:
+                fresh = restore(str(path), scope)
+                if valid(fresh):
+                    cache[path] = {"folder_grant_id": fresh}
+                    return cache[path]
+            except (OSError, RuntimeError, ValueError):
                 pass
+        return None
+
+    def folder_access(self, manifest: dict) -> str:
+        source = manifest.get("source_config") or {}
+        if self.folder_grant_resolver is None or not source.get("folder_path"):
+            return "local"
+        grant = self._folder_grant(manifest)
+        if grant and grant.get("folder_grant_id"):
+            return "authorized"
+        if source.get("lv_handoff"):
+            # A new general-purpose grant must never replace a scoped transfer.
+            return "resend"
         return "renew"
 
     def renew_folder_access(self, manifest_id: str, body: dict) -> dict:
         manifest = self._manifest(manifest_id)
         folder = (manifest.get("source_config") or {}).get("folder_path")
+        if (manifest.get("source_config") or {}).get("lv_handoff"):
+            raise ServiceError(403, "請從 VisualLatent 重新送出這批影像。")
         if not folder or self.folder_grant_resolver is None or set(body) != {"folder_grant_id"}:
             raise ServiceError(400, "請用 NativeApp 選取原影像資料夾。")
         root, _, _ = self._local_source_settings(body)
@@ -748,6 +782,8 @@ class AnnotationService:
         path = Path(raw).expanduser().resolve()
         source = manifest.get("source_config") or {}
         root_value = source.get("folder_path") or source.get("root")
+        if source.get("lv_handoff") and (path != Path(raw) or path.parent != Path(str(root_value))):
+            raise ServiceError(403, "LV 交接影像不在原授權範圍。")
         if root_value:
             root = Path(root_value).expanduser().resolve()
             try:
@@ -787,6 +823,8 @@ class AnnotationService:
         if not isinstance(root_value, str) or not root_value:
             return []
         root = Path(root_value).expanduser().resolve()
+        if scope := source.get("lv_handoff"):
+            return lv_handoff.class_options(root, scope)
         folder = image.parent
         if folder.name.lower() == "images" and folder.parent.is_relative_to(root):
             folder = folder.parent
@@ -843,8 +881,15 @@ class AnnotationService:
             if require_grant and self.folder_grant_resolver is not None:
                 raise ServiceError(403, "請使用 NativeApp 選擇資料夾並授權存取。")
             return params.get(path_field)
-        grant = params[grant_field]
-        if not isinstance(grant, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", grant) or params.get(path_field):
+        if params.get(path_field):
+            raise ServiceError(400, "資料夾授權格式不正確，請重新選擇。")
+        path, result = self._redeem_directory_grant(params[grant_field])
+        if "lv_handoff" in result:
+            raise ServiceError(403, "這個資料夾授權只適用於指定的 LV 標註交接。")
+        return str(path)
+
+    def _redeem_directory_grant(self, grant: Any) -> tuple[Path, dict]:
+        if not isinstance(grant, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", grant):
             raise ServiceError(400, "資料夾授權格式不正確，請重新選擇。")
         if self.folder_grant_resolver is None:
             raise ServiceError(403, "這個工作階段無法使用 NativeApp 資料夾授權。")
@@ -856,7 +901,7 @@ class AnnotationService:
             path = Path(value)
             if path.resolve(strict=True) != path or not path.is_dir():
                 raise ValueError("Folder grant no longer points to a directory")
-            return str(path)
+            return path, result
         except (OSError, RuntimeError, ValueError, ImportError) as exc:
             raise ServiceError(403, "無法驗證資料夾授權。請回到 NativeApp 重新選擇資料夾。") from exc
 
@@ -937,6 +982,60 @@ class AnnotationService:
                 "count": row["n_total"] if isinstance(row.get("n_total"), int) else None,
             })
         return sorted(result, key=lambda entry: entry["created_at"], reverse=True)
+
+    def open_lv_handoff(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Redeem a host-scoped grant and select the exact staged LV dataset."""
+        handoff_id = params.get("handoff_id")
+        if set(params) != {"handoff_id", "folder_grant_id"} or not isinstance(handoff_id, str) or not lv_handoff.HANDOFF_ID.fullmatch(handoff_id):
+            raise ServiceError(400, "LV 交接批次識別或資料夾授權格式不正確。")
+        folder, grant = self._redeem_directory_grant(params["folder_grant_id"])
+        try:
+            scope = lv_handoff.authorized_scope(grant.get("lv_handoff"), handoff_id)
+        except ValueError as exc:
+            raise ServiceError(403, "資料夾授權不適用於指定的 LV 交接批次。") from exc
+        with self._lv_handoff_lock:
+            try:
+                images = lv_handoff.staged_images(folder, scope)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ServiceError(409, "LV 交接的影像名稱或內容已變更。請回 LV 重新送出這批影像。") from exc
+            if self.db_path.is_symlink() or self.db_path.parent.resolve() != self.db_path.parent:
+                raise ServiceError(403, "標註資料庫位置不安全。")
+            self._scoped_grants[folder] = {"folder_grant_id": params["folder_grant_id"]}
+            paths = {str(image) for image in images}
+            manifests = manifest_db.list_manifests(self.db_path) if self.db_path.is_file() else []
+            for row in manifests:
+                config = row.get("source_config") or {}
+                if row.get("source_type") != "folder" or config.get("folder_path") != str(folder):
+                    continue
+                bound = config.get("lv_handoff")
+                if bound is not None and bound != scope:
+                    raise ServiceError(409, "既有工作區的授權與這批 LV 影像不符。")
+                items = manifest_db.get_manifest_items(self.db_path, row["manifest_id"])
+                if len(items) == len(paths) and {item.get("file_path") for item in items} == paths:
+                    if bound is None:
+                        manifest_db.attach_lv_handoff(self.db_path, row["manifest_id"], str(folder), scope)
+                    return {"handoff_id": handoff_id, "manifest_id": row["manifest_id"], "name": row["name"],
+                            "item_count": len(images), "reused": True}
+                if bound is not None:
+                    raise ServiceError(409, "既有工作區的影像清單與這批 LV 影像不符。")
+            try:
+                items = []
+                for image in images:
+                    with os.fdopen(os.open(image, lv_handoff.IMAGE_OPEN_FLAGS), "rb") as stream, Image.open(stream) as picture:
+                        items.append({
+                            "item_id": uuid4().hex, "file_path": str(image), "width": picture.width,
+                            "height": picture.height, "file_hash": None, "metadata": {},
+                        })
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise ServiceError(422, "LV 交接內有無法讀取的影像。請回 LV 檢查並重新送出。") from exc
+            manifest_id = uuid4().hex
+            name = f"LV 標註交接 · {handoff_id}"
+            manifest_db.create_manifest(
+                self.db_path, manifest_id, name, "folder",
+                {"folder_path": str(folder), "recursive": False, "lv_handoff": scope}, items=items,
+            )
+            return {"handoff_id": handoff_id, "manifest_id": manifest_id, "name": name,
+                    "item_count": len(images), "reused": False}
 
     def create_dataset(self, params: dict[str, Any]) -> dict[str, Any]:
         mode = params.get("mode", "local")
@@ -1543,8 +1642,21 @@ class AnnotationService:
             annotations[item_id] = source
         return annotations, errors
 
+    @staticmethod
+    def _verify_lv_images(manifest: dict, *, verify_bytes: bool) -> None:
+        source = manifest.get("source_config") or {}
+        if scope := source.get("lv_handoff"):
+            try:
+                lv_handoff.staged_images(Path(source["folder_path"]), scope, verify_bytes=verify_bytes)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ServiceError(409, "LV 交接影像已變更，請重新送出。") from exc
+
     def workspace(self, manifest_id: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         manifest = self._manifest(manifest_id)
+        self._verify_lv_images(manifest, verify_bytes=False)
+        source = manifest.get("source_config") or {}
+        scope = source.get("lv_handoff")
+        batch_labels = lv_handoff.class_options(Path(source["folder_path"]), scope) if scope else []
         cfg = self._process("012")._cfg
         saved = cfg.load_config()
         values = settings or {}
@@ -1552,7 +1664,7 @@ class AnnotationService:
             {
                 "manifest_id": manifest_id,
                 "annotation_tool": values.get("annotation_tool", saved.get("annotation_tool", "x-anylabeling")),
-                "labels": values.get("labels", saved.get("annotation_labels", [])),
+                "labels": batch_labels or values.get("labels", saved.get("annotation_labels", [])),
                 "classification_labels": values.get(
                     "classification_labels", saved.get("classification_labels", [])
                 ),
@@ -1605,6 +1717,7 @@ class AnnotationService:
         annotated = sum(item["has_annotation"] for item in items)
         return {
             "manifest_id": manifest_id,
+            "lv_handoff_id": (scope or {}).get("handoff_id"),
             "manifest_name": result.get("manifest_name", manifest_id),
             "folder_access": self.folder_access(manifest),
             "total": len(items),
@@ -1967,6 +2080,7 @@ class AnnotationService:
         manifest, item = self._raw_item(manifest_id, item_id)
         with self._annotation_lock:
             self._require_open_iwisc_task(manifest)
+            self._verify_lv_images(manifest, verify_bytes=True)
             path = self._local_item_path(manifest, item)
             annotation_path = path.with_suffix(".json")
 
@@ -1982,6 +2096,12 @@ class AnnotationService:
                 raise ServiceError(400, "Annotation must contain a valid shapes list")
             if any(not isinstance(shape, dict) for shape in shapes):
                 raise ServiceError(400, "Each annotation shape must be an object")
+            if (manifest.get("source_config") or {}).get("lv_handoff"):
+                allowed = set(self._canvas_source_labels(manifest, path))
+                for index, shape in enumerate(shapes, 1):
+                    label = shape.get("label")
+                    if allowed and (not isinstance(label, str) or label not in allowed):
+                        raise ServiceError(422, f"第 {index} 個物件的類別不在這批 LV 清單中，請重新選擇類別再儲存。")
             size = _annotation_size(path)
             existing = self._read_annotation_source(path)
             previous = self._check_source_geometry(path, existing, size)["shapes"]
@@ -2114,7 +2234,7 @@ class AnnotationService:
         self._require_open_iwisc_task(manifest)
         if self.folder_grant_resolver is not None and manifest.get("source_type") == "folder":
             folder = (manifest.get("source_config") or {}).get("folder_path")
-            grant = self._review_grants.get(Path(folder)) if folder else None
+            grant = self._folder_grant(manifest)
             if not grant:
                 raise ServiceError(403, "請先用 NativeApp 重新選擇影像資料夾並授權。")
             try:
@@ -3044,7 +3164,7 @@ class AnnotationService:
         path = self._local_item_path(manifest, item)
         if self.folder_grant_resolver is not None:
             folder = (manifest.get("source_config") or {}).get("folder_path")
-            grant = self._review_grants.get(Path(folder)) if folder else None
+            grant = self._folder_grant(manifest)
             if not grant:
                 raise ServiceError(403, "請在 NativeApp 授權影像資料夾後再試。")
             root, _, _ = self._local_source_settings(grant)

@@ -37,7 +37,7 @@ import { UnifiedAssetQueue } from "./UnifiedAssetQueue";
 import { VideoTrackingPanel } from "./VideoTrackingPanel";
 import { api, loadVersionedImageUrl } from "./api";
 import { ImagePrefetch } from "./imagePrefetch";
-import { isDesktopHost, isNativeAppHost, pickExecutable, type DirectorySelection } from "./host";
+import { isDesktopHost, isNativeAppHost, pickExecutable, returnToLv, type DirectorySelection } from "./host";
 import { filterItems } from "./annotationModel";
 import { downloadAnalysisCsv } from "./analysisCsv";
 import { analyzeDataset, EMPTY_ANALYSIS_FILTERS, type AnalysisFilters } from "./datasetAnalysisModel";
@@ -220,6 +220,10 @@ export default function App() {
   const [manifestId, setManifestId] = useState("");
   const [lockedLabels, setLockedLabels] = useState<ReadonlySet<string>>(() => new Set());
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [requestedManifest] = useState(() => isNativeAppHost()
+    ? new URLSearchParams(window.location.search).get("manifest_id") : null);
+  const assignedLvHandoff = requestedManifest === manifestId && workspace?.manifest_id === manifestId
+    ? workspace.lv_handoff_id : null;
   const [stage, setStage] = useState<Stage>("workspace");
   const [analysisVisited, setAnalysisVisited] = useState(false);
   const [analysisPanel, setAnalysisPanel] = useState<"samples" | "report">("samples");
@@ -465,18 +469,20 @@ export default function App() {
       if (!active) return;
       position.enabled.current = resume !== undefined;
       // A newly assigned NativeApp/LV batch always takes precedence over an older bookmark.
-      if (resume && resume.manifest_id === found[0]?.manifest_id) {
+      const initial = requestedManifest === null ? found[0] : found.find(m => m.manifest_id === requestedManifest);
+      if (resume && resume.manifest_id === initial?.manifest_id) {
         lastImageByManifest.current.set(resume.manifest_id, resume.item_id);
         activeClassByManifest.current.set(resume.manifest_id, resume.label);
         position.latest.current = resume;
         position.remember(resume);
       }
       setManifests(found);
-      if (found[0]) {
+      if (initial) {
         // Hand the pending read to the workspace before clearing the startup guard.
         setOperation("reading");
-        setManifestId(found[0].manifest_id);
+        setManifestId(initial.manifest_id);
       } else {
+        if (requestedManifest !== null) setError("找不到指定的 LV 批次，請回 LV 重新開啟。");
         setStage("data");
       }
       setLoading(false);
@@ -921,6 +927,8 @@ export default function App() {
   const classSourceLabels = selectedDetailReady ? detail?.item.class_source_labels : undefined;
   const canvasFolder = currentItem ? currentItem.relative_folder ?? "" : null;
   const canvasLabels = useMemo(() => {
+    // LV resolves class IDs by index in the batch's ordered palette.
+    if (workspace?.lv_handoff_id && classSourceLabels?.length) return classSourceLabels;
     if (workspace?.labels.length) return workspace.labels;
     if (classSourceLabels?.length) return classSourceLabels;
     if (canvasFolder === null) return [];
@@ -928,7 +936,7 @@ export default function App() {
     siblings.sort((left, right) => left.name.localeCompare(right.name));
     const labels = siblings.flatMap((item) => item.shapes?.map((shape) => shape.label) ?? item.labels ?? []);
     return [...new Set(labels.filter((label) => typeof label === "string" && label.trim()))];
-  }, [allItems, canvasFolder, classSourceLabels, workspace?.labels]);
+  }, [allItems, canvasFolder, classSourceLabels, workspace?.labels, workspace?.lv_handoff_id]);
   const imageCount = workspace?.total ?? currentManifest?.item_count ?? 0;
   const approvedCount = allItems.filter((item) => item.review_status === "approved").length;
   const approvedInScope = analysisSlice ? scopedItems.filter((item) => item.review_status === "approved").length : approvedCount;
@@ -1035,7 +1043,7 @@ export default function App() {
           return;
         }
         if (command === "save") {
-          if (dirty && !busy && !linkedTaskCompleted) saveFromEditor();
+          if ((dirty || assignedLvHandoff) && !busy && !linkedTaskCompleted && !annotationReadOnly) saveFromEditor();
           return;
         }
         if (command === "saveAndAdvance") {
@@ -1260,13 +1268,26 @@ export default function App() {
   }
 
   async function saveInPlace(automatic: boolean) {
-    if (!dirty || busy || annotationSaveInFlight.current) return;
+    // Debounced saves must not interrupt editing. Explicit save can also retry
+    // delivery after the annotation was already persisted.
+    const destination = !automatic && stage === "workspace" && selectedDetailReady ? assignedLvHandoff : null;
+    if ((!dirty && !destination) || busy || annotationSaveInFlight.current) return;
     const session = annotationSession.current;
     annotationSaveInFlight.current = true;
     setSavingInPlace(true);
     setError("");
     try {
       const saved = await persistCurrentAnnotation({ showNotice: !automatic });
+      if (saved && destination && annotationSession.current === session) {
+        try {
+          await returnToLv(destination, manifestId);
+        } catch (reason) {
+          if (annotationSession.current === session) {
+            setError(`標注已保存，LV 尚未讀回。請重試返回 LV。 ${shortError(reason)}`);
+          }
+        }
+        return;
+      }
       const queued = advanceAfterSave.current;
       if (saved && queued && queued.item === selectedId && queued.next === nextItem?.item_id &&
           queued.revision === annotationEditRevision.current && annotationSession.current === session) {
@@ -1978,7 +1999,7 @@ export default function App() {
       return;
     }
     if (!nextItem) {
-      if (dirty) void saveInPlace(false);
+      if (dirty || assignedLvHandoff) void saveInPlace(false);
       else setNotice("已是目前清單最後一張。");
       return;
     }
@@ -1986,7 +2007,7 @@ export default function App() {
   }
 
   function saveFromEditor() {
-    if (stage !== "workspace" || !annotationAutoAdvance || !nextItem) {
+    if (assignedLvHandoff || stage !== "workspace" || !annotationAutoAdvance || !nextItem) {
       void saveInPlace(false);
       return;
     }
@@ -2271,6 +2292,8 @@ export default function App() {
               <span><strong>{allItems.filter((item) => item.has_classification).length.toLocaleString()}</strong> 張已分類</span>
             </div>}
           </div><div className="workbench-actions">
+            {stage === "workspace" && workspace?.folder_access === "resend" &&
+              <span role="status">請從 VisualLatent 重新送出這批影像以恢復 SAM 授權</span>}
             {stage === "workspace" && workspace?.folder_access === "renew" && <button className="grant-renew" type="button"
               disabled={busy || directoryPicker.pending} title="本機 SAM 需要原影像資料夾的存取權，重新授權會保留現有標註"
               onClick={() => void renewFolder().catch(reason => setError(shortError(reason)))}>重新授權資料夾</button>}
@@ -2681,7 +2704,7 @@ export default function App() {
                           onChange={(event) => changeAnnotationAutoSave(event.target.checked)} />
                         <span>自動保存</span>
                       </label>
-                      <button className={stage === "workspace" && nextItem ? "quiet-button save-only" : "primary-button compact-button"} {...shortcuts.button("save", "保存標注")} onClick={saveFromEditor} disabled={!dirty || busy || annotationReadOnly} type="button" aria-label="保存標注">保存<span className="save-long">標注</span></button>
+                      <button className={stage === "workspace" && nextItem ? "quiet-button save-only" : "primary-button compact-button"} {...shortcuts.button("save", "保存標注")} onClick={saveFromEditor} disabled={(!dirty && !assignedLvHandoff) || busy || annotationReadOnly || !selectedDetailReady} type="button" aria-label={assignedLvHandoff ? "保存並返回 LV" : "保存標注"}>{assignedLvHandoff ? (dirty ? "保存並返回 LV" : "返回 LV") : <>保存<span className="save-long">標注</span></>}</button>
                       {stage === "workspace" && nextItem && <button className="primary-button flow-next" type="button"
                         aria-keyshortcuts="Enter" title="保存並開啟下一張 · Enter"
                         disabled={busy || !selectedDetailReady || !!saveConflict || annotationReadOnly || segmentationActive || !!currentModelOverlay?.review}

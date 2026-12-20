@@ -382,6 +382,9 @@ def make_handler(
                     self._json(201, store(query.get("filename", [""])[0], self.rfile.read, content_length))
                     return
                 body = self._read_json()
+                if parts == ["api", "handoffs", "lv", "open"]:
+                    self._json(200, service.open_lv_handoff(body))
+                    return
                 if len(parts)>=7 and parts[:2]==["api","manifests"] and parts[3]=="items" and parts[5]=="extensions":
                     if parts[6:]==["preview"]:
                         self._json(200,trials.create(parts[2],parts[4],body))

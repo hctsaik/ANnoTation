@@ -48,6 +48,7 @@ const mocks = vi.hoisted(() => ({
     confidencePreferences: vi.fn(),
     saveConfidencePreferences: vi.fn(),
   },
+  returnToLv: vi.fn(),
   openSegmentation: vi.fn(),
   loadImageUrl: vi.fn(),
   loadVersionedImageUrl: vi.fn(),
@@ -68,6 +69,7 @@ vi.mock("./api", () => ({
 vi.mock("./host", () => ({
   isDesktopHost: () => mocks.desktopHost,
   isNativeAppHost: () => mocks.nativeAppHost,
+  returnToLv: mocks.returnToLv,
   supportsNativeFolderPicker: () => mocks.desktopHost || mocks.nativeAppHost,
   pickDirectory: mocks.pickDirectory,
   pickExecutable: mocks.pickExecutable,
@@ -458,6 +460,56 @@ describe("ANnoTation workflow shell", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+  });
+
+  it("opens the assigned LV manifest ahead of newer entries and returns only after a successful write", async () => {
+    nativeParent("null");
+    const previous = location.href;
+    history.replaceState(null, "", "?manifest_id=demo");
+    onTestFinished(() => history.replaceState(null, "", previous));
+    mocks.api.manifests.mockResolvedValue({ manifests: [{ ...manifest, manifest_id: "other" }, manifest] });
+    mocks.api.workspace.mockResolvedValue({ ...workspace, lv_handoff_id: "cleanlab_exact", labels: ["scratch", "dent"] });
+    mocks.api.detail.mockResolvedValueOnce(opened);
+    mocks.returnToLv.mockRejectedValueOnce(new Error("timeout")).mockResolvedValue(undefined);
+    mocks.api.saveAnnotation.mockRejectedValueOnce(new Error("disk full"))
+      .mockResolvedValue({ saved: true, shape_count: 1, revision: savedRevision });
+    render(<App />);
+    const label = await screen.findByLabelText("第 1 個框選類別");
+    expect(mocks.api.workspace.mock.calls[0][0]).toBe("demo");
+    fireEvent.change(label, { target: { value: "dent" } });
+    fireEvent.click(screen.getByRole("button", { name: "選取第 1 個框選" }));
+    const save = screen.getByRole("button", { name: "保存並返回 LV" });
+    fireEvent.click(save);
+    await screen.findByText(/disk full/);
+    expect(mocks.returnToLv).not.toHaveBeenCalled();
+    fireEvent.click(save);
+    await screen.findByText(/LV 尚未讀回/);
+    expect(mocks.returnToLv).toHaveBeenCalledWith("cleanlab_exact", "demo");
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.returnToLv).toHaveBeenCalledTimes(2));
+    expect(mocks.api.saveAnnotation).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the ordered LV palette instead of global labels even when reopening a batch", async () => {
+    layoutFixture();
+    mocks.api.workspace.mockResolvedValue({ ...workspace, lv_handoff_id: "cleanlab_exact", labels: ["person", "bus"] });
+    mocks.api.detail.mockResolvedValue({ ...opened, item: { ...itemA, class_source_labels: ["spot", "scratch"] } });
+    render(<App />);
+    const picker = await screen.findByRole("combobox", { name: "目前類別" });
+    expect(within(picker).getAllByRole("option").map(o => o.textContent)).toEqual(["spot", "scratch"]);
+    expect(picker).toHaveValue("spot");
+    expect(screen.queryByRole("button", { name: "快速套用 person" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "快速套用 scratch" })).toBeVisible();
+  });
+
+  it("does not silently open the latest dataset for a missing NativeApp manifest", async () => {
+    nativeParent("null");
+    const previous = location.href;
+    history.replaceState(null, "", "?manifest_id=gone");
+    onTestFinished(() => history.replaceState(null, "", previous));
+    render(<App />);
+    await screen.findByText(/找不到指定的 LV 批次/);
+    expect(mocks.api.workspace).not.toHaveBeenCalled();
   });
 
   it("UI-01B restores a dataset and exposes only the three released workflow views", async () => {
