@@ -211,3 +211,26 @@ def test_que03b_lv(tmp_path,monkeypatch):
     spec.rename(target)
     spec.symlink_to(target)
     assert query()["source"]["disabled"]
+
+
+def test_mixed_mining_groups_dedup_and_unknown(tmp_path):
+    from PIL import Image
+    sources, records = {}, {}
+    for i, tone in enumerate((40, 40, 44, 90, 140, 200)):
+        path = tmp_path / f"{i}.png"
+        Image.new("L", (12, 12), tone).save(path)
+        sources[str(i)] = dict(path=path, image_revision="img")
+        if i < 4:
+            records[str(i)] = run_record(item_id=str(i))
+    records["4"] = run_record(item_id="4", candidates=[], status="empty")
+    body = dict(kind="mixed", run_id="r", limit=5, deduplicate=True, **RULE)
+    sq.validate(body)
+    result = sq.mixed(body, sources, records, {}, [], None, None)
+    assert [r["item_id"] for r in result["matches"]] == ["0", "3", "4"]
+    assert result["source"]["counts"] == [2, 0, 0, 0, 1]
+    assert result["source"]["duplicates"] == 2
+    assert result["unavailable"][0]["item_id"] == "5"
+    assert sq.mixed(dict(body, operator="gte"), sources, records, {}, [], None, None)["total"] == 1
+    for bad in (dict(limit=0), dict(limit=2001), dict(compare_run_id="r"), dict(upper=.8)):
+        with pytest.raises(ValueError):
+            sq.validate(dict(body, **bad))

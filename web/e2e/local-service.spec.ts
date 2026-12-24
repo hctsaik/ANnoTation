@@ -4095,3 +4095,151 @@ with svc.prediction_runs.connection() as db:
   await expect(page.getByText("退出佇列")).toHaveCount(0);
   expect(await snapshot()).toEqual(before);
 });
+
+test("Workbench lab: quick keys, scan tiles, snapshot, batch mask review and restore",async({page})=>{
+  test.setTimeout(135000);
+  await stopLocalService();
+  temporaryRoot=await mkdtemp(join(tmpdir(),"annotation-lab-"));
+  temporaryRoots.push(temporaryRoot);
+  appDataDir=join(temporaryRoot,"state");
+  sourceDir=join(temporaryRoot,"images");
+  await mkdir(sourceDir);
+  const png=execFileSync(process.env.ANNOTATION_PYTHON??"python3",["-c",`
+from PIL import Image,ImageDraw
+import sys,io,base64
+img=Image.new("RGB",(1920,1080),"#163047")
+ImageDraw.Draw(img).ellipse((440,300,739,599),fill="#fdb243")
+img.save(sys.argv[1]+"/a.png")
+img.save(sys.argv[1]+"/b.png")
+m=Image.new("L",(300,300))
+ImageDraw.Draw(m).ellipse((0,0,299,299),fill=255)
+f=io.BytesIO()
+m.save(f,format="PNG")
+print(base64.b64encode(f.getvalue()).decode())
+`,sourceDir],{encoding:"utf8"}).trim();
+  const file=join(sourceDir,"a.json");
+  const initial=JSON.stringify({imageWidth:1920,imageHeight:1080,imagePath:"a.png",imageData:null,flags:{},
+    shapes:[{label:"spot",shape_type:"rectangle",points:[[430,290],[750,610]],flags:{}}]});
+  await writeFile(file,initial);
+  const real=process.env.ANNOTATION_E2E_REAL_SAM==="1";
+  if(!real)await page.route("**/sam/proposals",route=>route.fulfill({json:{...route.request().postDataJSON(),proposal_id:"lab-1",provider:"offline",mask_patch:{x:440,y:300,width:300,height:300,png_base64:png}}}));
+  await openFirstItem(page);
+  const button=(name:string)=>page.getByRole("button",{name,exact:true});
+  const canvas=page.getByLabel("圖片與標注框",{exact:true});
+  await button("快標").click();
+  await canvas.press("q");
+  await expect(page.getByLabel("原始影像",{exact:true})).toBeVisible();
+  await page.keyboard.press("q");
+  await canvas.press("ArrowDown");
+  await expect(page.locator(".image-header")).toContainText("b.png");
+  await canvas.press("ArrowUp");
+  await expect(page.locator(".image-header")).toContainText("a.png");
+  await button("逐區").click();
+  await button("下一區").click();
+  await button("逐區").click();
+  if(process.env.ANNOTATION_LAB_SHOTS)await page.screenshot({path:join(process.env.ANNOTATION_LAB_SHOTS,"canvas.png")});
+  await button("工具箱").click();
+  const modal=page.getByRole("dialog",{name:"標註工具箱"});
+  await modal.getByRole("button",{name:"版本與健檢"}).click();
+  await modal.getByLabel("版本名稱").fill("before");
+  await button("建立快照").click();
+  await expect(modal.getByText(/已建立快照/)).toBeVisible();
+  await button("批次 SAM").click();
+  await button("預覽前 2 張").click();
+  await expect(modal.getByText(/預覽結束/)).toBeVisible({timeout:95000});
+  await expect(modal.locator("article").first()).toContainText("spot");
+  await expect(modal.locator("article input").first()).toBeEnabled();
+  expect(await readFile(file,"utf8")).toBe(initial);
+  await modal.locator("article input").first().check();
+  if(process.env.ANNOTATION_LAB_SHOTS)await page.screenshot({path:join(process.env.ANNOTATION_LAB_SHOTS,"lab.png")});
+  await button("採用 1 張…").click();
+  await button("確認儲存").click();
+  await expect(modal.getByText(/已儲存 1 張/)).toBeVisible();
+  expect(JSON.parse(await readFile(file,"utf8")).shapes[0].shape_type).toBe("mask");
+  await button("版本與健檢").click();
+  await expect(modal.getByLabel("原版本").locator("option")).toHaveCount(2);
+  await modal.getByLabel("原版本").selectOption({index:1});
+  await button("比對版本").click();
+  await button("對照").click();
+  await expect(modal.locator(".lab-pair svg")).toHaveCount(2);
+  await button("還原…").click();
+  await button("確認還原 1 張").click();
+  await expect(modal.getByText(/已還原 1 張/)).toBeVisible();
+  expect(JSON.parse(await readFile(file,"utf8")).shapes[0].shape_type).toBe("rectangle");
+  await button("關閉標註工具箱").click();
+});
+
+test("Workbench lab: custom Python batch, saved recipe, comparison and near-alarm review",async({page})=>{
+  await stopLocalService();
+  await openExtensionStudio(page,true);
+  const file=join(sourceDir,"a.json"),before=await readFile(file,"utf8");
+  const script=join(temporaryRoot,"detector.py");
+  await writeFile(script,`import json, sys
+score=.8 if sys.argv[sys.argv.index("--image")+1].endswith("a.png") else .56
+print(json.dumps(dict(candidate_floor=.25,all_classes=True,postprocess_matches=True,coverage="complete",
+    predictions=[dict(label="scratch",score=score,points=[[5,6],[9,10]])])))`);
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  const panel=page.getByRole("region",{name:"AI 預標注"});
+  await panel.getByLabel("模型來源").selectOption("python");
+  await panel.getByLabel("Python 腳本路徑").fill(script);
+  await panel.getByLabel("我信任這個本機腳本並允許執行").check();
+  const button=(name:string)=>page.getByRole("button",{name,exact:true});
+  await button("工具箱").click();
+  const lab=page.getByRole("dialog",{name:"標註工具箱"});
+  await lab.getByLabel("使用 AI 預框").check();
+  await lab.getByLabel("SAM 精修").uncheck();
+  await lab.getByLabel("流程名稱").fill("inspect");
+  await button("儲存流程").click();
+  await expect(lab.getByText(/流程已儲存/)).toBeVisible();
+  await button("預覽前 2 張").click();
+  await expect(lab.getByText(/預覽結束/)).toBeVisible({timeout:20000});
+  await expect(lab.locator("article input:enabled")).toHaveCount(2);
+  await button("模型對照").click();
+  await expect(lab.getByLabel("模型 A")).toContainText("2 張");
+  await button("比對目前影像").click();
+  await expect(lab.locator(".lab-pair svg")).toHaveCount(2);
+  await expect(lab.locator(".lab-pair")).toContainText("80.0%");
+  await button("漏報挖掘").click();
+  await button("產生覆核清單").click();
+  await expect(lab.getByText(/1 張待覆核/)).toBeVisible();
+  await button("開始逐張覆核 →").click();
+  await expect(page.locator(".image-header")).toContainText("b.jpg");
+  expect(await readFile(file,"utf8")).toBe(before);
+  await expect(readFile(join(sourceDir,"b.json"))).rejects.toThrow(/ENOENT/);
+  await button("工具箱").click();
+  await lab.getByLabel("載入流程").selectOption({label:"inspect"});
+  await expect(lab.getByLabel("使用 AI 預框")).toBeChecked();
+  await expect(lab.getByLabel("SAM 精修")).not.toBeChecked();
+  await button("關閉標註工具箱").click();
+});
+
+test("Workbench lab: quick review focuses the next image, preserves inputs and only accepts explicit proposals",async({page})=>{
+  await stopLocalService();
+  await openExtensionStudio(page,true);
+  const script=join(temporaryRoot,"quick.py");
+  await writeFile(script,`import json
+print(json.dumps(dict(predictions=[dict(label="scratch",score=.93,points=[[6,7],[14,17]])])))`);
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  const panel=page.getByRole("region",{name:"AI 預標注"});
+  await panel.getByLabel("模型來源").selectOption("python");
+  await panel.getByLabel("Python 腳本路徑").fill(script);
+  await panel.getByLabel("我信任這個本機腳本並允許執行").check();
+  await page.getByRole("button",{name:"快標",exact:true}).click();
+  const canvas=page.getByLabel("圖片與標注框",{exact:true});
+  await canvas.press("f");
+  await expect(page.locator(".image-header")).toContainText("b.jpg");
+  await expect(canvas).toBeFocused();
+  const accept=page.getByRole("button",{name:/Space 採用 1 個/});
+  await expect(accept).toBeVisible({timeout:12000});
+  const input=page.getByPlaceholder("搜尋檔名或資料夾…");
+  await input.fill("b.jpg");
+  await input.press("ArrowUp");
+  await expect(page.locator(".image-header")).toContainText("b.jpg");
+  await expect(readFile(join(sourceDir,"b.json"))).rejects.toThrow(/ENOENT/);
+  await expect(accept).toBeVisible();
+  await canvas.press("Space");
+  await canvas.press("Enter");
+  await expect.poll(async()=>readFile(join(sourceDir,"b.json"),"utf8").catch(()=>"")).toContain("scratch");
+  const shapes=JSON.parse(await readFile(join(sourceDir,"b.json"),"utf8")).shapes;
+  expect(shapes).toHaveLength(1);
+});

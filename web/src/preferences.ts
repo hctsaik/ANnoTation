@@ -10,7 +10,7 @@ const globalKeys = new Set([
   "annotation-custom-image-extensions", "annotation-disabled-custom-image-extensions",
   "annotation-model-options", "annotation-imported-models",
 ]);
-const scopedKey = /^annotation-(?:(?:queue-v1|filters-v1):[A-Za-z0-9_-]{1,128}|studio:[A-Za-z0-9_-]{1,128}:(?:order|recent|enhancement))$/;
+const scopedKey = /^annotation-(?:(?:queue-v1|filters-v1):[A-Za-z0-9_-]{1,128}|studio:[A-Za-z0-9_-]{1,128}:(?:order|recent|enhancement|pipelines))$/;
 const values = new Map<string, string>();
 const pending = new Map<string, string | null>();
 const listeners = new Set<() => void>();

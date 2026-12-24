@@ -1,3 +1,5 @@
+import { WorkbenchLab } from "./WorkbenchLab";
+import type { Setup } from "./labelPipeline";
 import type { ViewerSession } from "./viewerSession";
 import { AnnotationRecovery } from "./AnnotationRecovery";
 import { AnnotationAssistant } from "./AnnotationAssistant";
@@ -301,6 +303,10 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
   const [studioMode, setStudioMode] = useState<StudioMode>("label");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [region, setRegion] = useState<{ item: string; bounds: Region } | null>(null);
+  const [fast,setFast]=useState(false);
+  const [lab,setLab]=useState(false);
+  const pipeline=useRef<Setup|undefined>(undefined);
+  useEffect(()=>{setLab(false);setFast(false);},[manifestId,stage]);
   const [canvasFocus, setCanvasFocus] = useState(false);
   const [shortcutBindings, setShortcutBindings] = useState(readShortcutBindings);
   const shortcuts = useMemo(() => stage === "workspace" ? createWorkbenchShortcuts(shortcutBindings) : defaultShortcuts,
@@ -524,12 +530,13 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
 
   const preferenceSaving = usePreferenceSaving();
   const projects = useProjects(manifestId);
-  const reasonToStay = closeReason({
+  const baseCloseReason = closeReason({
     operation, gestureActive, segmentationActive, dirty, videoDirty,
     saving: preferenceSaving || savingInPlace || annotationSaveInFlight.current || savingAutoSavePreference,
     reviewPending: reviewDrafts.current.size > 0,
     loading: loading || imageLoading,
   });
+  const reasonToStay = lab ? "請先關閉標註工具箱。" : baseCloseReason;
   const currentCloseReason = useRef(reasonToStay);
   const nativeReady = useRef(false);
 
@@ -986,13 +993,13 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
   const selectedQueueIndex = filteredItems.findIndex((item) => item.item_id === selectedId);
   const selectedItemIndex = scopedItems.findIndex((item) => item.item_id === selectedId);
   const queueIds = new Set(filteredItems.map((item) => item.item_id));
-  function applySample(result?:SampleResult){
+  function applySample(result?:SampleResult, startAtFirst=false){
     if(stage!=="workspace") return;
     setSampleState(result?{manifest:manifestId,result}:undefined);
     const list=result?rankedItems(result):confidenceResults.items;
-    const index=list.findIndex(item=>item.item_id===selectedId);
+    const index=startAtFirst ? -1 : list.findIndex(item=>item.item_id===selectedId);
     setPage(Math.floor(Math.max(0,index)/pageSize));
-    if(result && index<0 && list.length && !reasonToStay && !busy && !saveConflict &&
+    if(result && index<0 && list.length && list[0].item_id!==selectedId && !baseCloseReason && !busy && !saveConflict &&
        !canvasHandoffBlock && !linkedTaskCompleted && selectedDetailReady){
       selectItem(list[0].item_id,0);
     }
@@ -1055,6 +1062,7 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
   useEffect(() => {
     if (stage !== "workspace" && stage !== "review") return;
     const annotationShortcut = (event: KeyboardEvent) => {
+      if(lab)return;
       const drawer = stage === "workspace" && compact && !canvasFocus &&
         (queueOpen || (inspectorOpen && panels.inspector.current?.contains(document.activeElement)));
       const selection = canvasSelection.current;
@@ -1925,11 +1933,11 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
         return { ...current, items, annotated, pending: Math.max(0, current.total - annotated) };
       });
       markReviewConfirmed(false);
-      if (advance && result.work_state === "verified") {
+      if (advance && (result.work_state === "verified" || action === "flag" || action === "confirm_negative")) {
         if (successor) {
           const leavesFilter = statusFilter === workState;
           selectItem(successor, selectedQueueIndex + (leavesFilter ? 0 : 1), true);
-        } else setNotice("已核驗，這是目前篩選的最後一張。");
+        } else setNotice(action==="verify"?"已核驗，這是目前篩選的最後一張。":"已完成判定，這是目前篩選的最後一張。");
       }
     } catch (reason) {
       if (session === annotationSession.current) setError(reason instanceof Error && "status" in reason && reason.status === 409
@@ -2377,6 +2385,12 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
               disabled={busy || linkedTaskCompleted} title={constrainedQueue ? "前往目前篩選中的第一張待標注影像" : "前往第一張待標注影像"}>
               {pendingAnnotations.length === 1 ? "標注最後 1 張" : `繼續標注（${pendingAnnotations.length}）`}
             </button>}
+            {stage==="workspace" && !viewer && manifestId && <>
+              <button type="button" className="flow-entry" aria-pressed={fast} disabled={busy||!!canvasHandoffBlock||!selectedDetailReady}
+                onClick={()=>{setFast(!fast);editorColumn.current?.querySelector("canvas")?.focus({preventScroll:true});}}>快標</button>
+              <button type="button" className="flow-entry" disabled={busy||!!baseCloseReason||!selectedDetailReady||annotationReadOnly||!!canvasHandoffBlock||!!saveConflict||segmentationActive||!!currentModelOverlay?.review}
+                title="批次 SAM、AI 流程、漏報挖掘、版本與健檢" onClick={()=>setLab(true)}>工具箱</button>
+            </>}
             <button className="quiet-button studio-refresh" title="重新掃描資料夾" onClick={() => {
               void refreshWorkspace().then(() => setThumbnailRevision((current) => current + 1));
             }} disabled={!manifestId || busy || dirty} type="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg><span>↻ 重新掃描</span></button>
@@ -2420,6 +2434,14 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
 
   return (
     <div className="app-shell">
+      {lab && stage==="workspace" && detail && workspace && imageUrl && <WorkbenchLab key={manifestId}
+        mid={manifestId} items={filteredItems} selected={selectedId} image={imageUrl} detail={detail}
+        labels={canvasLabels} setup={pipeline.current} locks={lockedLabels} local={!workspace.lv_handoff_id&&!workspace.iwisc_task}
+        close={()=>setLab(false)}
+        navigate={id=>{setLab(false);chooseItem(id,"canvas");}}
+        refresh={async()=>{await refreshWorkspace();setThumbnailRevision(n=>n+1);}}
+        configure={()=>{setLab(false);setCanvasFocus(false);showPanel("inspector",true);setInspector("model");}}
+        apply={value=>{setLab(false);setCanvasFocus(false);showPanel("queue",true);setFiltersOpen(true);applySample(value,true);}}/>}
       <header className={stage === "workspace" ? "topbar studio-topbar" : "topbar"}>
         <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">A</div><strong>ANnoTation</strong></div>
         {viewer ? <span className="local-badge">Viewer 補標</span> : <nav className="stage-nav" aria-label="工作流程">
@@ -2857,7 +2879,16 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
                         aria-label="保存並下一張" onClick={saveAndAdvance}>保存<span className="save-long">並下一張</span><span className="save-short">換圖</span> <kbd aria-hidden="true">↵</kbd></button>}
                     </div>
                   </div>
-                  {imageUrl ? <AnnotationCanvas sam={samConnection()} key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} imageSize={detail.item} annotation={detail.annotation} labels={canvasLabels} studio={stage === "workspace"}
+                  {imageUrl ? <AnnotationCanvas fast={fast} automatic={currentModelOverlay?.automatic}
+                    onQuickWork={action=>{
+                      if(dirty||workBlocked)setNotice("請先完成並保存目前編輯。");
+                      else if(action==="confirm_negative"&&workState!=="unlabeled")setNotice("只有未標註的影像可以直接判定為正常。");
+                      else if(workState==="excluded"||workState==="verified")setNotice("請先解除已排除或已核驗狀態。");
+                      else void decideWork(action,true);
+                    }}
+                    onFastModel={()=>{setCanvasFocus(false);showPanel("inspector",true);setInspector("model");}}
+                    onQuickNext={forward=>{const item=forward?nextItem:previousItem;if(item&&!busy)chooseItem(item.item_id,"canvas");}}
+                    sam={samConnection()} key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} imageSize={detail.item} annotation={detail.annotation} labels={canvasLabels} studio={stage === "workspace"}
                     displayRecipe={stage === "workspace" && displayRecipe?.manifest === manifestId
                       ? {...displayRecipe,revision:detail.image_revision,access:extensionAccess} : undefined}
                     onOpenEnhancements={stage === "workspace" ? () => {
@@ -2999,7 +3030,7 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
                     setBusy={active => setOperation(active ? "processing" : null)}
                     onApplied={async () => { markReviewConfirmed(false); await refreshWorkspace(); }}
                     navigate={chooseItem} onYolo={() => previewQueue({scope:"single",itemIds:[selectedId]})} />
-                  <ModelPanel key={manifestId} openExtensions={openExtensions} reviewRange={[confidenceSettings.rangeMin ?? 40, confidenceSettings.rangeMax ?? 60]} documentVersion={selectedDetailReady ? JSON.stringify([detail?.image_revision,detail?.revision,detail?.work_revision]) : ""} access={extensionAccess} recipes={recipeList?.id===manifestId ? recipeList.rows : []} onRecipes={onRecipes} region={region?.item === selectedId ? region.bounds : null}
+                  <ModelPanel fast={fast} paused={lab} pipeline={pipeline} key={manifestId} openExtensions={openExtensions} reviewRange={[confidenceSettings.rangeMin ?? 40, confidenceSettings.rangeMax ?? 60]} documentVersion={selectedDetailReady ? JSON.stringify([detail?.image_revision,detail?.revision,detail?.work_revision]) : ""} access={extensionAccess} recipes={recipeList?.id===manifestId ? recipeList.rows : []} onRecipes={onRecipes} region={region?.item === selectedId ? region.bounds : null}
                     lockedLabels={lockedLabels} manifestId={manifestId} selectedId={selectedDetailReady ? selectedId : ""} items={filteredItems} datasetItems={allItems} labels={workspace?.labels ?? []} classificationLabels={workspace?.classification_labels ?? []}
                     busy={busy || workspace?.manifest_id !== manifestId} dirty={dirty} readOnly={annotationReadOnly} setBusy={(active) => setOperation(active ? "processing" : null)}
                     queuePreviewRequest={queuePreviewRequest?.manifestId === manifestId ? queuePreviewRequest : null}

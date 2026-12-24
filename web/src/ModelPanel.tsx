@@ -1,5 +1,5 @@
 import { ScoreReview } from "./ScoreReview";
-import { ModelPrefetch } from "./modelPrefetch";
+import { ModelPrefetch, prefetchWindow } from "./modelPrefetch";
 import { defaults, ExtensionParameters, type Parameters } from "./ExtensionParameters";
 import type { Region } from "./StudioControls";
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
@@ -13,6 +13,9 @@ import type { Item } from "./types";
 import "./model-inspector.css";
 
 type Props = {
+  fast?:boolean;
+  paused?:boolean;
+  pipeline?:{current:import("./labelPipeline").Setup|undefined};
   documentVersion?:string;
   recipes?:SavedRecipe[];
   onRecipes?:(value:SavedRecipe[])=>void;
@@ -62,7 +65,7 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "本機推論服務發生錯誤。";
 }
 
-export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVersion, recipes=[], onRecipes, access, region, lockedLabels, manifestId, selectedId, items, datasetItems, labels, classificationLabels, busy, dirty, readOnly, setBusy, queuePreviewRequest, onQueuePreviewHandled, onApplied, onSelectItem, onOverlayChange }: Props) {
+export function ModelPanel({ fast, paused, pipeline, openExtensions, reviewRange = [40,60], documentVersion, recipes=[], onRecipes, access, region, lockedLabels, manifestId, selectedId, items, datasetItems, labels, classificationLabels, busy, dirty, readOnly, setBusy, queuePreviewRequest, onQueuePreviewHandled, onApplied, onSelectItem, onOverlayChange }: Props) {
   const [auto,setAuto]=useState(false);
   const [autoStatus,setAutoStatus]=useState("");
   const [retryAuto,setRetryAuto]=useState(0);
@@ -191,8 +194,20 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
     existing: existingPolicy,
     ...(includeApproved && existingPolicy === "replace" ? { include_approved: true } : {}),
   };
+  useLayoutEffect(()=>{
+    if(!pipeline)return;
+    pipeline.current=canRun && task==="detection" && !region ? predictionOptions : undefined;
+    return ()=>{pipeline.current=undefined;};
+  });
   const autoModel=JSON.stringify([provider,source,task,profile.pythonPath,grant?.permit_id]);
   const previousModel=useRef(autoModel);
+  const lastFast=useRef(false);
+  useEffect(()=>{
+    if(fast && !lastFast.current && canRun && task==="detection" && !region && existingPolicy!=="replace" && !preview){
+      setAuto(true);
+    }else if(!fast && lastFast.current)stopAuto();
+    lastFast.current=!!fast&&(lastFast.current||canRun);
+  },[fast,canRun,region,task,existingPolicy,preview]);
   const autoOptions=JSON.stringify(predictionOptions);
   const orderedIds=JSON.stringify(items.map(item=>item.item_id));
   const position=items.findIndex(item=>item.item_id===selectedId);
@@ -200,6 +215,7 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
   useLayoutEffect(()=>{
     const changed=previousModel.current!==autoModel;
     previousModel.current=autoModel;
+    if (paused) {prefetch.stop();return;}
     if (!auto || autoBlocked || changed) {
       prefetch.stop();
       if(auto) setAuto(false);
@@ -212,7 +228,7 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
       return;
     }
     const ids=items.slice(position).filter((item,index)=>!index || item.review_status!=="approved")
-      .slice(0,6).map(item=>item.item_id);
+      .slice(0,fast?prefetchWindow(items.slice(position,position+6)):6).map(item=>item.item_id);
     const controller=new AbortController();
     const live=()=>!controller.signal.aborted;
     let expires:number|undefined;
@@ -249,7 +265,7 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
           },{error:fail,cancel:e=>[403,409].includes((e as {status?:number})?.status ?? 0),show:value=>{
             if(!live()) return;
             const row=value.items[0];
-            onOverlayChange({manifestId,itemId:selectedId,shapes:row.predictions,heatmap:row.heatmap ? value.preview_id : undefined});
+            onOverlayChange({manifestId,itemId:selectedId,automatic:true,shapes:row.predictions,heatmap:row.heatmap ? value.preview_id : undefined});
             setAutoStatus(row.classification ? "唯讀預測 · "+row.classification.label :
               row.status==="skipped" ? row.message ?? "已略過" : "唯讀預覽 · "+row.predictions.length+" 個建議");
           }});
@@ -259,7 +275,7 @@ export function ModelPanel({ openExtensions, reviewRange = [40,60], documentVers
       controller.abort();window.clearTimeout(timer);window.clearTimeout(expires);
       prefetch.pause();onOverlayChange(null);
     };
-  },[auto,autoBlocked,manifestId,selectedId,documentVersion,orderedIds,autoOptions,retryAuto,busy,dirty,onOverlayChange]);
+  },[fast,paused,auto,autoBlocked,manifestId,selectedId,documentVersion,orderedIds,autoOptions,retryAuto,busy,dirty,onOverlayChange]);
   useEffect(()=>()=>prefetch.stop(),[prefetch]);
   function stopAuto() {
     setAuto(false);prefetch.stop();setAutoStatus("");

@@ -19,6 +19,7 @@ export type ModelSetup = {
 };
 
 export type ModelPreviewRequest = ModelSetup & {
+  pipeline_target?:{target:import("./modelPrefetch").PreviewTarget;model_digest:string};
   prefetch?:{target:import("./modelPrefetch").PreviewTarget;model_digest:string};
   inference_recipe?:Pick<import("./api").SavedRecipe,"recipe_id"|"version"|"recipe_digest">;
   permits?: Record<string,string>;
@@ -97,7 +98,7 @@ export type SuggestionReview = {
   decisions:Record<string,Decision>;
   select:(id:string)=>void;
 };
-export type ModelOverlay = { heatmap?:string; review?:SuggestionReview; manifestId: string; itemId: string; shapes: Shape[]; demo?: boolean };
+export type ModelOverlay = { automatic?:boolean; heatmap?:string; review?:SuggestionReview; manifestId: string; itemId: string; shapes: Shape[]; demo?: boolean };
 
 export function proposedLabels(item: PreviewItem): string[] {
   return item.classification ? [item.classification.label] : item.predictions.map((prediction) => prediction.label);

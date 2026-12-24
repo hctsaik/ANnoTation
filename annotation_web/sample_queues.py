@@ -84,7 +84,17 @@ FIELDS = {**{k:{"run_id","alarm"} for k in QUALITY},
 
 def validate(body):
     kind = body.get("kind")
-    if not isinstance(kind,str) or kind not in FIELDS or set(body) != FIELDS[kind] | {"kind"}:
+    if kind == "mixed":
+        if (type(body.get("limit")) is not int or not 1 <= body["limit"] <= 2000
+                or type(body.get("deduplicate")) is not bool
+                or set(body) - {"kind","limit","deduplicate","seed_item_id","compare_run_id"} - FIELDS["near_threshold"]
+                or not FIELDS["near_threshold"].issubset(body)):
+            raise ValueError("請設定抽樣張數 1～2,000 與完整警報條件。")
+        validate_rule(body["lower"],body["upper"],body["alarm"],body["operator"])
+        if body.get("compare_run_id") == body.get("run_id"):
+            raise ValueError("請選擇不同的推論批次。")
+
+    if kind != "mixed" and (not isinstance(kind,str) or kind not in FIELDS or set(body) != FIELDS[kind] | {"kind"}):
         raise ValueError("請檢查樣本佇列參數。")
     for key in ("run_id","compare_run_id","seed_item_id"):
         if key in body:
@@ -217,3 +227,78 @@ def lv(body,sources,unavailable,context):
         if outlier:
             matches = matches[:body["limit"]]
     return dict(matches=matches,total=len(matches),unavailable=unavailable,source=info)
+
+
+def mixed(body, sources, runs, other, unavailable, outliers, pairs):
+    """Interleave five queues, refill missing quotas and keep one copy of each image."""
+    import hashlib
+    import random
+    from PIL import Image
+
+    primary = {k: body[k] for k in ("lower", "upper", "alarm", "operator", "run_id")}
+    near_rows = query(dict(primary, kind="near_threshold"), sources, runs, unavailable)["matches"]
+    groups = [near_rows, [], [], [], query(dict(kind="empty_run", run_id=body["run_id"]), sources, runs, [])["matches"]]
+    missing = []
+    if other:
+        groups[1] = query(dict(kind="disagreement", run_id=body["run_id"],
+            compare_run_id=body["compare_run_id"], alarm=body["alarm"]), sources, runs, [], other=other)["matches"]
+    else:
+        missing.append("未選第二批模型")
+    if outliers:
+        groups[2] = lv(dict(kind="outlier", limit=len(sources)), sources, [], outliers)["matches"]
+    else:
+        missing.append("無 LV 離群分數")
+    if pairs and body.get("seed_item_id") in sources:
+        groups[3] = lv(dict(kind="similar", seed_item_id=body["seed_item_id"]), sources, [], pairs)["matches"]
+    else:
+        missing.append("無 LV 相似配對")
+    random.Random(body["run_id"]).shuffle(groups[4])
+    budget = body["limit"]
+    seen, hashes, selected = set(), set(), []
+    fingerprints = []
+    skipped = 0
+    weights = (8, 5, 3, 2, 2)
+    counts = [0] * len(groups)
+    pending = [iter(rows) for rows in groups]
+    while pending and len(selected) < budget:
+        choices = [i for i, it in enumerate(pending) if it is not None]
+        if not choices:
+            break
+        idx = min(choices, key=lambda i: (counts[i]+.5)/weights[i])
+        match = next(pending[idx], None)
+        if not match:
+            pending[idx] = None
+            continue
+        iid = match["item_id"]
+        if iid in seen:
+            continue
+        seen.add(iid)
+        try:
+            path = sources[iid]["path"]
+            with path.open("rb") as stream:
+                h = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024*1024), b""):
+                    h.update(block)
+                digest = h.digest()
+                if digest in hashes:
+                    skipped += 1
+                    continue
+                hashes.add(digest)
+                if body.get("deduplicate"):
+                    stream.seek(0)
+                    with Image.open(stream) as im:
+                        im.draft("L", (64, 64))
+                        thumb = im.resize((9, 8)).convert("L").tobytes()
+                    bits = sum((thumb[j] > thumb[j+1]) << j for j in range(72) if j % 9 != 8)
+                    mean = sum(thumb)/72
+                    if any(abs(mean-m) < 8 and (bits ^ b).bit_count() <= 3 for m,b in fingerprints):
+                        skipped += 1
+                        continue
+                    fingerprints.append((mean, bits))
+        except (ValueError, OSError, Image.DecompressionBombError):
+            unavailable.append(dict(item_id=iid, reason="無法讀取影像以判斷重複。"))
+            continue
+        counts[idx] += 1
+        selected.append(match)
+    return dict(total=len(selected), matches=selected, unavailable=unavailable,
+                source=dict(body, **metadata(runs), counts=counts, missing=missing, duplicates=skipped))

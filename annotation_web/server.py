@@ -580,6 +580,15 @@ def make_handler(
                         raise ServiceError(404, "未知的標註助手操作。")
                     self._json(200, action(parts[2], body))
                     return
+                if (len(parts) == 6 and parts[:2] == ["api", "manifests"] and parts[3] == "items"
+                        and parts[5] == "save-reviewed"):
+                    self._json(200, service.save_reviewed_annotation(
+                        parts[2], parts[4], body.get("annotation"), body.get("revision"), body.get("work_revision")))
+                    return
+                if len(parts) == 5 and parts[:2] == ["api", "manifests"] and parts[3] == "versions":
+                    from .dataset_versions import handle
+                    self._json(200, handle(service, parts[2], parts[4], body))
+                    return
                 if len(parts)==5 and parts[:2]==["api","manifests"] and parts[3:]==["sample-queues","query"]:
                     self._json(200,service.sample_queue(parts[2],body))
                     return

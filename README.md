@@ -1,5 +1,7 @@
 # ANnoTation React Web
 
+[標註工作台操作指引](docs/annotation-toolbox.md)涵蓋快標、批次 SAM、自訂推論、漏報覆核、版本及訓練前健檢。
+
 ANnoTation is being rebuilt as a local React application with a Python service
 for dataset scanning, annotations, review, exports, external tools, and local
 model inference. The React app does not launch Streamlit. Legacy Streamlit pages

@@ -2127,6 +2127,24 @@ class AnnotationService:
     def _review_status(self, file_path: str) -> str:
         return self._review_data(file_path)["review_status"]
 
+    def save_reviewed_annotation(self, manifest_id, item_id, value, revision, work_revision):
+        """Check both review and editor state in the same critical section as a batch write."""
+        with self._annotation_lock:
+            _, item = self._raw_item(manifest_id, item_id)
+            key = str(Path(item["file_path"]).with_suffix(".json")).casefold()
+            if any(r["item_id"] != item_id and r.get("file_path") and
+                   str(Path(r["file_path"]).with_suffix(".json")).casefold() == key
+                   for r in manifest_db.get_manifest_items(self.db_path, manifest_id)):
+                raise ServiceError(409, "多張影像共用同一標註檔，已略過。")
+            current = self.item_detail(manifest_id, item_id)
+            if (not revision or not work_revision or not isinstance(value, dict)
+                    or revision != current["revision"] or work_revision != current["work_revision"]
+                    or current.get("annotation_read_only_reason")
+                    or current["item"].get("work_state") in ("verified", "negative", "excluded")
+                    or current["item"].get("review_status") == "approved"):
+                raise ServiceError(409, "影像、標註或審核狀態已變更，請重新檢查。")
+            return self.save_annotation(manifest_id, item_id, value, expected_revision=revision)
+
     def save_annotation(
         self, manifest_id: str, item_id: str, value: dict[str, Any], *, expected_revision: str | None = None,
     ) -> dict[str, Any]:
@@ -3249,6 +3267,9 @@ class AnnotationService:
                 if isinstance(exc,ServiceError) and exc.status==403:
                     raise
                 unavailable.append(dict(item_id=iid,reason="無法讀取原圖或標註。"))
+        if body["kind"] == "mixed":
+            return sq.mixed(body, sources, runs, other, unavailable, self._outlier_context(manifest, records),
+                            self._duplicate_handoff_context(manifest))
         if body["kind"]=="similar":
             if body["seed_item_id"] not in sources:
                 raise ServiceError(400,"此資料集沒有可用的參考影像。")
@@ -3452,11 +3473,12 @@ class AnnotationService:
         if type(include_approved) is not bool or (include_approved and existing != "replace"):
             raise ServiceError(400, "只可在覆蓋既有結果時納入已核准影像。")
         selected_ids = self._prediction_ids(params.get("item_ids"))
-        background = "prefetch" in params
+        pipeline = "pipeline_target" in params
+        background = "prefetch" in params or pipeline
         if background:
-            ref = params["prefetch"]
+            ref = params["pipeline_target" if pipeline else "prefetch"]
             if (not isinstance(ref,dict) or len(selected_ids)!=1 or existing=="replace" or include_approved
-                    or "continuation_id" in params or "roi" in params):
+                    or ("continuation_id" in params and not pipeline) or (pipeline and "prefetch" in params) or "roi" in params):
                 raise ServiceError(400,"自動預覽僅支援單圖唯讀推論。")
             target = self._prefetch_target(manifest_id,selected_ids[0])
             if target["approved"] or ref.get("target") != target:
@@ -3568,7 +3590,7 @@ class AnnotationService:
             if self._continuations.get(token) is not batch:
                 raise ServiceError(409,"此續批已移除。")
             cache = self._background_previews if background else self._previews
-            if background:
+            if background and not pipeline:
                 self._continuations.pop(token,None)
             if len(cache) >= prelabel.MAX_SAVED_PREVIEWS:
                 del cache[next(iter(cache))]

@@ -15,7 +15,7 @@ _NAMES = {
     "annotation-custom-image-extensions", "annotation-disabled-custom-image-extensions",
     "annotation-model-options", "annotation-imported-models",
 }
-_SCOPED = re.compile(r"annotation-(?:(?:queue-v1|filters-v1):[A-Za-z0-9_-]{1,128}|studio:[A-Za-z0-9_-]{1,128}:(?:order|recent|enhancement))")
+_SCOPED = re.compile(r"annotation-(?:(?:queue-v1|filters-v1):[A-Za-z0-9_-]{1,128}|studio:[A-Za-z0-9_-]{1,128}:(?:order|recent|enhancement|pipelines))")
 _LIMIT = 4 * 1024 * 1024
 
 

@@ -111,3 +111,16 @@ export class ModelPrefetch<T> {
     }
   }
 }
+
+// Reserve roughly one raster and two working buffers per image. Only predictions are cached.
+export function prefetchWindow(items:readonly {width?:number|null;height?:number|null}[]){
+  const memory=(navigator as Navigator&{deviceMemory?:number}).deviceMemory??4;
+  const budget=Math.min(384,memory*48)*1024*1024;
+  let bytes=0,count=0;
+  for(const item of items.slice(0,6)){
+    bytes+=(item.width||2048)*(item.height||2048)*12;
+    if(bytes>budget&&count)break;
+    count++;
+  }
+  return Math.max(1,count);
+}

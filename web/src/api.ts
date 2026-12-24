@@ -7,7 +7,7 @@ type LocalSession = {
   token: string;
   capabilities?: { pick_directory?: boolean; pick_video?: boolean; requires_folder_grant?: boolean };
 };
-type AnnotationDetail = {
+export type AnnotationDetail = {
   item: Item;
   annotation: Annotation;
   image_revision: string;
@@ -178,9 +178,9 @@ export type QualityRequest={
   extension?:{extension_id:string;digest:string;permit_id:string;params:Record<string,number|string|boolean>};
 };
 
-export type QueueKind="near_threshold"|"empty_run"|"unlabeled"|"rare"|"similar"|"outlier"|"possible_false_negative"|"possible_false_positive"|"possible_missing_label"|"disagreement";
+export type QueueKind="mixed"|"near_threshold"|"empty_run"|"unlabeled"|"rare"|"similar"|"outlier"|"possible_false_negative"|"possible_false_positive"|"possible_missing_label"|"disagreement";
 export type SampleQuery={
-  kind:QueueKind;run_id?:string;compare_run_id?:string;operator?:"gt"|"gte";
+  kind:QueueKind;deduplicate?:boolean;run_id?:string;compare_run_id?:string;operator?:"gt"|"gte";
   lower?:number;upper?:number;alarm?:number;seed_item_id?:string;rare_max_images?:number;limit?:number;
 };
 type QueueModel={model_id?:string;floors?:number[]};
@@ -191,7 +191,7 @@ type QueueEvidence={
 };
 export type SampleResult={
   total:number;unavailable:{item_id:string;reason:string}[];
-  source:SampleQuery & QueueModel & {compare?:QueueModel;disabled?:string;partial?:boolean;method?:string;batch_id?:string;covered?:number};
+  source:SampleQuery & QueueModel & {counts?:number[];missing?:string[];duplicates?:number;compare?:QueueModel;disabled?:string;partial?:boolean;method?:string;batch_id?:string;covered?:number};
   matches:{item_id:string;reason:string;rank_value?:number;evidence:QueueEvidence}[];
 };
 

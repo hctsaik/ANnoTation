@@ -3,7 +3,7 @@ import {api,type QueueKind,type SampleQuery,type SampleResult} from "./api";
 import type {PredictionSummary} from "./modelPreview";
 
 const kinds:Record<QueueKind,string>={
-  near_threshold:"依規則未警報",empty_run:"零候選",unlabeled:"未標註",
+  mixed:"智慧抽樣",near_threshold:"依規則未警報",empty_run:"零候選",unlabeled:"未標註",
   possible_false_negative:"可能漏檢",possible_false_positive:"可能誤報",possible_missing_label:"可能漏標",
   disagreement:"模型分歧",rare:"稀有類別",similar:"LV 相似圖",outlier:"LV 離群圖",
 };
@@ -43,9 +43,11 @@ function Summary({active,items,selected}:{active:SampleResult;items:Props["items
   const floors=(values:number[]=[])=>values.length?values.map(percent).join("、"):"未知";
   return <div className="sample-summary">
     <strong>{kinds[s.kind]} · 全集命中 {active.total} 張</strong>
+    {s.counts && <div>門檻附近／分歧／離群／相似／零候選<br/>{s.counts.join(" · ")}，排除重複 {s.duplicates} 張
+      <small>{s.missing?.join(" · ")}</small></div>}
     {s.model_id && <div>{s.model_id} · {s.run_id} · 保留下限 {floors(s.floors)}</div>}
     {s.compare && <div>{s.compare.model_id} · {s.compare_run_id} · 保留下限 {floors(s.compare.floors)}</div>}
-    {s.kind==="near_threshold" ? <div>{percent(s.lower!)}～{percent(s.upper!)} · 任一物件 {s.operator==="gt"?">":"≥"} {percent(s.alarm!)} 即警報
+    {(s.kind==="near_threshold"||s.kind==="mixed") ? <div>{percent(s.lower!)}～{percent(s.upper!)} · 任一物件 {s.operator==="gt"?">":"≥"} {percent(s.alarm!)} 即警報
       <small>依全圖所有類別推算，未核對產線事件。</small></div> :
       s.alarm!==undefined && <div>比較分數 ≥ {percent(s.alarm)}</div>}
     {s.method && <div>{s.method} · {s.batch_id ?? names.get(s.seed_item_id??"")} {s.partial && "僅搜尋已配對的 "+s.covered+" 張"}</div>}
@@ -127,7 +129,7 @@ export function SampleQueues({manifest,items,selected,active,onApply}:Props){
     {active && <small>{kinds[active.source.kind]} · 已暫停物件分數篩選</small>}
     {open && <div className="sample-options">
       <select aria-label="佇列類型" value={kind} onChange={e=>{cancel();setKind(e.target.value as QueueKind);setError("");}}>
-        {Object.entries(kinds).map(([k,title])=><option key={k} value={k}>{title}</option>)}</select>
+        {Object.entries(kinds).filter(([key])=>key!=="mixed").map(([k,title])=><option key={k} value={k}>{title}</option>)}</select>
       {model && <><select aria-label="推論批次" value={run} onChange={e=>setRun(e.target.value)}>
         <option value="">選擇偵測批次</option>{options}</select>
         {!runs.length && <small>尚無偵測批次。可在 AI 面板手動推論，保留下限請設在查詢下限或更低。</small>}

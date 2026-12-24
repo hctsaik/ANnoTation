@@ -26,6 +26,10 @@ import "./annotation-canvas-viewport.css";
 import type { CanvasView } from "./types";
 
 type Props = {
+  fast?:boolean; automatic?:boolean;
+  onQuickWork?:(action:"flag"|"confirm_negative")=>void;
+  onFastModel?:()=>void;
+  onQuickNext?:(forward:boolean)=>void;
   initialView?: CanvasView;
   initialShapeIndex?: number;
   onViewChange?: (view: CanvasView, label: string) => void;
@@ -368,7 +372,7 @@ function ClassLockIcon({ locked }: { locked: boolean }) {
   </svg>;
 }
 
-function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocus, heatmap, displayRecipe, onOpenEnhancements, sam, studioMode, region, onRegion, onSegment, onPreviewImage, segmentBlock, clipboard, shortcuts = defaultShortcuts, classificationCount = 0, itemKey, imageUrl, annotation, imageSize, labels, lockedLabels = EMPTY_LOCKS, onLockedLabelsChange, initialLabel, onActiveLabelChange, onHandoffBlockChange, onDocumentOrderChange, onSelectionChange, onGestureChange, takeInitialFocus, objectListTarget, studio = false, readOnly: documentReadOnly = false, interactionLocked = false, readOnlyMessage, showStoredShapes = true, suggestionShapes, suggestionReview, suggestionDemo = false, onChange }: Props) {
+function ImageEditor({ fast,automatic,onQuickWork,onQuickNext,onFastModel, initialView, initialShapeIndex, onViewChange, qualityFocus, heatmap, displayRecipe, onOpenEnhancements, sam, studioMode, region, onRegion, onSegment, onPreviewImage, segmentBlock, clipboard, shortcuts = defaultShortcuts, classificationCount = 0, itemKey, imageUrl, annotation, imageSize, labels, lockedLabels = EMPTY_LOCKS, onLockedLabelsChange, initialLabel, onActiveLabelChange, onHandoffBlockChange, onDocumentOrderChange, onSelectionChange, onGestureChange, takeInitialFocus, objectListTarget, studio = false, readOnly: documentReadOnly = false, interactionLocked = false, readOnlyMessage, showStoredShapes = true, suggestionShapes:incomingSuggestions, suggestionReview, suggestionDemo = false, onChange }: Props) {
   const readOnly = documentReadOnly || interactionLocked;
   const hintId = useId();
   const classResultsId = useId();
@@ -443,6 +447,8 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
   const [maskOpacity, setMaskOpacity] = useState(initialDisplay.maskOpacity);
   const [failedMasks, setFailedMasks] = useState(() => new Set<Shape>());
   const [maskLayers, setMaskLayers] = useState(() => new Map<Shape, DisplayMask>());
+  const [rejected,reject]=useState<Shape[]>();
+  const suggestionShapes=automatic&&rejected===incomingSuggestions?undefined:incomingSuggestions;
   const captionCount = objects.length + (suggestionShapes?.length ?? 0);
   const [batch, setBatch] = useState(() => singleSelection(
     initialShapeIndex === undefined ? null : doc.shapeIds[initialShapeIndex] ?? null));
@@ -1252,6 +1258,7 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
   }, [zoomAround, split]);
 
   function fitImage() {
+    setTile(null);
     zoomAnchor.current = null;
     if (zoomFrame.current !== null) cancelAnimationFrame(zoomFrame.current);
     zoomFrame.current = null;
@@ -1263,6 +1270,33 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
     }
   }
 
+  const [tile,setTile]=useState<number|null>(null);
+  const tileScale=fitSize.width?Math.min(MAX_ZOOM,Math.max(1,dimensions.width/fitSize.width)):1;
+  // A single viewport needs no overlap. For larger images, adjacent views share at least 10%.
+  function tileCount(size:number,viewport:number){
+    return 1+Math.ceil(Math.max(0,size*tileScale-viewport)/Math.max(1,viewport*.9));
+  }
+  const tileCols=tileCount(fitSize.width,frameRef.current?.clientWidth||fitSize.width);
+  const tileRows=tileCount(fitSize.height,frameRef.current?.clientHeight||fitSize.height);
+  useEffect(()=>{
+    if(tile!==null&&(zoom!==tileScale||tile>=tileCols*tileRows))setTile(null);
+  },[tile,zoom,tileScale,tileCols,tileRows]);
+  function scanTile(n:number){
+    if(!frameRef.current||gestureRef.current)return;
+    const index=Math.max(0,Math.min(tileRows*tileCols-1,n));
+    zoomAnchor.current=null;
+    if(zoomFrame.current!==null)cancelAnimationFrame(zoomFrame.current);
+    zoomRef.current=tileScale;setZoom(tileScale);setTile(index);
+    zoomFrame.current=requestAnimationFrame(()=>{
+      const el=frameRef.current;
+      if(el){
+        const y=Math.floor(index/tileCols),x=y%2?tileCols-1-index%tileCols:index%tileCols;
+        el.scrollLeft=(el.scrollWidth-el.clientWidth)*x/Math.max(1,tileCols-1);
+        el.scrollTop=(el.scrollHeight-el.clientHeight)*y/Math.max(1,tileRows-1);
+      }
+      zoomFrame.current=null;
+    });
+  }
   function zoomToSelected() {
     const frame = frameRef.current;
     const box = boxes[selected];
@@ -1743,7 +1777,42 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
     if (applyHistory(redoDocument(history))) invalidateSelection();
   }
 
+  function acceptAutomatic(){
+    if(!automatic||!suggestionShapes?.length||objectLocked||gestureRef.current||suggestionDemo)return;
+    const known=new Set(doc.annotation.shapes.map(s=>JSON.stringify([s.shape_type,s.points,s.label])));
+    const candidates=suggestionShapes.filter(s=>{
+      const key=JSON.stringify([s.shape_type,s.points,s.label]);
+      if(known.has(key))return false;
+      known.add(key);
+      return true;
+    });
+    if(!candidates.length){setEditError("建議與現有物件重複。");return;}
+    if(candidates.some(s=>labelEditBlock(s.label,editPolicy)||(labels.length&&!labels.includes(s.label)))){
+      setEditError("候選類別未對應或已鎖定，請到 AI 預標註檢查。");return;
+    }
+    if(commit(appendShapes(doc,candidates)))reject(incomingSuggestions);
+  }
   function onKeyDown(event: KeyboardEvent<HTMLCanvasElement>) {
+    if(fast && !event.nativeEvent.isComposing && !event.altKey && !event.metaKey && !event.ctrlKey &&
+       !event.shiftKey && !readOnly && !gestureRef.current && !panRef.current && !draftingPolygon &&
+       !paste && !samTarget && !attributeTarget && !suggestionReview && !panMode){
+      const key=event.key.toLowerCase();
+      const actions:Record<string,()=>void>={
+        q:()=>chooseView(!originalOnly),
+        arrowup:()=>onQuickNext?.(false),arrowdown:()=>onQuickNext?.(true),
+        g:()=>onQuickWork?.("confirm_negative"),f:()=>onQuickWork?.("flag"),
+        s:()=>{if(sam&&!objectLocked&&!selectionLost&&!labelEditBlock(selection?.shape.label??activeLabel,editPolicy))beginSam();},
+      };
+      if(automatic&&suggestionShapes?.length&&!originalOnly){
+        actions[" "]=acceptAutomatic;actions.r=()=>reject(incomingSuggestions);
+      }
+      if(key==="tab"&&canCycle){event.preventDefault();cycleSelection(1);return;}
+      if(Object.hasOwn(actions,key)){
+        event.preventDefault();event.stopPropagation();
+        if(!event.repeat)actions[key]();
+        return;
+      }
+    }
     dispatchWorkbenchCommand(event.nativeEvent, {
       shortcuts, gesture: Boolean(gestureRef.current || panRef.current || paste) || (draftingPolygon && "polygon"),
       panMode: panMode || spaceDownRef.current,
@@ -2209,6 +2278,11 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
         aria-label="貼上物件" {...shortcuts.button("pasteVectors", "貼上物件")} disabled={objectLocked || clipboard.blocked}
         onClick={startPaste}>貼上 {clipboard.snapshot.shapes.length} 個 · {shortcuts.label("pasteVectors")}</button>}
       </div>}
+      {fast&&!samTarget&&<div className="quick-guide" style={{order:-3}}>
+        <strong>快標</strong><span>↑ ↓ 換圖　Enter 保存前進　G 正常　F 待確認　S 遮罩　Q 原圖　Tab 換物件</span>
+        {automatic&&suggestionShapes?.length?<><button disabled={objectLocked} onClick={acceptAutomatic}>Space 採用 {suggestionShapes.length} 個</button>
+          <button onClick={()=>reject(incomingSuggestions)}>R 略過</button></>:<button onClick={onFastModel}>設定 AI 預框</button>}
+      </div>}
       <div className="canvas-toolbar" aria-label="畫布工具" inert={!!paste || !!samTarget}>
         <div className="canvas-edit-controls">
           <div className="tool-switch" role="group" aria-label="標注工具">
@@ -2263,6 +2337,11 @@ function ImageEditor({ initialView, initialShapeIndex, onViewChange, qualityFocu
             <span aria-live="polite">{Math.round(zoom * 100)}%</span>
             <button className="quiet-button" type="button" aria-label="放大影像" {...shortcuts.button("zoomIn", "放大影像")} onClick={() => zoomAround(zoom * 1.1)}>＋</button>
             <button className="quiet-button" type="button" {...shortcuts.button("fitImage", "顯示全圖")} onClick={fitImage}>全圖</button>
+            {studio&&tileScale>1.05&&<span className="tile-controls">
+              <button type="button" title="按原圖比例逐區檢查，區域之間保留重疊" aria-pressed={tile!==null} onClick={()=>tile===null?scanTile(0):fitImage()}>逐區</button>
+              {tile!==null&&<><button type="button" disabled={!tile} aria-label="上一區" onClick={()=>scanTile(tile-1)}>‹</button>
+                {tile+1}/{tileCols*tileRows}<button type="button" aria-label="下一區" disabled={tile>=tileCols*tileRows-1} onClick={()=>scanTile(tile+1)}>›</button></>}
+            </span>}
             {!studio && viewUtilities}
           </div>}
           {studio ? <>{centerAction}<details className="canvas-view-menu">
