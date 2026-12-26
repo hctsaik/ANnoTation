@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "legacy",
+  "steps": [
+    {
+      "op": "gamma",
+      "enabled": true,
+      "params": {
+        "gamma": 2
+      }
+    }
+  ]
+}

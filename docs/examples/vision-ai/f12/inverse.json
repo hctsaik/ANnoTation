@@ -1,0 +1,14 @@
+{
+  "schema": 2,
+  "name": "inverse",
+  "steps": [
+    {
+      "op": "gamma_inverse",
+      "enabled": true,
+      "params": {
+        "gamma": 2
+      },
+      "version": 1
+    }
+  ]
+}

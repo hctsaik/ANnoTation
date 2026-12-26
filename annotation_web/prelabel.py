@@ -433,7 +433,8 @@ def validate_heatmap(raw, size):
         raise PrelabelError("熱圖須為與原圖同尺寸的單張 8-bit 灰階 PNG。") from exc
 
 
-def validate_predictions(value: Any, width: int, height: int, confidence: float, *, normalized=False) -> list[dict[str, Any]]:
+def validate_predictions(value: Any, width: int, height: int, confidence: float, *, normalized=False,
+                         round_points=True) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > 500:
         raise PrelabelError("predictions 必須是最多 500 個項目的陣列。")
     predictions = []
@@ -479,7 +480,8 @@ def validate_predictions(value: Any, width: int, height: int, confidence: float,
                     raise ValueError
                 if not (0 <= x <= width and 0 <= y <= height):
                     raise ValueError
-                points.append([round(x, 4), round(y, 4)])
+                # Quantize once in annotation coordinates, never before undoing a resize.
+                points.append([round(x, 4), round(y, 4)] if round_points else [x, y])
             if shape_type == "rectangle" and (points[0][0] >= points[1][0] or points[0][1] >= points[1][1]):
                 raise ValueError
             if shape_type == "polygon":

@@ -39,6 +39,7 @@ from domain.integrations.configuration import normalize_result_delivery_config
 from domain.yolo_xany_seed import find_class_source
 
 from . import enhancement, extensions, mask_codec, prelabel, quality_checks as qc, sample_queues as sq
+from . import recipe_coordinates
 from .prediction_runs import PredictionRun, PredictionRuns
 from .review_state import resolve_review
 from .external_tool_workflow import ExternalToolWorkflow, ExternalToolWorkflowError
@@ -720,6 +721,8 @@ class AnnotationService:
                             slot = next((i for i, r in enumerate(recipes) if r["recipe_id"] == key), -1)
                             if slot < 0 or recipes[slot]["version"] != version:
                                 raise ServiceError(409, "此配方已更新，請重新載入或另存新配方。")
+                            if recipes[slot]["recipe"]["schema"] != recipe["schema"]:
+                                raise ServiceError(409, "不同格式的配方請另存副本，原配方仍可重播。")
                         result = {"recipe_id": key, "version": version+1, "recipe": recipe,
                                   "recipe_digest": enhancement.recipe_digest(recipe)}
                         recipes[slot:slot+1] = [result]
@@ -3073,13 +3076,14 @@ class AnnotationService:
     def _prediction_input(self, path, recipe, permits, session):
         if not recipe:
             with oriented_prediction_image(path) as original:
-                yield original
+                yield original, None
             return
         with tempfile.TemporaryDirectory(prefix="annotation-inference-") as directory:
             target = Path(directory) / (path.stem + ".png")
             with Image.open(path) as source, ImageOps.exif_transpose(source) as oriented:
+                trace = recipe_coordinates.source_trace(source, oriented.size, recipe)
                 self._render_recipe(oriented, recipe, permits, session).save(target, format="PNG")
-            yield target
+            yield target, trace
 
     def _model_preview_item(
         self,
@@ -3097,13 +3101,16 @@ class AnnotationService:
     ) -> prelabel.PreviewItem:
         requested = confidence if candidate_floor is None else candidate_floor
         evidence: dict[str, Any] = {}
+        geometry = recipe_coordinates.geometry_ops(recipe)
 
         def collect(image: Path) -> tuple[Any, float]:
             result = predict(image)
             if not isinstance(result, prelabel.ProviderResult):
                 result = prelabel.ProviderResult(result, {"top_k": 1} if task == "classification" else {})
-            floor, coverage = result.coverage(requested, region=roi is not None)
+            floor, coverage = result.coverage(requested, region=roi is not None or "crop" in geometry)
             if "heatmap" in result.metadata:
+                if geometry:
+                    raise prelabel.PrelabelError("熱圖需保留原始數值與範圍，請停用裁切、縮放與補邊。")
                 if roi is not None:
                     raise prelabel.PrelabelError("熱圖需使用完整影像，請取消區域限制。")
                 with Image.open(image) as original:
@@ -3126,7 +3133,7 @@ class AnnotationService:
                                                     previous_classification=previous_classification)
                     if task == "detection" and revision.annotation_digest is not None:
                         return prelabel.PreviewItem(item_id, name, "skipped", [], "保留既有標注。")
-            with self._prediction_input(path, recipe, permits, session) as model_input:
+            with self._prediction_input(path, recipe, permits, session) as (model_input, trace):
                 if task == "classification":
                     classification = prelabel.validate_classification(*collect(model_input))
                     candidates = [dict(classification, candidate_id=uuid4().hex)] if classification else []
@@ -3152,7 +3159,10 @@ class AnnotationService:
                             shape["points"] = [[x + left, y + top] for x, y in shape["points"]]
                 if roi is None:
                     raw, floor = collect(model_input)
-                    predictions = prelabel.validate_predictions(raw, width, height, floor, normalized=normalized)
+                    predictions = prelabel.validate_predictions(raw, width, height, floor, normalized=normalized,
+                                                                round_points=not geometry)
+                    if geometry:
+                        predictions = recipe_coordinates.restore_predictions(predictions, trace)
         except (prelabel.PrelabelError, enhancement.RecipeError) as exc:
             return prelabel.PreviewItem(item_id, name, "error", [], str(exc))
         except (OSError, ServiceError):
@@ -3505,6 +3515,11 @@ class AnnotationService:
                                 or type(params["iou"]) not in (int, float) or not 0 <= params["iou"] <= 1):
             raise ServiceError(400, "只有 YOLO 偵測可設定 IoU，範圍為 0 到 1。")
         recipe, recipe_digest = self._inference_recipe(manifest_id, params)
+        geometry = recipe_coordinates.geometry_ops(recipe)
+        if roi is not None and geometry:
+            raise ServiceError(400, "區域預框與幾何配方不能同時使用，請清除區域或停用裁切、縮放與補邊。")
+        if existing == "replace" and task == "detection" and "crop" in geometry:
+            raise ServiceError(400, "裁切配方只涵蓋部分影像，請選擇追加或略過，避免覆蓋區域外的標註。")
         provider, model_name, predict = self._prediction_provider(
             params, floor, task, **({"session":session} if params.get("provider") == "extension" else {}))
         try:
@@ -4085,7 +4100,8 @@ class EnhancementPreviews:
 
     def create(self, manifest_id: str, item_id: str, body: dict) -> dict:
         seq = body.get("sequence")
-        if (set(body) - {"image_revision", "recipe", "sequence", "permits"} or
+        view = body.get("view", "canvas")
+        if (view not in ("canvas", "output") or set(body) - {"image_revision", "recipe", "sequence", "permits", "view"} or
                 not isinstance(body.get("image_revision"), str) or type(seq) is not int or seq < 0 or
                 not isinstance(body.get("permits", {}), dict)):
             raise ServiceError(400, "請檢查影像版本及預覽請求。")
@@ -4103,7 +4119,10 @@ class EnhancementPreviews:
                 converted = source.mode not in ("L", "LA", "P", "RGB", "RGBA") or (
                     raw.startswith(b"\x89PNG\r\n\x1a\n") and raw[24] != 8)
                 with ImageOps.exif_transpose(source) as oriented:
+                    trace = recipe_coordinates.source_trace(source, oriented.size, recipe)
                     result = self.service._render_recipe(oriented, recipe, body.get("permits", {}), self.session)
+                    if view == "canvas" and recipe_coordinates.geometry_ops(recipe):
+                        result = enhancement.display_image(oriented, result, trace)
                     buffer = io.BytesIO()
                     result.save(buffer, format="PNG")
             self._check(manifest_id, item_id, revision)
@@ -4114,7 +4133,7 @@ class EnhancementPreviews:
                     self._cache.pop(next(iter(self._cache)))
                 self._cache[key] = (_preview_clock()+900, manifest_id, item_id, revision, buffer.getvalue())
             return {"image_revision": revision, "sequence": seq, "recipe_digest": digest,
-                    "preview_id": key, "converted_to_rgb8": converted}
+                    "preview_id": key, "converted_to_rgb8": converted, "view": view, "trace": trace}
         except enhancement.RecipeError as exc:
             raise ServiceError(422, str(exc)) from exc
         except (OSError, ValueError, Image.DecompressionBombError) as exc:

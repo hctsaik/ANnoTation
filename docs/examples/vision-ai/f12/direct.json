@@ -1,0 +1,14 @@
+{
+  "schema": 2,
+  "name": "direct",
+  "steps": [
+    {
+      "op": "gamma",
+      "enabled": true,
+      "params": {
+        "gamma": 2
+      },
+      "version": 1
+    }
+  ]
+}

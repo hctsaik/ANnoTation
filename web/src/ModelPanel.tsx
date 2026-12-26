@@ -182,7 +182,10 @@ export function ModelPanel({ fast, paused, pipeline, openExtensions, reviewRange
     if ((value.recipe_digest ?? null)!==(pinned?.recipe_digest ?? null))
       throw new Error("回傳配方與推論輸入不符，請重新選擇配方。");
   }
-  const canRun = Boolean(!stale && source && (!isPython || trusted) && (!isExtension || (grant && params)));
+  const geometry = input?.recipe.steps.filter(s => s.enabled && ["crop", "resize", "pad"].includes(s.op)) ?? [];
+  const cropped = geometry.some(s => s.op === "crop");
+  const unsafeReplace = cropped && !classifies && existingPolicy === "replace";
+  const canRun = Boolean(!unsafeReplace && !stale && source && (!isPython || trusted) && (!isExtension || (grant && params)));
   const predictionOptions = {
     ...(pinned ? {inference_recipe:pinned} : {}),
     ...(permits && Object.keys(permits).length ? {permits} : {}),
@@ -282,6 +285,7 @@ export function ModelPanel({ fast, paused, pipeline, openExtensions, reviewRange
   }
   const previewBlocker = dirty ? "先保存目前標注，即可執行或套用預測。"
     : stale ? "配方已更新，請重新選擇推論輸入。"
+    : unsafeReplace ? "裁切配方僅處理部分影像，請將既有物件設為追加或略過。"
     : isExtension && !plugin ? "請先到設定的 Python 擴充授權 predict 外掛，再選擇預測外掛。"
     : isExtension && !params ? "請檢查外掛參數。"
     : !source ? isPython ? "匯入 Python 檔案或輸入原始路徑。" : "匯入模型檔或輸入本機路徑。"
@@ -843,6 +847,8 @@ export function ModelPanel({ fast, paused, pipeline, openExtensions, reviewRange
           {recipes.map(r=><option value={r.recipe_id} key={r.recipe_id}>{r.recipe.name} · v{r.version}</option>)}
         </select>
       </label>
+      {cropped && <small>裁切結果只涵蓋選定範圍，不能用來判定整張圖沒有物件。</small>}
+      {region && !classifies && geometry.length > 0 && <small>要在選取區域預框，請改用原圖或不含裁切、縮放、補邊的配方。</small>}
       {onRecipes && <button type="button" className="text-action" onClick={()=>void perform("更新配方清單…",async()=>{
         const fresh=await api.enhancements(manifestId);
         clearPreview();
@@ -882,7 +888,7 @@ export function ModelPanel({ fast, paused, pipeline, openExtensions, reviewRange
           setExistingPolicy(event.target.value as ModelPreviewRequest["existing"]);
           setIncludeApproved(false);
           clearPreview();
-        }}><option value="skip">略過已有標注的影像</option><option value="append">保留並追加建議</option><option value="replace">覆蓋既有物件標注</option></select></label>}
+        }}><option value="skip">略過已有標注的影像</option><option value="append">保留並追加建議</option><option value="replace" disabled={cropped}>覆蓋既有物件標注</option></select></label>}
         {existingPolicy === "replace" && <label className="checkbox-row model-check">
           <input type="checkbox" checked={includeApproved} onChange={(event) => {
             setIncludeApproved(event.target.checked);
@@ -905,7 +911,7 @@ export function ModelPanel({ fast, paused, pipeline, openExtensions, reviewRange
         <p>只顯示建議。手動試跑後才能採納。</p></div>}
       <div className="model-commands">
         {region && !classifies && <button type="button" className="primary-button model-run"
-          disabled={busy || readOnly || dirty || !canRun || !selectedId}
+          disabled={busy || readOnly || dirty || !canRun || !selectedId || geometry.length > 0}
           onClick={() => void runPreview([selectedId], region)}>在選取區域預框 · {region[2]-region[0]} × {region[3]-region[1]}（追加）</button>}
         <button ref={previewButton} className="primary-button model-run" type="button" disabled={Boolean(previewBlocker)} aria-describedby={previewBlocker ? "model-run-cue" : undefined} onClick={() => void runPreview(previewIds)}>
           {scope === "single" ? "試跑並預覽此圖" : scope === "page" ? `預覽所選頁面 ${previewIds.length} 張` : `預覽這批 ${previewIds.length} 張`}

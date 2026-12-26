@@ -439,3 +439,112 @@ def predict(image,offset):
     with pytest.raises(ServiceError,match="授權"):
         service.preview_model(manifest,request,session=session)
     assert len(service.prediction_summary(manifest)["runs"])==1
+
+
+def f12(*steps):
+    return {"schema": 2, "name": "F12", "steps": [dict(s, version=1) for s in steps]}
+
+
+def test_f12_legacy_replay_and_version_guard(workspace, api):
+    import io
+    from PIL import Image
+    from annotation_web.service import AnnotationService
+    service, mid, folders = workspace
+    iid = service.workspace(mid)["items"][0]["item_id"]
+    image = folders[0] / "a.png"
+    Image.new("L", (12, 8), 128).save(image)
+    original = image.read_bytes()
+    old = api({"recipe": recipe(step("gamma", gamma=2))})
+    assert old["recipe_digest"] == "56d8540d9c77f739ee061fd4ac7bc24a1c2552b6c91ef404e0386923896f4744"
+    current = f12(step("gamma_inverse", gamma=2))
+    api({"recipe": current, "recipe_id": old["recipe_id"], "version": 1}, expected=409)
+    new = api({"recipe": current})
+    api({"recipe": dict(current, schema=3)}, expected=422)
+    api({"recipe": dict(current, steps=[dict(current["steps"][0], version=999)])}, expected=422)
+    reopened = AnnotationService(service.data_dir)
+    assert reopened.enhancements(mid)["recipes"] == [old, new]
+    route = f"items/{iid}/enhancements/"
+    body = dict(image_revision=reopened.item_detail(mid, iid)["image_revision"], sequence=1)
+    api(dict(body, recipe=current, view="typo"), route=route+"preview", expected=400)
+    for saved, value in [(old, 64), (new, 181), (old, 64)]:
+        result = api(dict(body, recipe=saved["recipe"], view="output"), route=route+"preview")
+        assert result["recipe_digest"] == saved["recipe_digest"]
+        assert result["trace"]["schema"] == saved["recipe"]["schema"]
+        with Image.open(io.BytesIO(api(route=route+result["preview_id"]))) as pixels:
+            assert pixels.getpixel((0, 0)) == (value,) * 3
+    assert image.read_bytes() == original
+
+
+def test_f12_preview_model_same_pixels_and_inverse_geometry(workspace, api, tmp_path):
+    import io
+    from PIL import Image
+    service, mid, folders = workspace
+    iid = service.workspace(mid)["items"][0]["item_id"]
+    path = folders[0]/"a.png"
+    pixels = Image.new("RGB", (12, 8), (128, 64, 0))
+    pixels.putpixel((3, 2), (50, 100, 150))
+    pixels.save(path)
+    before = path.read_bytes()
+    import json
+    from pathlib import Path
+    fixture = Path(__file__).resolve().parents[1] / "docs/examples/vision-ai/f12/geometry.json"
+    recipe2 = json.loads(fixture.read_text())
+    saved = api({"recipe": recipe2})
+    ref = {key: saved[key] for key in ("recipe_id", "version", "recipe_digest")}
+    route = f"items/{iid}/enhancements/"
+    body = dict(image_revision=service.item_detail(mid, iid)["image_revision"], sequence=1, recipe=recipe2)
+    def preview(**options):
+        response = api(dict(body, **options), route=route+"preview")
+        assert response["trace"]["valid_box"] == [4, 2, 20, 14]
+        return Image.open(io.BytesIO(api(route=route+response["preview_id"])))
+    canvas, output = preview(), preview(view="output")
+    assert canvas.size == pixels.size and canvas.getpixel((0, 0)) == pixels.getpixel((0, 0))
+    assert output.size == (21, 17) and output.getpixel((0, 0)) == (0, 0, 0)
+    script = tmp_path/"detector.py"
+    seen = tmp_path/"observed.png"
+    script.write_text(f"""
+import json, sys
+from PIL import Image
+with Image.open(sys.argv[-1]) as image:
+    image.save({str(seen)!r})
+print(json.dumps(dict(candidate_floor=.1, coverage="complete", all_classes=True, postprocess_matches=True,
+    predictions=[dict(label="scratch", score=.9, points=[[3,4],[14.5,10]]),
+                 dict(label="padding", score=.9, points=[[0,0],[2,1]]),
+                 dict(label="area", score=.8, shape_type="polygon", points=[[4,2],[20,2],[4,14]])])))
+""")
+    params = dict(provider="python", script_path=str(script), trust_local_script=True, item_ids=[iid],
+                  existing="append", inference_recipe=ref)
+    result = service.preview_model(mid, params)
+    item = result["items"][0]
+    assert item["status"] == "ready", item
+    assert item["coverage"] == "partial"
+    assert result["recipe_digest"] == saved["recipe_digest"]
+    assert [p["points"] for p in item["predictions"]] == [[[2, 2], [7.25, 5]], [[2, 1], [10, 1], [2, 7]]]
+    with Image.open(seen) as actual:
+        assert actual.size == output.size and actual.tobytes() == output.tobytes()
+    from annotation_web.service import ServiceError
+    for patch in (dict(existing="replace"), dict(roi=[0, 0, 3, 3])):
+        with pytest.raises(ServiceError, match="配方"):
+            service.preview_model(mid, dict(params, **patch))
+    assert path.read_bytes() == before and not path.with_suffix(".json").exists()
+
+
+def test_f12_unmappable_heatmap_and_invalid_crop_never_create_candidates(workspace):
+    from annotation_web import prelabel
+    service, mid, folders = workspace
+    iid = service.workspace(mid)["items"][0]["item_id"]
+    manifest, item = service._raw_item(mid, iid)
+    calls = []
+
+    def detect(image):
+        calls.append(image)
+        return prelabel.ProviderResult([], {"heatmap": {}, "coverage": "complete"})
+
+    for op, error in [(step("crop", left=10, top=0, width=8, height=8), "裁切範圍"),
+                      (step("resize", width=6, height=4), "熱圖")]:
+        result = service._model_preview_item(manifest, item, "append", detect, .5, "detection", "", False,
+                                             recipe=f12(op), permits={})
+        assert result.status == "error" and error in result.message
+        assert result.candidates == [] and result.heatmap is None
+    assert len(calls) == 1 and not calls[0].exists()
+    assert not list(folders[0].glob("*.json"))

@@ -1,10 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { EnhancementPanel } from "./EnhancementPanel";
-import { api, type SavedRecipe } from "./api";
+import { api, type RecipeTrace, type SavedRecipe } from "./api";
 
-vi.mock("./api", () => ({api:{enhancements:vi.fn(),saveEnhancement:vi.fn(),selectEnhancement:vi.fn()}}));
+vi.mock("./api", () => ({api:{enhancements:vi.fn(),saveEnhancement:vi.fn(),previewEnhancement:vi.fn(),selectEnhancement:vi.fn()}}));
 const row: SavedRecipe = { recipe_id:"day",version:2,recipe_digest:"a".repeat(64),
   recipe:{schema:1,name:"暗部",steps:[{op:"brightness",enabled:true,params:{offset:10}},{op:"invert",enabled:true,params:{}}]} };
 beforeEach(()=>{
@@ -77,10 +77,103 @@ it("appends a removable preset to the display draft without overwriting the save
   await screen.findByDisplayValue("暗部");
   fireEvent.click(button("暗部細節"));
   expect(screen.getAllByRole("listitem")).toHaveLength(4);
-  expect(screen.getByLabelText("Gamma參數")).toHaveValue("0.65");
+  expect(screen.getByLabelText("Gamma（g）參數")).toHaveValue("0.7");
   expect(screen.getByLabelText("亮度參數")).toHaveValue("10");
   fireEvent.click(button("管理 Python 強化外掛 ↗"));
   expect(openExtensions).toHaveBeenCalledOnce();
   expect(api.saveEnhancement).not.toHaveBeenCalled();
   expect(api.selectEnhancement).not.toHaveBeenCalled();
+});
+
+const target = {item:"a", revision:"imageA", width:320, height:240};
+const added = (op:string) => fireEvent.change(screen.getByLabelText("新增步驟"), {target:{value:op}});
+const change = (label:string,value:string) => fireEvent.change(screen.getByLabelText(label), {target:{value}});
+afterEach(()=>vi.unstubAllGlobals());
+
+it("F12 makes a versioned copy without silently reinterpreting old gamma or overwriting the saved recipe", async()=>{
+  const step = {op:"gamma" as const,enabled:true,params:{gamma:2}};
+  const legacy = {...row,recipe:{...row.recipe,steps:[step]}};
+  vi.mocked(api.enhancements).mockResolvedValue({recipes:[legacy],display_recipe_id:"day",clahe_available:true});
+  vi.mocked(api.saveEnhancement).mockImplementation(async (_,body)=>({...row,recipe_id:"new",recipe:body.recipe}));
+  render(<EnhancementPanel manifestId="m" target={target}/>);
+  await screen.findByDisplayValue("暗部");
+  expect(screen.queryByRole("option",{name:"加入 裁切"})).toBeNull();
+  expect(screen.getByLabelText("Gamma（g）參數")).toHaveValue("2");
+  fireEvent.click(button("建立新版副本"));
+  added("gamma_inverse");
+  change("Gamma（1/g）參數","2");
+  fireEvent.click(button("保存配方"));
+  await waitFor(()=>expect(screen.getByLabelText("已存配方")).toHaveValue("new"));
+  expect(api.saveEnhancement).toHaveBeenCalledWith("m",{recipe:{schema:2,name:"暗部 副本",steps:[
+    {...step,version:1},{...step,version:1,op:"gamma_inverse"},
+  ]}});
+  expect(legacy.recipe).toEqual({name:"暗部",schema:1,steps:[step]});
+});
+
+it("F12 uses ordered pixel geometry, blocks invalid inputs, and saves only explicit versioned steps", async()=>{
+  vi.mocked(api.enhancements).mockResolvedValue({recipes:[],display_recipe_id:null,clahe_available:true});
+  vi.mocked(api.saveEnhancement).mockImplementation(async (_,body)=>({...row,recipe:body.recipe}));
+  const display = vi.fn();
+  render(<EnhancementPanel manifestId="m" target={target} onDisplay={display}/>);
+  await screen.findByLabelText("新增步驟");
+  fireEvent.click(button("暗部細節"));
+  expect(screen.getByLabelText("Gamma（1/g）參數")).toHaveValue("1.5");
+  added("crop");
+  expect(screen.getByLabelText("裁切寬")).toHaveValue(320);
+  change("裁切左","20");
+  expect(screen.getByRole("alert")).toHaveTextContent("裁切超出");
+  expect(button("保存配方")).toBeDisabled();
+  expect(display).toHaveBeenLastCalledWith(null);
+  change("裁切寬","300");
+  added("resize");
+  expect(screen.getByLabelText("縮放寬")).toHaveValue(300);
+  change("縮放寬","125.5");
+  expect(button("保存配方")).toBeDisabled();
+  change("縮放寬","150");
+  change("縮放高","120");
+  added("pad");
+  change("補邊左","10");
+  change("補邊上","7");
+  fireEvent.click(button("上移補邊"));
+  fireEvent.click(button("保存配方"));
+  await waitFor(()=>expect(button("保存配方")).toBeEnabled());
+  const saved = vi.mocked(api.saveEnhancement).mock.calls[0][1].recipe;
+  expect(saved.schema).toBe(2);
+  expect(saved.steps.every(s=>s.version===1)).toBeTruthy();
+  expect(saved.steps.slice(2)).toEqual([
+    {op:"crop",version:1,enabled:true,params:{left:20,top:0,width:300,height:240}},
+    {op:"pad",version:1,enabled:true,params:{left:10,top:7,right:0,bottom:0}},
+    {op:"resize",version:1,enabled:true,params:{width:150,height:120}},
+  ]);
+  expect(api.previewEnhancement).not.toHaveBeenCalled();
+});
+
+it("F12 verifies the requested output only, discards stale previews and releases image URLs", async()=>{
+  const revokeObjectURL=vi.fn();
+  vi.stubGlobal("URL",{createObjectURL:vi.fn().mockReturnValue("blob:out"),revokeObjectURL});
+  const geometry:Pick<RecipeTrace,"input_size"|"output_size"|"affine"|"valid_box"> = {input_size:[320,240],output_size:[320,240],affine:[1,0,0,0,1,0],valid_box:[0,0,320,240]};
+  const trace:RecipeTrace={...geometry,schema:1,algorithm:"rgb8-v1",bit_depth:8,
+    channels:"RGB",coordinate_space:"displayed-pixel-edges",source_mode:"RGB",exif_orientation:1,raw_size:[320,240],
+    displayed_to_raw:[1,0,0,0,1,0],steps:row.recipe.steps.map(s=>({...geometry,op:s.op,enabled:true,version:1,
+      formula:s.op,quantization:"RGB8"}))};
+  const result={trace,blob:new Blob(["png"]),converted:false};
+  const preview=vi.mocked(api.previewEnhancement);
+  preview.mockResolvedValueOnce({...result,trace:{...trace,schema:3}}).mockResolvedValueOnce(result);
+  const {rerender} = render(<EnhancementPanel manifestId="m" target={target}/>);
+  await screen.findByDisplayValue("暗部");
+  expect(preview).not.toHaveBeenCalled();
+  fireEvent.click(button("核對配方輸出"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("運算明細");
+  expect(screen.queryByAltText("配方輸出預覽")).toBeNull();
+  fireEvent.click(button("核對配方輸出"));
+  expect(await screen.findByAltText("配方輸出預覽")).toHaveAttribute("src","blob:out");
+  expect(preview).toHaveBeenLastCalledWith("m","a","imageA",row.recipe,2,expect.any(AbortSignal),{},"output");
+  rerender(<EnhancementPanel manifestId="m" target={{...target,item:"b",revision:"imageB"}}/>);
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:out");
+  expect(screen.queryByAltText("配方輸出預覽")).toBeNull();
+  preview.mockImplementationOnce(()=>new Promise(()=>{}));
+  fireEvent.click(button("核對配方輸出"));
+  fireEvent.click(button("取消核對"));
+  expect(preview.mock.calls.at(-1)![5].aborted).toBe(true);
+  expect(api.saveEnhancement).not.toHaveBeenCalled();
 });

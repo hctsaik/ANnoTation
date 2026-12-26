@@ -3048,7 +3048,8 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
                   </details>}
                   {manifestId && <details key={manifestId} ref={recipePanel} className="inspector-card recipe-panel">
                     <summary>影像強化</summary>
-                    <EnhancementPanel openExtensions={openExtensions} onRecipes={onRecipes} access={extensionAccess} manifestId={manifestId} onDisplay={setDisplayRecipe} />
+                    <EnhancementPanel openExtensions={openExtensions} onRecipes={onRecipes} access={extensionAccess} manifestId={manifestId} onDisplay={setDisplayRecipe}
+                      target={selectedDetailReady && detail ? {item:selectedId,revision:detail.image_revision,width:detail.item.width,height:detail.item.height} : undefined} />
                   </details>}
                   <details ref={extensionPanel} className="inspector-card recipe-panel" onToggle={e=>setExtensionsOpen(e.currentTarget.open)}>
                     <summary>Python 擴充</summary>

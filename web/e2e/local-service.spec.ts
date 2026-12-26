@@ -4243,3 +4243,113 @@ print(json.dumps(dict(predictions=[dict(label="scratch",score=.93,points=[[6,7],
   const shapes=JSON.parse(await readFile(join(sourceDir,"b.json"),"utf8")).shapes;
   expect(shapes).toHaveLength(1);
 });
+
+test("F12 verifies model pixels, inverse boxes, legacy replay and explicit upgrade", async ({ page }) => {
+  test.setTimeout(90000);
+  await stopLocalService();
+  await page.setViewportSize({width: 1550, height: 1020});
+  await openExtensionStudio(page);
+  const hashes = () => Promise.all(["a.png", "a.json"].map(async filename =>
+    createHash("sha256").update(await readFile(join(sourceDir, filename))).digest("hex")));
+  const before = await hashes();
+  const editor = page.locator(".recipe-editor");
+  const openPanel = () => page.locator(".recipe-panel > summary").filter({hasText:"影像強化"}).click();
+  const add = (op: string) => editor.getByLabel("新增步驟").selectOption(op);
+  const field = (name: string, value: number) => editor.getByLabel(name, {exact:true}).fill(String(value));
+  const save = async () => {
+    const pending = page.waitForResponse(r => r.url().endsWith("/enhancements") && r.request().method()==="POST");
+    await editor.getByRole("button", {name:"保存配方"}).click();
+    const response = await pending;
+    expect(response.ok()).toBeTruthy();
+    return {url:response.url(), row:await response.json()};
+  };
+  const inspect = async () => {
+    const pending = page.waitForResponse(r => r.url().endsWith("/enhancements/preview") &&
+      r.request().postDataJSON().view === "output");
+    await editor.getByRole("button", {name:"核對配方輸出"}).click();
+    const meta = await (await pending).json();
+    const image = editor.getByAltText("配方輸出預覽");
+    await expect(image).toBeVisible();
+    const samples = await image.evaluate(async (el: HTMLImageElement) => {
+      await el.decode();
+      const c = document.createElement("canvas");
+      c.width = el.naturalWidth;
+      c.height = el.naturalHeight;
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(el, 0, 0);
+      return [c.width, c.height, ...[0, 6].map(i => ctx.getImageData(i,i,1,1).data[0])];
+    });
+    return {meta, samples};
+  };
+  await openPanel();
+  await editor.getByLabel("配方名稱").fill("F12 Sample");
+  await add("gamma_inverse");
+  await editor.getByLabel("Gamma（1/g）參數").press("End");
+  for (let i=0; i<10; i++) await editor.getByLabel("Gamma（1/g）參數").press("ArrowLeft");
+  await add("crop");
+  await field("裁切寬", 12);
+  await field("裁切高", 10);
+  await field("裁切左", 3);
+  await field("裁切上", 2);
+  await add("resize");
+  await field("縮放寬", 24);
+  await field("縮放高", 20);
+  await add("pad");
+  await field("補邊左", 4);
+  await field("補邊上", 2);
+  const {row, url} = await save();
+  expect(row.recipe.schema).toBe(2);
+  const {meta, samples} = await inspect();
+  expect(samples).toEqual([28,22,0,50]);
+  expect(meta.recipe_digest).toBe(row.recipe_digest);
+  expect(meta.trace.affine).toEqual([2,0,-2,0,2,-2]);
+  const script = join(temporaryRoot,"f12.py");
+  await writeFile(script,`import sys, json
+from PIL import Image
+with Image.open(sys.argv[-1]) as im:
+    assert im.size == (28,22) and im.getpixel((0,0))[0] == 0 and im.getpixel((6,6))[0] == 50
+print(json.dumps(dict(predictions=[dict(label="scratch",points=[[6,6],[12,14]],score=.9)])))`);
+  await page.getByRole("tab",{name:"AI 預標注"}).click();
+  const panel = page.getByRole("region",{name:"AI 預標注"});
+  await panel.getByLabel("模型來源").selectOption("python");
+  await panel.getByLabel("Python 腳本路徑").fill(script);
+  await panel.getByLabel("我信任這個本機腳本並允許執行").check();
+  await panel.locator("summary").filter({hasText:"推論選項"}).click();
+  await panel.getByLabel("處理既有物件標注").selectOption("append");
+  await expect(panel.getByLabel("推論輸入")).toHaveValue("");
+  await panel.getByLabel("推論輸入").selectOption(row.recipe_id);
+  const preview = page.waitForResponse(r=>r.url().endsWith("prelabel/preview"));
+  await panel.getByText("試跑並預覽此圖").click();
+  const data = await (await preview).json();
+  expect(data.recipe_digest).toEqual(row.recipe_digest);
+  expect(data.items[0]).toMatchObject({status:"ready",coverage:"partial",predictions:[{points:[[4,4],[7,8]]}]});
+  await panel.getByText("調整推論設定").click();
+
+  // Seed the unmodified schema-1 format from before the upgrade, then relaunch.
+  const legacy = await page.evaluate(async endpoint => {
+    const {token} = await (await fetch("/api/session")).json();
+    return (await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Annotation-Token":token},
+      body:JSON.stringify({recipe:{schema:1,name:"Legacy",steps:[{op:"gamma",params:{gamma:2},enabled:true}]}})})).json();
+  }, url);
+  await stopLocalService();
+  servicePort=await freeLoopbackPort();
+  serviceProcess=await startLocalService();
+  await page.goto(`http://127.0.0.1:${servicePort}`);
+  await page.getByRole("navigation",{name:"工作流程"}).getByRole("button",{name:"資料集"}).click();
+  await page.getByLabel("資料夾路徑").fill(sourceDir);
+  await page.getByRole("button",{name:/開啟資料夾並開始標注/}).click();
+  await page.getByRole("tab",{name:"設定"}).click();
+  await openPanel();
+  await expect(editor.getByLabel("已存配方")).toHaveValue(legacy.recipe_id);
+  expect((await inspect()).samples).toEqual([32,24,0,0]);
+  await editor.getByRole("button",{name:"建立新版副本"}).click();
+  const copy = (await save()).row;
+  expect(copy.recipe_id).not.toBe(legacy.recipe_id);
+  expect(copy.recipe.steps[0]).toMatchObject({op:"gamma",version:1,params:{gamma:2}});
+  expect((await inspect()).samples).toEqual([32,24,0,0]);
+  await editor.getByLabel("已存配方").selectOption(row.recipe_id);
+  expect((await inspect()).samples).toEqual(samples);
+  await editor.getByLabel("已存配方").selectOption(legacy.recipe_id);
+  expect((await inspect()).meta.recipe_digest).toBe(legacy.recipe_digest);
+  expect(await hashes()).toEqual(before);
+});

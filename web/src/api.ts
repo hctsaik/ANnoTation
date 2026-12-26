@@ -131,10 +131,21 @@ function samPath(manifest: string, item: string) {
 }
 
 export type EnhancementOp = "brightness" | "contrast" | "sharpness" | "saturation" | "gamma" | "gaussian"
-  | "grayscale" | "invert" | "equalize" | "edges" | "clahe";
-export type EnhancementStep = { op: EnhancementOp; enabled: boolean; params: Record<string, number> }
-  | {op:"python";enabled:boolean;extension_id:string;digest:string;params:Record<string,number|boolean|string>};
-export type Recipe = { schema: 1; name: string; steps: EnhancementStep[] };
+  | "grayscale" | "invert" | "equalize" | "edges" | "clahe" | "gamma_inverse" | "crop" | "resize" | "pad";
+export type EnhancementStep = { version?: 1; enabled: boolean } & (
+  { op: EnhancementOp; params: Record<string, number> }
+  | {op:"python";extension_id:string;digest:string;params:Record<string,number|boolean|string>});
+export type Recipe = { schema: 1 | 2; name: string; steps: EnhancementStep[] };
+type RecipeGeometry = {
+  input_size: [number, number]; output_size: [number, number];
+  affine: [number, number, number, number, number, number]; valid_box: [number, number, number, number];
+};
+export type RecipeTrace = RecipeGeometry & {
+  schema: number; algorithm: string; bit_depth: number; channels: string; coordinate_space: string;
+  raw_size: [number, number]; source_mode: string; exif_orientation: number; displayed_to_raw: number[];
+  steps: Array<RecipeGeometry & {op: string; version: number; enabled: boolean; formula: string; quantization: string}>;
+};
+type EnhancementPreview = {blob: Blob; converted: boolean; trace?: RecipeTrace; digest?: string | null};
 export type SavedRecipe = { recipe_id: string; version: number; recipe_digest: string | null; recipe: Recipe };
 export type RecipeList = { recipes: SavedRecipe[]; display_recipe_id: string | null; clahe_available: boolean };
 
@@ -236,17 +247,19 @@ export const api = {
   removeExtension:(extension_id:string,digest:string)=>request<{removed:boolean}>("/api/extensions/remove",
     {method:"POST",body:JSON.stringify({extension_id,digest})}),
   previewEnhancement: async (manifest: string, item: string, image_revision: string, recipe: Recipe,
-    sequence: number, signal: AbortSignal, access?:Record<string,ExtensionAccess>) => {
+    sequence: number, signal: AbortSignal, access?:Record<string,ExtensionAccess>, view?: "output"): Promise<EnhancementPreview> => {
     const base = `/api/manifests/${encodeURIComponent(manifest)}/items/${encodeURIComponent(item)}/enhancements`;
-    const data = await request<{ image_revision: string; sequence: number; preview_id: string; converted_to_rgb8: boolean }>(
-      base + "/preview", {method:"POST",signal,body:JSON.stringify({image_revision,recipe:{...recipe,name:recipe.name.trim() || "未命名"},sequence,permits:recipePermits(recipe,access)})});
-    if (data.image_revision !== image_revision || data.sequence !== sequence || !/^[a-f0-9]{32}$/.test(data.preview_id)) {
+    const data = await request<{ image_revision: string; sequence: number; preview_id: string; converted_to_rgb8: boolean;
+      trace?: RecipeTrace; recipe_digest?: string | null; view?: "canvas" | "output" }>(
+      base + "/preview", {method:"POST",signal,body:JSON.stringify({image_revision,recipe:{...recipe,name:recipe.name.trim() || "未命名"},sequence,view,permits:recipePermits(recipe,access)})});
+    if ((view === "output" ? data.view !== "output" : data.view === "output") ||
+        data.image_revision !== image_revision || data.sequence !== sequence || !/^[a-f0-9]{32}$/.test(data.preview_id)) {
       throw new Error("預覽與目前影像版本不符，請重新載入。");
     }
     const response = await getImageResponse(base + "/" + data.preview_id, signal);
     const blob = await response.blob();
     signal.throwIfAborted();
-    return {blob, converted:data.converted_to_rgb8};
+    return {blob, converted:data.converted_to_rgb8, trace:data.trace, digest:data.recipe_digest};
   },
   enhancements: (manifest: string, signal?: AbortSignal) =>
     request<RecipeList>(enhancementPath(manifest), { signal }),
