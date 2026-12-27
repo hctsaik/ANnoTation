@@ -917,6 +917,12 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
   const linkedIwiscTask = workspace?.iwisc_task ?? null;
   const linkedTaskCompleted = linkedIwiscTask?.ant_active === 2;
   const annotationReadOnly = workspace?.folder_access === "renew" || linkedTaskCompleted || Boolean(detail?.annotation_read_only_reason);
+  // A saved display recipe can outlive the host grant. Keep its draft mounted
+  // while waiting, so renewing access resumes the canvas without another click.
+  const previewPaused = workspace?.manifest_id !== manifestId ? "正在確認影像資料夾權限…"
+    : workspace.folder_access === "renew" ? "請重新授權原影像資料夾，授權後會自動恢復強化預覽。"
+    : workspace.folder_access === "resend" ? "請從 VisualLatent 重新送出這批影像，才能恢復強化預覽。"
+    : undefined;
   const iwiscFinalLabel = iwiscFinalClass.taskId === linkedIwiscTask?.task_id
     ? iwiscFinalClass.label : linkedIwiscTask?.new_classification ?? "";
   const currentItem = scopedItems.find((item) => item.item_id === selectedId) ?? null;
@@ -2379,7 +2385,7 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
             {stage === "workspace" && workspace?.folder_access === "resend" &&
               <span role="status">請從 VisualLatent 重新送出這批影像以恢復 SAM 授權</span>}
             {stage === "workspace" && workspace?.folder_access === "renew" && <button className="grant-renew" type="button"
-              disabled={busy || directoryPicker.pending} title="本機 SAM 需要原影像資料夾的存取權，重新授權會保留現有標註"
+              disabled={busy || directoryPicker.pending} title="選取原影像資料夾即可恢復強化預覽與本機 SAM，並保留現有標註"
               onClick={() => void renewFolder().catch(reason => setError(shortError(reason)))}>重新授權資料夾</button>}
             {pendingAnnotations.length > 0 && <button className="secondary-button continue-annotation" type="button" onClick={continueAnnotation}
               disabled={busy || linkedTaskCompleted} title={constrainedQueue ? "前往目前篩選中的第一張待標注影像" : "前往第一張待標注影像"}>
@@ -2889,7 +2895,7 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
                     onFastModel={()=>{setCanvasFocus(false);showPanel("inspector",true);setInspector("model");}}
                     onQuickNext={forward=>{const item=forward?nextItem:previousItem;if(item&&!busy)chooseItem(item.item_id,"canvas");}}
                     sam={samConnection()} key={`${selectedId}-${canvasRevision}`} itemKey={selectedId} imageUrl={imageUrl} imageSize={detail.item} annotation={detail.annotation} labels={canvasLabels} studio={stage === "workspace"}
-                    displayRecipe={stage === "workspace" && displayRecipe?.manifest === manifestId
+                    displayRecipe={stage === "workspace" && !previewPaused && displayRecipe?.manifest === manifestId
                       ? {...displayRecipe,revision:detail.image_revision,access:extensionAccess} : undefined}
                     onOpenEnhancements={stage === "workspace" ? () => {
                       setCanvasFocus(false);
@@ -3049,6 +3055,7 @@ export default function App({ viewer }: { viewer?: ViewerSession } = {}) {
                   {manifestId && <details key={manifestId} ref={recipePanel} className="inspector-card recipe-panel">
                     <summary>影像強化</summary>
                     <EnhancementPanel openExtensions={openExtensions} onRecipes={onRecipes} access={extensionAccess} manifestId={manifestId} onDisplay={setDisplayRecipe}
+                      previewPaused={previewPaused}
                       target={selectedDetailReady && detail ? {item:selectedId,revision:detail.image_revision,width:detail.item.width,height:detail.item.height} : undefined} />
                   </details>}
                   <details ref={extensionPanel} className="inspector-card recipe-panel" onToggle={e=>setExtensionsOpen(e.currentTarget.open)}>

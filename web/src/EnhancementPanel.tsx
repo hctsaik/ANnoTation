@@ -65,7 +65,8 @@ const presets: {name:string; steps:EnhancementStep[]}[] = [
   {name:"邊緣檢查", steps:[{op:"grayscale", enabled:true, params:{}}, {op:"edges", enabled:true, params:{}}]},
 ];
 
-export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access=noAccess, openExtensions, target }: {
+export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access=noAccess, openExtensions, target, previewPaused }: {
+  previewPaused?: string;
   target?: RecipeTarget;
   openExtensions?: () => void;
   onRecipes?:(value:SavedRecipe[])=>void;
@@ -250,7 +251,8 @@ export function EnhancementPanel({ manifestId, onDisplay, onRecipes, access=noAc
       </select>
       {openExtensions && <button className="text-action" type="button" onClick={openExtensions}>管理 Python 強化外掛 ↗</button>}
       {output.error && <small role="alert">{output.error}</small>}
-      {!blocked && target?.revision && draft.steps.some(s=>s.enabled) && <RecipeOutput
+      {previewPaused && <small role="status">{previewPaused}</small>}
+      {!previewPaused && !blocked && target?.revision && draft.steps.some(s=>s.enabled) && <RecipeOutput
         manifest={manifestId} target={target} recipe={draft} access={access}
         labels={draft.steps.map(s=>s.op==="python" ? s.extension_id : operations[s.op].label)} />}
       <div className="recipe-actions">

@@ -44,6 +44,8 @@ const mocks = vi.hoisted(() => ({
     prepareSegmentationHandoff: vi.fn(),
     segmentationHandoffImage: vi.fn(),
     enhancements: vi.fn(),
+    previewEnhancement: vi.fn(),
+    renewFolder: vi.fn(),
     predictionRuns: vi.fn(), sampleQueue: vi.fn(),
     confidencePreferences: vi.fn(),
     saveConfidencePreferences: vi.fn(),
@@ -1365,6 +1367,41 @@ describe("ANnoTation workflow shell", () => {
     fireEvent.keyDown(input,{key:"c"});
     expect(screen.getByRole("button",{name:"切換影像強化"})).toHaveAttribute("aria-pressed","false");
     expect(mocks.api.saveAnnotation).not.toHaveBeenCalled();
+  });
+
+  it.each(["renew", "resend"])("pauses saved previews while folder access is %s", async access => {
+    layoutFixture();
+    mocks.nativeAppHost = true;
+    mocks.api.requiresFolderGrant.mockResolvedValue(true);
+    mocks.api.workspace.mockResolvedValue({ ...workspace, folder_access: access,
+      ...(access === "resend" ? {lv_handoff_id:"scoped"} : {}) });
+    const recipe = {schema:1, name:"Legacy", steps:[{op:"gamma", params:{gamma:2}, enabled:true}]};
+    mocks.api.enhancements.mockResolvedValue({recipes:[{recipe_id:"old",version:1,recipe}], display_recipe_id:"old"});
+    mocks.api.previewEnhancement.mockImplementation(() => new Promise(() => {}));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab",{name:"設定"}));
+    fireEvent.click(await screen.findByText("影像強化",{selector:"summary"}));
+    expect(await screen.findByDisplayValue("Legacy")).toBeVisible();
+    expect(screen.getByText(/恢復強化預覽/)).toBeVisible();
+    expect(screen.queryByRole("button",{name:"核對配方輸出"})).toBeNull();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)); });
+    expect(mocks.api.previewEnhancement).not.toHaveBeenCalled();
+    const renew = screen.queryByRole("button",{name:"重新授權資料夾"});
+    if (access === "resend") {
+      expect(renew).toBeNull();
+      expect(mocks.pickDirectory).not.toHaveBeenCalled();
+      return;
+    }
+    mocks.pickDirectory.mockResolvedValueOnce(null).mockResolvedValueOnce({ grantId:"fresh", displayName:"images" });
+    mocks.api.renewFolder.mockResolvedValue({folder_access:"authorized"});
+    await userEvent.click(renew!);
+    expect(mocks.api.renewFolder).not.toHaveBeenCalled();
+    expect(mocks.api.previewEnhancement).not.toHaveBeenCalled();
+    await userEvent.click(renew!);
+    expect(mocks.api.renewFolder).toHaveBeenCalledWith("demo","fresh");
+    expect(await screen.findByRole("button",{name:"核對配方輸出"})).toBeVisible();
+    await waitFor(() => expect(mocks.api.previewEnhancement).toHaveBeenCalledTimes(1));
+    expect(mocks.api.previewEnhancement.mock.calls[0][3]).toEqual(recipe);
   });
 
   it("SAM retries only the LV batch without opening a general folder picker", async () => {
